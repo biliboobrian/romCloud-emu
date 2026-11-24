@@ -1,0 +1,40 @@
+//! Systèmes émulés : ce que l'application attend de chacun, et la liste des systèmes recompilés.
+//!
+//! Ajouter une console : un module (cpu, recompilateur, matériel) qui implémente `Machine`, une ligne
+//! dans `open`, et sa description côté application (extensions, manette virtuelle, boutons).
+use std::path::Path;
+
+pub struct SystemInfo {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub sample_rate: u32,
+}
+
+pub trait Machine {
+    fn info(&self) -> SystemInfo;
+    /// Une image ; `buttons` : boutons enfoncés, masque propre au système (voir l'application).
+    fn run_frame(&mut self, buttons: u32);
+    /// Image courante, `width × height` entiers 0xAABBGGRR.
+    fn frame(&self) -> &[u32];
+    /// Son produit depuis l'appel précédent (stéréo entrelacée, 16 bits) ajouté à `out`.
+    fn take_audio(&mut self, out: &mut Vec<i16>);
+    fn save_ram(&self) -> Option<Vec<u8>>;
+    fn load_ram(&mut self, data: &[u8]);
+    /// Traduction à l'import du code que l'on peut atteindre sans jouer ; rend le nombre de blocs.
+    fn precompile(&mut self) -> usize;
+    /// Code traduit et sauvegarde de la cartouche écrits dans le dossier du jeu.
+    fn flush(&mut self);
+    fn stats(&self) -> String;
+}
+
+/// Identifiants des systèmes recompilés (ceux de l'application).
+pub const SYSTEMS: &[&str] = &["gb", "gbc"];
+
+/// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
+pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
+    match system {
+        "gb" | "gbc" => Ok(crate::gb::Gb::new(rom, dir, recompile)?),
+        _ => Err(format!("système non géré : {system}")),
+    }
+}

@@ -1,0 +1,163 @@
+//! Essais sur PC : un jeu exécuté sans fenêtre.
+//!
+//!   emu-cli <jeu> [--system gb] [--frames 600] [--interp] [--verify] [--cache dossier] [--precompile]
+//!           [--input image:boutons,…] [--png image.png] [--png-every N dossier]
+//!
+//! --interp : interpréteur seul ; --verify : chaque bloc recompilé refait par l'interpréteur et comparé ;
+//! --input 300:8,310:0 : boutons enfoncés à partir de l'image 300 (masque du système ; Game Boy : A 1,
+//! B 2, Select 4, Start 8, droite 16, gauche 32, haut 64, bas 128).
+use std::io::Write;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use romcloud_emu::gb::Gb;
+use romcloud_emu::system::Machine;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage : emu-cli <jeu> [--frames N] [--interp] [--verify] [--cache dossier] [--precompile] [--input i:b,…] [--png f.png]");
+        std::process::exit(2);
+    }
+    let rom_path = &args[1];
+    let mut frames = 600u32;
+    let mut interp = false;
+    let mut verify = false;
+    let mut cache: Option<PathBuf> = None;
+    let mut precompile = false;
+    let mut inputs: Vec<(u32, u32)> = Vec::new();
+    let mut png: Option<String> = None;
+    let mut png_every: Option<(u32, PathBuf)> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--frames" => {
+                frames = args[i + 1].parse().unwrap();
+                i += 1;
+            }
+            "--interp" => interp = true,
+            "--verify" => verify = true,
+            "--precompile" => precompile = true,
+            "--cache" => {
+                cache = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "--input" => {
+                for part in args[i + 1].split(',') {
+                    let (f, b) = part.split_once(':').unwrap();
+                    inputs.push((f.parse().unwrap(), b.parse().unwrap()));
+                }
+                i += 1;
+            }
+            "--png" => {
+                png = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--png-every" => {
+                png_every = Some((args[i + 1].parse().unwrap(), PathBuf::from(&args[i + 2])));
+                i += 2;
+            }
+            "--system" => i += 1,
+            other => panic!("option inconnue : {other}"),
+        }
+        i += 1;
+    }
+    inputs.sort();
+    let rom = std::fs::read(rom_path).expect("lecture du jeu");
+    if let Some(dir) = &cache {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let mut gb = Gb::new(rom, cache.as_deref(), !interp).expect("jeu");
+    gb.verify = verify;
+    println!("{} ({})", gb.title(), if gb.bus.cgb { "Game Boy Color" } else { "Game Boy" });
+    if precompile {
+        let t = Instant::now();
+        let n = gb.precompile();
+        println!("traduction à l'import : {n} blocs en {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut buttons = 0u32;
+    let mut next_input = 0;
+    let mut audio = Vec::new();
+    let t = Instant::now();
+    for f in 0..frames {
+        while next_input < inputs.len() && inputs[next_input].0 <= f {
+            buttons = inputs[next_input].1;
+            next_input += 1;
+        }
+        gb.run_frame(buttons);
+        gb.take_audio(&mut audio);
+        if let Some((every, dir)) = &png_every {
+            if f % every == 0 {
+                std::fs::create_dir_all(dir).unwrap();
+                write_png(&dir.join(format!("{f:05}.png")), gb.frame(), 160, 144);
+            }
+        }
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!("{frames} images en {:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", secs, frames as f64 / secs, frames as f64 / secs / 59.73);
+    println!("{}", gb.stats());
+    println!("son : {} échantillons stéréo", audio.len() / 2);
+    if verify {
+        println!("vérification : {} blocs différents de l'interpréteur", gb.mismatches);
+        for line in gb.verify_report() {
+            println!("  {line}");
+        }
+    }
+    if !gb.bus.serial_out.is_empty() {
+        println!("port série : {}", String::from_utf8_lossy(&gb.bus.serial_out));
+    }
+    if let Some(p) = png {
+        write_png(std::path::Path::new(&p), gb.frame(), 160, 144);
+        println!("image : {p}");
+    }
+    gb.flush();
+}
+
+/// PNG sans compression (blocs « stored » de zlib) : suffisant pour regarder une image.
+fn write_png(path: &std::path::Path, px: &[u32], w: usize, h: usize) {
+    let mut raw = Vec::with_capacity(h * (w * 4 + 1));
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            raw.extend_from_slice(&px[y * w + x].to_le_bytes());
+        }
+    }
+    let mut z = vec![0x78, 0x01];
+    for (k, chunk) in raw.chunks(65535).enumerate() {
+        let last = (k + 1) * 65535 >= raw.len();
+        z.push(last as u8);
+        z.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        z.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&(w as u32).to_be_bytes());
+    ihdr.extend_from_slice(&(h as u32).to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    for (kind, data) in [(b"IHDR", ihdr), (b"IDAT", z), (b"IEND", Vec::new())] {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut c = kind.to_vec();
+        c.extend_from_slice(&data);
+        out.extend_from_slice(&c);
+        out.extend_from_slice(&crc32(&c).to_be_bytes());
+    }
+    std::fs::File::create(path).and_then(|mut f| f.write_all(&out)).expect("écriture de l'image");
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}

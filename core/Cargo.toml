@@ -1,0 +1,25 @@
+[package]
+name = "romcloud-emu-core"
+version = "0.1.0"
+edition = "2021"
+description = "RomCloud Emu : consoles anciennes, code des jeux recompilé en code machine (ARM64 sur Android)"
+license = "MIT"
+
+[lib]
+name = "romcloud_emu"
+path = "src/lib.rs"
+# rlib : outil en ligne de commande (essais sur PC) ; cdylib : bibliothèque de l'application Android.
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "emu-cli"
+path = "src/bin/cli.rs"
+
+[dependencies]
+# Générateur de code machine (ARM64 sur le téléphone, x86-64 pour les essais sur PC).
+cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "x86", "arm64"] }
+cranelift-frontend = "0.137"
+cranelift-native = "0.137"
+
+[profile.release]
+opt-level = 3

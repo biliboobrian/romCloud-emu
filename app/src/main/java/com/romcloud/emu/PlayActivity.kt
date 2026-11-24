@@ -1,0 +1,322 @@
+package com.romcloud.emu
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Bundle
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.widget.FrameLayout
+import android.widget.Toast
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** Écran de jeu : image, son, manette virtuelle, manettes physiques ; menu sur Retour. */
+class PlayActivity : Activity() {
+    private lateinit var game: Game
+    private lateinit var system: EmuSystem
+    private lateinit var controllers: Controllers
+    private lateinit var screen: GameScreen
+    private lateinit var pad: VirtualPad
+    private var handle = 0L
+    private var thread: EmuThread? = null
+    @Volatile private var padMask = 0
+    @Volatile private var paused = false
+    /** Touche attendue pour le bouton (réglage de la manette). */
+    private var capture: ((Int) -> Unit)? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val g = GameLibrary(this).byId(intent.getStringExtra(EXTRA_GAME) ?: "")
+        val s = g?.system
+        if (g == null || s == null) {
+            finish()
+            return
+        }
+        game = g
+        system = s
+        controllers = Controllers(this, system)
+        handle = Native.open(system.id, game.rom.absolutePath, game.dir.absolutePath, true)
+        if (handle == 0L) {
+            Toast.makeText(this, "Lancement impossible : ${Native.lastError()}", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
+        val size = Native.size(handle)
+        screen = GameScreen(this, size ushr 16, size and 0xFFFF)
+        pad = VirtualPad(this, system) { padMask = it }
+        pad.visibility = if (Controllers.gamepadConnected(this) || !prefs().getBoolean("pad_visible", true)) View.GONE else View.VISIBLE
+        screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
+        val root = FrameLayout(this)
+        root.addView(screen, FrameLayout.LayoutParams(-1, -1))
+        root.addView(pad, FrameLayout.LayoutParams(-1, -1))
+        setContentView(root)
+        hideSystemBars()
+    }
+
+    private fun prefs() = getSharedPreferences("play", Context.MODE_PRIVATE)
+
+    private fun hideSystemBars() {
+        window.insetsController?.let {
+            it.hide(WindowInsets.Type.systemBars())
+            it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (handle != 0L && thread == null) {
+            thread = EmuThread().also { it.start() }
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        stopThread()
+        if (handle != 0L) Native.flush(handle)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        stopThread()
+        if (handle != 0L) {
+            Native.close(handle)
+            handle = 0L
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hideSystemBars()
+    }
+
+    private fun stopThread() {
+        thread?.let {
+            it.running = false
+            it.join(2000)
+        }
+        thread = null
+    }
+
+    // --- Manettes physiques ---
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        capture?.let { assign ->
+            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode != KeyEvent.KEYCODE_BACK) {
+                assign(event.keyCode)
+                return true
+            }
+        }
+        val fromController = event.source and (InputDevice.SOURCE_GAMEPAD or InputDevice.SOURCE_DPAD or InputDevice.SOURCE_KEYBOARD) != 0
+        if (fromController && !paused && event.keyCode != KeyEvent.KEYCODE_BACK && controllers.onKey(event)) {
+            if (event.action == KeyEvent.ACTION_DOWN && pad.visibility == View.VISIBLE && event.source and InputDevice.SOURCE_GAMEPAD != 0) {
+                pad.visibility = View.GONE // manette branchée : la manette virtuelle s'efface
+            }
+            return true
+        }
+        if (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+            if (event.action == KeyEvent.ACTION_UP) showMenu()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean =
+        (!paused && controllers.onMotion(event)) || super.onGenericMotionEvent(event)
+
+    private fun buttons(): Int = if (paused) 0 else padMask or controllers.keyMask or controllers.axisMask
+
+    // --- Menu ---
+
+    private fun showMenu() {
+        paused = true
+        pad.release()
+        controllers.releaseAll()
+        val padShown = pad.visibility == View.VISIBLE
+        val items = arrayOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
+            "Configurer la manette", "Informations", "Quitter")
+        AlertDialog.Builder(this)
+            .setTitle(game.title)
+            .setItems(items) { _, which ->
+                when (which) {
+                    1 -> {
+                        pad.visibility = if (padShown) View.GONE else View.VISIBLE
+                        prefs().edit().putBoolean("pad_visible", !padShown).apply()
+                        paused = false
+                    }
+                    2 -> showMapping()
+                    3 -> AlertDialog.Builder(this).setTitle("Informations").setMessage(Native.stats(handle))
+                        .setPositiveButton("OK") { _, _ -> paused = false }.setOnCancelListener { paused = false }.show()
+                    4 -> finish()
+                    else -> paused = false
+                }
+            }
+            .setOnCancelListener { paused = false }
+            .show()
+    }
+
+    /** Boutons du système et leurs touches ; un bouton choisi attend la touche à lui associer. */
+    private fun showMapping() {
+        val items = system.buttons.map { b ->
+            val keys = controllers.keysFor(b.id).joinToString(", ") { Controllers.keyName(it) }.ifEmpty { "—" }
+            "${b.label} (${b.id}) : $keys"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Manette — ${system.name}")
+            .setItems(items) { _, which -> waitKey(system.buttons[which]) }
+            .setNeutralButton("Par défaut") { _, _ ->
+                controllers.reset()
+                showMapping()
+            }
+            .setPositiveButton("Terminé") { _, _ -> paused = false }
+            .setOnCancelListener { paused = false }
+            .show()
+    }
+
+    private fun waitKey(button: PadButton) {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("${button.label} (${button.id})")
+            .setMessage("Appuyez sur la touche de la manette ou du clavier à associer.")
+            .setNeutralButton("Aucune touche") { _, _ ->
+                controllers.clear(button.id)
+                capture = null
+                showMapping()
+            }
+            .setNegativeButton("Annuler") { _, _ ->
+                capture = null
+                showMapping()
+            }
+            .create()
+        capture = { code ->
+            controllers.assign(code, button.id)
+            capture = null
+            dialog.dismiss()
+            showMapping()
+        }
+        dialog.setOnKeyListener { _, keyCode, event ->
+            if (keyCode != KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN) {
+                capture?.invoke(keyCode)
+                true
+            } else {
+                false
+            }
+        }
+        dialog.show()
+    }
+
+    // --- Émulation ---
+
+    private inner class EmuThread : Thread("emulation") {
+        @Volatile var running = true
+
+        override fun run() {
+            val (w, h) = screen.size
+            val frame = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            val rate = Native.sampleRate(handle)
+            val audioBuf = ByteBuffer.allocateDirect(rate * 2 * 2 / 10).order(ByteOrder.nativeOrder())
+            val shorts = ShortArray(audioBuf.capacity() / 2)
+            val minBuf = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
+            val track = runCatching {
+                AudioTrack.Builder()
+                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                    .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
+                    .setBufferSizeInBytes(maxOf(minBuf * 2, rate / 10 * 4))
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    .build()
+            }.getOrNull()
+            track?.play()
+            val period = (1_000_000_000.0 / FPS).toLong()
+            var next = System.nanoTime()
+            try {
+                while (running) {
+                    if (paused) {
+                        sleep(20)
+                        next = System.nanoTime()
+                        continue
+                    }
+                    Native.runFrame(handle, buttons(), frame)
+                    frame.rewind()
+                    screen.submit(frame)
+                    audioBuf.clear()
+                    val n = Native.audio(handle, audioBuf)
+                    if (n > 0 && track != null) {
+                        audioBuf.asShortBuffer().get(shorts, 0, n)
+                        track.write(shorts, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+                    }
+                    next += period
+                    val wait = next - System.nanoTime()
+                    if (wait > 0) {
+                        sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
+                    } else if (wait < -200_000_000) {
+                        next = System.nanoTime() // trop en retard : on repart de maintenant
+                    }
+                }
+            } finally {
+                track?.run {
+                    stop()
+                    release()
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val EXTRA_GAME = "game"
+        /** Images par seconde du Game Boy ; les autres systèmes donneront la leur. */
+        const val FPS = 4194304.0 / 70224.0
+    }
+}
+
+/** Image du jeu : en haut de l'écran en portrait (manette dessous), centrée en paysage ; pixels nets. */
+class GameScreen(context: Context, w: Int, h: Int) : View(context) {
+    val size = w to h
+    private val bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
+    @Volatile private var front = 0
+    private val lock = Any()
+    private val paint = Paint().apply { isFilterBitmap = false }
+    private val src = Rect(0, 0, w, h)
+    private val dst = RectF()
+    var onLayoutGame: ((Float) -> Unit)? = null
+
+    /** Nouvelle image (thread de l'émulation). */
+    fun submit(frame: ByteBuffer) {
+        synchronized(lock) {
+            val back = 1 - front
+            bitmaps[back].copyPixelsFromBuffer(frame)
+            front = back
+        }
+        postInvalidateOnAnimation()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        val (iw, ih) = size
+        val portrait = h > w
+        val scale = if (portrait) w.toFloat() / iw else minOf(w.toFloat() / iw, h.toFloat() / ih)
+        val dw = iw * scale
+        val dh = ih * scale
+        val left = (w - dw) / 2
+        val top = if (portrait) h * 0.04f else (h - dh) / 2
+        dst.set(left, top, left + dw, top + dh)
+        onLayoutGame?.invoke(if (portrait) dst.bottom else 0f)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        synchronized(lock) {
+            canvas.drawBitmap(bitmaps[front], src, dst, paint)
+        }
+    }
+}

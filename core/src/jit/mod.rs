@@ -1,0 +1,190 @@
+//! Moteur commun de recompilation : mémoire exécutable, compilateur Cranelift (code machine de l'appareil),
+//! cache des blocs traduits gardé par jeu (traduits à l'import, puis à la volée, puis réutilisés aux
+//! lancements suivants). Chaque système (Game Boy, …) y range ses blocs sous une clé de 32 bits.
+//!
+//! Les blocs n'appellent le runtime que par des pointeurs lus dans l'état de la machine : leur code ne
+//! contient aucune adresse absolue et se recharge tel quel à n'importe quelle adresse.
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use cranelift_codegen::control::ControlPlane;
+use cranelift_codegen::ir::Function;
+use cranelift_codegen::isa::OwnedTargetIsa;
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::Context;
+
+mod exec;
+pub use exec::ExecMemory;
+
+/// Version du format des blocs : un cache d'une autre version est ignoré.
+pub const CACHE_VERSION: u32 = 1;
+
+/// Fonction d'un bloc traduit : reçoit l'état de la machine, rend le nombre de cycles écoulés.
+pub type BlockFn = unsafe extern "C" fn(*mut u8) -> u32;
+
+#[derive(Default)]
+pub struct KeyHasher(u64);
+impl Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100000001B3);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.0 = (v as u64).wrapping_mul(0x9E3779B97F4A7C15);
+    }
+}
+
+pub fn make_isa() -> Result<OwnedTargetIsa, String> {
+    let mut flags = settings::builder();
+    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    flags.set("enable_probestack", "false").map_err(|e| e.to_string())?;
+    flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
+    let builder = cranelift_native::builder().map_err(|e| format!("processeur non géré : {e}"))?;
+    builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
+}
+
+/// Blocs traduits d'un jeu.
+pub struct Jit {
+    pub isa: OwnedTargetIsa,
+    memory: ExecMemory,
+    blocks: HashMap<u32, BlockFn, BuildHasherDefault<KeyHasher>>,
+    /// Code de chaque bloc (clé, octets), pour l'écrire dans le cache du jeu.
+    saved: Vec<(u32, Vec<u8>)>,
+    /// Blocs ajoutés depuis la dernière écriture du cache.
+    unsaved: usize,
+    cache_dir: Option<PathBuf>,
+    /// Empreinte du jeu : un cache fait pour un autre fichier est ignoré.
+    rom_hash: u64,
+    pub compiled: u64,
+    pub loaded: u64,
+    /// Blocs que le traducteur a refusés (exécutés par l'interpréteur).
+    pub refused: HashMap<u32, (), BuildHasherDefault<KeyHasher>>,
+}
+
+impl Jit {
+    /// `cache_dir` : dossier du jeu où le code traduit est gardé (et la mémoire exécutable, sur Android).
+    pub fn new(cache_dir: Option<&Path>, rom_hash: u64) -> Result<Jit, String> {
+        let isa = make_isa()?;
+        let memory = ExecMemory::new(cache_dir)?;
+        let mut jit = Jit {
+            isa,
+            memory,
+            blocks: HashMap::default(),
+            saved: Vec::new(),
+            unsaved: 0,
+            cache_dir: cache_dir.map(Path::to_path_buf),
+            rom_hash,
+            compiled: 0,
+            loaded: 0,
+            refused: HashMap::default(),
+        };
+        jit.load_cache();
+        Ok(jit)
+    }
+
+    #[inline]
+    pub fn get(&self, key: u32) -> Option<BlockFn> {
+        self.blocks.get(&key).copied()
+    }
+
+    pub fn len(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Compile la fonction d'un bloc et la rend exécutable.
+    pub fn compile(&mut self, key: u32, func: Function) -> Result<BlockFn, String> {
+        let mut ctx = Context::for_function(func);
+        let code = ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
+        if !code.buffer.relocs().is_empty() {
+            return Err("code avec relocalisations".into());
+        }
+        let bytes = code.code_buffer().to_vec();
+        let f = self.install(key, &bytes)?;
+        self.saved.push((key, bytes));
+        self.unsaved += 1;
+        self.compiled += 1;
+        Ok(f)
+    }
+
+    fn install(&mut self, key: u32, bytes: &[u8]) -> Result<BlockFn, String> {
+        let ptr = self.memory.place(bytes)?;
+        // SAFETY : code produit par Cranelift pour la convention d'appel C de l'appareil.
+        let f: BlockFn = unsafe { std::mem::transmute::<*const u8, BlockFn>(ptr) };
+        self.blocks.insert(key, f);
+        Ok(f)
+    }
+
+    fn cache_file(&self) -> Option<PathBuf> {
+        self.cache_dir.as_ref().map(|d| d.join(format!("blocks-{}.bin", std::env::consts::ARCH)))
+    }
+
+    /// Relit les blocs traduits lors des parties précédentes (ou à l'import).
+    fn load_cache(&mut self) {
+        let Some(path) = self.cache_file() else { return };
+        let Ok(mut file) = std::fs::File::open(&path) else { return };
+        let mut data = Vec::new();
+        if file.read_to_end(&mut data).is_err() || data.len() < 16 {
+            return;
+        }
+        let u32_at = |d: &[u8], i: usize| u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        if u32_at(&data, 0) != CACHE_VERSION || u64::from_le_bytes(data[4..12].try_into().unwrap()) != self.rom_hash {
+            return;
+        }
+        let count = u32_at(&data, 12) as usize;
+        let mut at = 16;
+        for _ in 0..count {
+            if at + 8 > data.len() {
+                break;
+            }
+            let key = u32_at(&data, at);
+            let len = u32_at(&data, at + 4) as usize;
+            at += 8;
+            if at + len > data.len() {
+                break;
+            }
+            let bytes = data[at..at + len].to_vec();
+            at += len;
+            if self.install(key, &bytes).is_ok() {
+                self.saved.push((key, bytes));
+                self.loaded += 1;
+            }
+        }
+    }
+
+    /// Écrit le cache du jeu s'il a des blocs nouveaux.
+    pub fn save_cache(&mut self) {
+        if self.unsaved == 0 {
+            return;
+        }
+        let Some(path) = self.cache_file() else { return };
+        let mut out = Vec::with_capacity(16 + self.saved.iter().map(|(_, b)| b.len() + 8).sum::<usize>());
+        out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.rom_hash.to_le_bytes());
+        out.extend_from_slice(&(self.saved.len() as u32).to_le_bytes());
+        for (key, bytes) in &self.saved {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let tmp = path.with_extension("tmp");
+        let ok = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&out)).is_ok();
+        if ok && std::fs::rename(&tmp, &path).is_ok() {
+            self.unsaved = 0;
+        }
+    }
+}
+
+/// Empreinte d'un fichier (FNV-1a 64 bits).
+pub fn hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF29CE484222325;
+    for &b in data {
+        h = (h ^ b as u64).wrapping_mul(0x100000001B3);
+    }
+    h
+}
