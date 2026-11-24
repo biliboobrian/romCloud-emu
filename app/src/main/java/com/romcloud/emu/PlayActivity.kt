@@ -122,7 +122,7 @@ class PlayActivity : Activity() {
         }
         val fromController = event.source and (InputDevice.SOURCE_GAMEPAD or InputDevice.SOURCE_DPAD or InputDevice.SOURCE_KEYBOARD) != 0
         if (fromController && !paused && event.keyCode != KeyEvent.KEYCODE_BACK && controllers.onKey(event)) {
-            if (event.action == KeyEvent.ACTION_DOWN && pad.visibility == View.VISIBLE && event.source and InputDevice.SOURCE_GAMEPAD != 0) {
+            if (event.action == KeyEvent.ACTION_DOWN && pad.visibility == View.VISIBLE && Controllers.isGamepad(event.device)) {
                 pad.visibility = View.GONE // manette branchée : la manette virtuelle s'efface
             }
             return true

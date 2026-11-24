@@ -89,9 +89,19 @@ class Controllers(private val context: Context, private val system: EmuSystem) {
             val im = context.getSystemService(Context.INPUT_SERVICE) as InputManager
             return im.inputDeviceIds.any { id ->
                 val d = im.getInputDevice(id) ?: return@any false
-                !d.isVirtual && (d.sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
-                    d.sources and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK)
+                isGamepad(d)
             }
+        }
+
+        /**
+         * Manette externe : les capteurs du téléphone se déclarent parfois manette (le lecteur
+         * d'empreintes « uinput-fpc » des Xiaomi : SOURCE_GAMEPAD), d'où la condition « externe ».
+         */
+        fun isGamepad(d: InputDevice?): Boolean {
+            if (d == null || d.isVirtual) return false
+            if (android.os.Build.VERSION.SDK_INT >= 29 && !d.isExternal) return false
+            return d.sources and InputDevice.SOURCE_GAMEPAD == InputDevice.SOURCE_GAMEPAD ||
+                d.sources and InputDevice.SOURCE_JOYSTICK == InputDevice.SOURCE_JOYSTICK
         }
 
         fun keyName(code: Int): String = KeyEvent.keyCodeToString(code).removePrefix("KEYCODE_").replace('_', ' ')
