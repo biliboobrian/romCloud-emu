@@ -348,9 +348,26 @@ impl Rdp {
         let (si, ti_) = (s >> 5, t >> 5);
         let max_s = ((tile.sh as i32) - (tile.sl as i32)) >> 2;
         let max_t = ((tile.th as i32) - (tile.tl as i32)) >> 2;
-        let si = Self::wrap(si, tile.mask_s, tile.ms, tile.cs, max_s);
-        let tt = Self::wrap(ti_, tile.mask_t, tile.mt, tile.ct, max_t);
-        self.texel(ti, si, tt)
+        let (mask_s, ms, cs, mask_t, mt, ct) = (tile.mask_s, tile.ms, tile.cs, tile.mask_t, tile.mt, tile.ct);
+        let ws = |v: i32| Self::wrap(v, mask_s, ms, cs, max_s);
+        let wt = |v: i32| Self::wrap(v, mask_t, mt, ct, max_t);
+        // Filtrage bilinéaire demandé (hors mode copie) : quatre texels voisins pondérés.
+        if (self.modes >> 45) & 1 != 0 && self.cycle_type() < 2 {
+            let (fs, ft) = (s & 31, t & 31);
+            let (s0, s1, t0, t1) = (ws(si), ws(si + 1), wt(ti_), wt(ti_ + 1));
+            let a = self.texel(ti, s0, t0);
+            let b = self.texel(ti, s1, t0);
+            let c = self.texel(ti, s0, t1);
+            let d = self.texel(ti, s1, t1);
+            let mut out = [0; 4];
+            for k in 0..4 {
+                let top = a[k] * (32 - fs) + b[k] * fs;
+                let bot = c[k] * (32 - fs) + d[k] * fs;
+                out[k] = (top * (32 - ft) + bot * ft) >> 10;
+            }
+            return out;
+        }
+        self.texel(ti, ws(si), wt(ti_))
     }
 
     // --- Combineur et mélangeur ---
@@ -526,6 +543,10 @@ impl Rdp {
         }
         let m = self.modes;
         if m & 1 != 0 && c[3] < self.blend[3].max(1) && c[3] == 0 || (m & 1 != 0 && c[3] < self.blend[3]) {
+            return;
+        }
+        // Alpha servant de couverture (bords découpés des textures) : pixel sans couverture non écrit.
+        if m & (1 << 13) != 0 && !(m & (1 << 14) != 0) && (c[3] >> 5) == 0 {
             return;
         }
         let z = if m & (1 << 2) != 0 { self.prim_z << 3 } else { z };
@@ -716,7 +737,11 @@ impl Rdp {
                 if !self.in_scissor(x, y) {
                     continue;
                 }
-                let dx = x as f64 + 0.5 - x_major;
+                // Valeurs (couleur, texture, profondeur) prises au coin du pixel et en haut de la ligne,
+                // comme le RDP : au centre, les pixels de bord dépassent du triangle et la texture bouclait
+                // jusqu'à son autre bord (points parasites).
+                let dx = x as f64 - x_major;
+                let dy = y as f64 - y_top;
                 let val = |a: (f64, f64, f64)| a.0 + a.2 * dy + a.1 * dx;
                 let shade_c = if shade { [val(sh[0]), val(sh[1]), val(sh[2]), val(sh[3])].map(|v| (v as i32).clamp(0, 255)) } else { [0; 4] };
                 let (tex0, tex1) = if tex {
