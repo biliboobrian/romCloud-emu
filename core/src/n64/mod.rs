@@ -1,0 +1,382 @@
+//! Nintendo 64 (en cours) : processeur VR4300, bus, démarrage refait en Rust, image (VI), son (AI).
+//!
+//! Étape 1 : le processeur passe par son interpréteur de référence, uniquement dans l'outil en ligne de
+//! commande (le système n'est pas encore proposé dans l'application) ; viendront ensuite le recompilateur
+//! du VR4300 (vérifié contre l'interpréteur), celui du RSP, et le RDP.
+pub mod bus;
+pub mod vr4300;
+
+use std::path::{Path, PathBuf};
+
+use crate::system::{Machine, SystemInfo};
+use bus::{N64Bus, MI_SP};
+use vr4300::Vr4300;
+
+const CPU_HZ: f64 = 93_750_000.0;
+
+#[repr(C)]
+pub struct N64 {
+    pub cpu: Vr4300,
+    pub bus: N64Bus,
+    pub dir: Option<PathBuf>,
+    pub cic: u32,
+    pub instructions: u64,
+    pub rsp_tasks: u64,
+    frame: Vec<u32>,
+    width: u32,
+    height: u32,
+    audio: Vec<i16>,
+    /// Échantillons du tampon AI en cours déjà joués.
+    ai_pos: f64,
+    history: Vec<(u32, u32, u32, u32)>,
+    dumped: bool,
+}
+
+/// Remet la cartouche dans l'ordre des octets de la console (.z64) depuis .v64 (octets échangés) ou .n64
+/// (mots inversés).
+fn normalize(mut rom: Vec<u8>) -> Vec<u8> {
+    match rom.get(0..4) {
+        Some([0x37, 0x80, 0x40, 0x12]) => {
+            for c in rom.chunks_exact_mut(2) {
+                c.swap(0, 1);
+            }
+        }
+        Some([0x40, 0x12, 0x37, 0x80]) => {
+            for c in rom.chunks_exact_mut(4) {
+                c.reverse();
+            }
+        }
+        _ => {}
+    }
+    rom
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+impl N64 {
+    pub fn new(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<N64>, String> {
+        if rom.len() < 0x101000 {
+            return Err("fichier trop court pour une cartouche de Nintendo 64".into());
+        }
+        let rom = normalize(rom);
+        if rom[0..4] != [0x80, 0x37, 0x12, 0x40] {
+            return Err("en-tête de cartouche de Nintendo 64 non reconnu".into());
+        }
+        // Région : codes européens et australiens en PAL.
+        let pal = matches!(rom[0x3E], b'D' | b'F' | b'I' | b'P' | b'S' | b'U' | b'X' | b'Y');
+        // Puce de protection (CIC) : d'après le programme de démarrage de la cartouche.
+        let cic = match crc32(&rom[0x40..0x1000]) {
+            0x6170_A4A1 => 6101,
+            0x90BB_6CB5 => 6102,
+            0x0B05_0EE0 => 6103,
+            0x98BC_2C86 => 6105,
+            0xACC8_580A => 6106,
+            _ => 6102,
+        };
+        let mut n = Box::new(N64 {
+            cpu: Vr4300::new(),
+            bus: N64Bus::new(rom, pal),
+            dir: dir.map(Path::to_path_buf),
+            cic,
+            instructions: 0,
+            rsp_tasks: 0,
+            frame: vec![0xFF00_0000; 320 * 240],
+            width: 320,
+            height: 240,
+            audio: Vec::new(),
+            ai_pos: 0.0,
+            history: Vec::new(),
+            dumped: false,
+        });
+        n.boot();
+        if let Some(save) = n.save_path().and_then(|p| std::fs::read(p).ok()) {
+            n.load_ram(&save);
+        }
+        Ok(n)
+    }
+
+    pub fn title(&self) -> String {
+        let t = &self.bus.rom[0x20..0x34];
+        t.iter().map(|&c| if c.is_ascii_graphic() || c == b' ' { c as char } else { ' ' }).collect::<String>().trim().to_string()
+    }
+
+    fn save_path(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("cartouche.sav"))
+    }
+
+    /// Démarrage refait (sans la ROM du PIF ni le programme de démarrage de la console) : l'état que
+    /// ce programme laisse à la fin, puis le premier Mo du jeu copié en RDRAM et le saut à son entrée.
+    fn boot(&mut self) {
+        let rom = self.bus.rom.clone();
+        let entry = u32::from_be_bytes([rom[8], rom[9], rom[10], rom[11]]);
+        let seed: u64 = match self.cic {
+            6101 | 6102 => 0x3F,
+            6103 => 0x78,
+            6105 => 0x91,
+            6106 => 0x85,
+            _ => 0x3F,
+        };
+        let sx = |v: u32| v as i32 as i64 as u64;
+        let c = &mut self.cpu;
+        c.gpr[11] = sx(0xA400_0040);
+        c.gpr[19] = 0; // cartouche
+        c.gpr[20] = if self.bus.pal { 0 } else { 1 }; // téléviseur
+        c.gpr[21] = 0; // démarrage à froid
+        c.gpr[22] = seed;
+        c.gpr[23] = 0;
+        c.gpr[29] = sx(0xA400_1FF0);
+        c.gpr[31] = sx(0xA400_1550);
+        c.set_pc(sx(entry));
+        // Réglages de l'interface parallèle d'après l'en-tête.
+        self.bus.pi[5] = rom[3] as u32; // latence
+        self.bus.pi[6] = rom[2] as u32; // durée d'impulsion
+        self.bus.pi[7] = (rom[1] & 0x0F) as u32; // taille de page
+        self.bus.pi[8] = (rom[1] >> 4) as u32; // relâchement
+        // Programme de démarrage en DMEM, premier Mo du jeu en RDRAM.
+        self.bus.dmem.copy_from_slice(&rom[0..0x1000]);
+        let dst = (entry & 0x00FF_FFFF) as usize;
+        let n = 0x10_0000.min(rom.len() - 0x1000);
+        self.bus.rdram[dst..dst + n].copy_from_slice(&rom[0x1000..0x1000 + n]);
+        // Variables du système laissées par le démarrage : type de téléviseur, de support, adresse de la
+        // cartouche, type de démarrage, puce, version, taille de la RDRAM (8 Mo, extension comprise).
+        let tv = if self.bus.pal { 0 } else { 1 };
+        for (at, v) in [(0x300usize, tv), (0x304, 0), (0x308, 0xB000_0000u32), (0x30C, 0), (0x310, seed as u32), (0x314, 0), (0x318, 8 << 20)] {
+            self.bus.rdram[at..at + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        if self.cic == 6105 {
+            self.bus.rdram[0x3F0..0x3F4].copy_from_slice(&(8u32 << 20).to_be_bytes());
+        }
+        self.bus.ri = [0x0E, 0x40, 0, 0x14, 0, 0, 0, 0];
+        self.bus.vi[0] = 0;
+    }
+
+    /// Le RSP n'est pas encore là : sa tâche est considérée comme terminée aussitôt.
+    fn run_rsp_stub(&mut self) {
+        self.bus.sp_started = false;
+        self.rsp_tasks += 1;
+        self.bus.sp_status |= bus::SP_HALT | bus::SP_BROKE;
+        if self.bus.sp_status & bus::SP_INTR_BREAK != 0 {
+            self.bus.raise(MI_SP);
+        }
+    }
+
+    fn run_cpu(&mut self, cycles: u64) {
+        let end = self.cpu.cycles + cycles;
+        let trace = std::env::var("N64_TRACE_HIST").is_ok();
+        while self.cpu.cycles < end {
+            let mi = self.bus.mi_pending();
+            self.cpu.set_ip(2, mi);
+            self.cpu.check_interrupts();
+            if trace {
+                let pc = self.cpu.pc as u32;
+                let op = self.cpu.translate_quiet(pc, false).map(|p| vr4300::Bus::read32(&mut self.bus, p)).unwrap_or(0);
+                self.history.push((pc, op, self.cpu.gpr[31] as u32, self.cpu.gpr[26] as u32));
+                if self.history.len() > 60 {
+                    self.history.remove(0);
+                }
+                let zeros = self.history.len() >= 16 && self.history[self.history.len() - 16..].iter().all(|h| h.1 == 0);
+                if zeros && !self.dumped {
+                    self.dumped = true;
+                    for (p, o, ra, k0) in &self.history {
+                        eprintln!("{p:08X} {o:08X}  ra {ra:08X} k0 {k0:08X}");
+                    }
+                }
+            }
+            let c = self.cpu.step(&mut self.bus);
+            self.instructions += 1;
+            self.cpu.tick(c);
+            if self.bus.sp_started {
+                self.run_rsp_stub();
+            }
+        }
+    }
+
+    fn fps(&self) -> f64 {
+        if self.bus.pal {
+            50.0
+        } else {
+            60.0
+        }
+    }
+
+    /// Fréquence du son choisie par le jeu.
+    fn ai_rate(&self) -> f64 {
+        let clock = if self.bus.pal { 49_656_530.0 } else { 48_681_812.0 };
+        if self.bus.ai_dacrate == 0 {
+            44_100.0
+        } else {
+            clock / (self.bus.ai_dacrate as f64 + 1.0)
+        }
+    }
+
+    /// Son d'une ligne : lecture des tampons AI à leur fréquence, rééchantillonnés à 44,1 kHz.
+    fn run_audio(&mut self, seconds: f64) {
+        let out_n = (seconds * 44_100.0) as usize + if self.audio.len() % 2 == 0 { 0 } else { 0 };
+        let step = self.ai_rate() / 44_100.0;
+        for _ in 0..out_n {
+            let Some(&(addr, len)) = self.bus.ai_fifo.first() else {
+                self.audio.push(0);
+                self.audio.push(0);
+                continue;
+            };
+            let frames = (len / 4) as f64;
+            let i = self.ai_pos as u32;
+            let a = (addr + i * 4) as usize & (bus::RDRAM_SIZE - 1);
+            let l = i16::from_be_bytes([self.bus.rdram[a], self.bus.rdram[(a + 1) & (bus::RDRAM_SIZE - 1)]]);
+            let r = i16::from_be_bytes([self.bus.rdram[(a + 2) & (bus::RDRAM_SIZE - 1)], self.bus.rdram[(a + 3) & (bus::RDRAM_SIZE - 1)]]);
+            self.audio.push(l);
+            self.audio.push(r);
+            self.ai_pos += step;
+            if self.ai_pos >= frames {
+                self.ai_pos -= frames;
+                self.bus.ai_fifo.remove(0);
+                if !self.bus.ai_fifo.is_empty() {
+                    self.bus.raise(bus::MI_AI);
+                } else {
+                    self.ai_pos = 0.0;
+                }
+            }
+        }
+    }
+
+    /// Image de la RDRAM désignée par le VI (16 ou 32 bits par pixel).
+    fn scan_out(&mut self) {
+        let vi = &self.bus.vi;
+        let ctrl = vi[0];
+        let origin = vi[1] & 0x00FF_FFFF;
+        let fb_w = (vi[2] & 0xFFF).max(1);
+        let h_start = (vi[9] >> 16) & 0x3FF;
+        let h_end = vi[9] & 0x3FF;
+        let v_start = (vi[10] >> 16) & 0x3FF;
+        let v_end = vi[10] & 0x3FF;
+        let x_scale = (vi[12] & 0xFFF).max(1);
+        let y_scale = (vi[13] & 0xFFF).max(1);
+        let w = (((h_end.saturating_sub(h_start)) * x_scale) >> 10).clamp(1, 640);
+        let h = ((((v_end.saturating_sub(v_start)) >> 1) * y_scale) >> 10).clamp(1, 480);
+        if ctrl & 3 < 2 || origin == 0 {
+            self.width = 320;
+            self.height = 240;
+            self.frame.clear();
+            self.frame.resize(320 * 240, 0xFF00_0000);
+            return;
+        }
+        self.width = w;
+        self.height = h;
+        self.frame.clear();
+        self.frame.reserve((w * h) as usize);
+        let bpp32 = ctrl & 3 == 3;
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * fb_w + x;
+                let px = if bpp32 {
+                    let a = (origin + i * 4) as usize & (bus::RDRAM_SIZE - 1);
+                    let (r, g, b) = (self.bus.rdram[a], self.bus.rdram[(a + 1) & (bus::RDRAM_SIZE - 1)], self.bus.rdram[(a + 2) & (bus::RDRAM_SIZE - 1)]);
+                    0xFF00_0000 | (b as u32) << 16 | (g as u32) << 8 | r as u32
+                } else {
+                    let a = (origin + i * 2) as usize & (bus::RDRAM_SIZE - 1);
+                    let c = u16::from_be_bytes([self.bus.rdram[a], self.bus.rdram[(a + 1) & (bus::RDRAM_SIZE - 1)]]) as u32;
+                    let (r, g, b) = ((c >> 11) & 31, (c >> 6) & 31, (c >> 1) & 31);
+                    let e = |v: u32| (v << 3) | (v >> 2);
+                    0xFF00_0000 | e(b) << 16 | e(g) << 8 | e(r)
+                };
+                self.frame.push(px);
+            }
+        }
+    }
+}
+
+impl Machine for N64 {
+    fn info(&self) -> SystemInfo {
+        SystemInfo { width: self.width, height: self.height, fps: self.fps(), sample_rate: 44_100 }
+    }
+
+    fn run_frame(&mut self, buttons: u32) {
+        self.bus.buttons = buttons & 0x3FFF;
+        // Stick analogique : directions de la croix en attendant le stick de l'application.
+        let axis = |neg: u32, pos: u32| -> i8 {
+            if buttons & pos != 0 {
+                80
+            } else if buttons & neg != 0 {
+                -80
+            } else {
+                0
+            }
+        };
+        self.bus.stick = (axis(1 << 16, 1 << 17), axis(1 << 19, 1 << 18));
+        let halflines = (self.bus.vi[6] & 0x3FF).max(if self.bus.pal { 625 } else { 525 });
+        let lines = (halflines + 1) / 2;
+        let per_line = CPU_HZ / self.fps() / lines as f64;
+        for line in 0..lines {
+            self.bus.vi_line = line;
+            if (line << 1) == (self.bus.vi[3] & 0x3FE) {
+                self.bus.raise(bus::MI_VI);
+            }
+            self.run_cpu(per_line as u64);
+            self.run_audio(1.0 / self.fps() / lines as f64);
+        }
+        self.scan_out();
+    }
+
+    fn frame(&self) -> &[u32] {
+        &self.frame
+    }
+
+    fn take_audio(&mut self, out: &mut Vec<i16>) {
+        out.append(&mut self.audio);
+    }
+
+    fn save_ram(&self) -> Option<Vec<u8>> {
+        let mut v = self.bus.eeprom.clone();
+        v.extend_from_slice(&self.bus.sram);
+        Some(v)
+    }
+
+    fn load_ram(&mut self, data: &[u8]) {
+        let e = data.len().min(self.bus.eeprom.len());
+        self.bus.eeprom[..e].copy_from_slice(&data[..e]);
+        if data.len() > 2048 {
+            let s = (data.len() - 2048).min(self.bus.sram.len());
+            self.bus.sram[..s].copy_from_slice(&data[2048..2048 + s]);
+        }
+    }
+
+    fn precompile(&mut self) -> usize {
+        0
+    }
+
+    fn flush(&mut self) {
+        if self.bus.save_dirty {
+            if let (Some(p), Some(d)) = (self.save_path(), self.save_ram()) {
+                if std::fs::write(&p, &d).is_ok() {
+                    self.bus.save_dirty = false;
+                }
+            }
+        }
+    }
+
+    fn stats(&self) -> String {
+        format!(
+            "{} ({}, CIC {}) : {} instructions, {} tâches du RSP ; PC {:08X}, VI origine {:06X} largeur {} ctrl {:X}, MI {:02X}/{:02X}",
+            self.title(),
+            if self.bus.pal { "PAL" } else { "NTSC" },
+            self.cic,
+            self.instructions,
+            self.rsp_tasks,
+            self.cpu.pc as u32,
+            self.bus.vi[1],
+            self.bus.vi[2],
+            self.bus.vi[0],
+            self.bus.mi_intr,
+            self.bus.mi_mask
+        )
+    }
+}

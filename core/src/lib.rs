@@ -9,6 +9,7 @@ pub mod xbrz;
 pub mod gb;
 pub mod jit;
 pub mod md;
+pub mod n64;
 pub mod snes;
 pub mod system;
 
