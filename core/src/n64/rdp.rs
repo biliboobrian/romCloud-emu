@@ -714,8 +714,10 @@ impl Rdp {
         let persp = (self.modes >> 51) & 1 != 0;
         let y_top = yh.floor();
         let (_, syh, _, syl) = self.scissor;
-        let first = (yh.ceil() as i32).max(syh >> 2);
-        let last = (yl.ceil() as i32).min(syl >> 2);
+        // Lignes dont le centre est dans [yh, yl) : la première est arrondi_sup(yh − ½) (avec arrondi_sup(yh),
+        // la première ligne d'un triangle sautait quand yh tombait dans la moitié haute d'une ligne).
+        let first = ((yh - 0.5).ceil() as i32).max(syh >> 2);
+        let last = ((yl - 0.5).ceil() as i32).min(syl >> 2);
         for y in first..last {
             let yc = y as f64 + 0.5;
             if yc < yh || yc >= yl {
