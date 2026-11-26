@@ -2,6 +2,10 @@
 //! à 7, dont le mode 7 et sa transformation), sprites, fenêtres, mélange de couleurs entre l'écran
 //! principal et le second écran, luminosité. Image de 256 × 224 entiers 0xAABBGGRR.
 //! Pas encore : mosaïque, décalage par tuile (modes 2, 4, 6), haute résolution (modes 5, 6), entrelacé.
+//!
+//! Rendu par plans (lissage « HD », voir hd.rs) : si `capture` est actif, chaque plan de l'écran principal
+//! et du second écran (BG1 à BG4, sprites) est aussi gardé à part, ligne par ligne, avec sa transparence, ses priorités et les
+//! effets de couleur de chaque pixel ; les plans sont ensuite agrandis séparément et recomposés.
 
 pub const WIDTH: usize = 256;
 pub const HEIGHT: usize = 224;
@@ -59,6 +63,56 @@ pub struct Ppu {
     obj_range_over: bool,
     /// Mise au point : registres de composition relevés à chaque ligne.
     pub line_regs: Vec<[u8; 6]>,
+    /// Plans gardés à part pour le rendu par plans (None : désactivé).
+    pub capture: Option<Box<LayerCapture>>,
+}
+
+/// Effets de couleur d'un pixel de l'image (rendu par plans).
+pub const POST_MATH: u8 = 1;
+pub const POST_SUB: u8 = 2;
+pub const POST_HALF: u8 = 4;
+pub const POST_BLACK: u8 = 8;
+/// L'autre couleur du mélange vient du second écran (sinon de la couleur fixe).
+pub const POST_OTHER_SUB: u8 = 16;
+
+/// Plans de l'écran principal d'une image, ligne par ligne.
+#[derive(Clone)]
+pub struct LayerCapture {
+    /// Écran principal (0 à 4) puis second écran (5 à 9) : BG1 à BG4 puis sprites ; couleur 0xAABBGGRR,
+    /// 0 si transparent (ou caché par une fenêtre).
+    pub layers: [Vec<u32>; 10],
+    /// Priorité de chaque pixel opaque (z + 1 ; 0 : transparent).
+    pub z: [Vec<u8>; 10],
+    /// Couleur fixe du mélange (0xAABBGGRR), par ligne.
+    pub fixed: Vec<u32>,
+    /// Couleur du fond (0xAABBGGRR), par ligne.
+    pub backdrop: Vec<u32>,
+    /// Effets de couleur (POST_*) et couleur de l'autre écran, par pixel.
+    pub post: Vec<u8>,
+    pub other: Vec<u32>,
+    /// Luminosité (0 à 15), par ligne.
+    pub bright: Vec<u8>,
+}
+
+impl LayerCapture {
+    pub fn new() -> LayerCapture {
+        let n = WIDTH * HEIGHT;
+        LayerCapture {
+            layers: std::array::from_fn(|_| vec![0; n]),
+            z: std::array::from_fn(|_| vec![0; n]),
+            backdrop: vec![0xFF00_0000; HEIGHT],
+            fixed: vec![0xFF00_0000; HEIGHT],
+            post: vec![0; n],
+            other: vec![0; n],
+            bright: vec![15; HEIGHT],
+        }
+    }
+}
+
+impl Default for LayerCapture {
+    fn default() -> Self {
+        LayerCapture::new()
+    }
 }
 
 /// Pixel d'un plan : couleur (0 transparent), priorité, drapeau de mélange pour les sprites.
@@ -129,6 +183,7 @@ impl Ppu {
             counters_latched: false,
             obj_range_over: false,
             line_regs: vec![[0; 6]; 240],
+            capture: None,
         }
     }
 
@@ -602,8 +657,32 @@ BG{} ligne {row} :", bg + 1);
         }
     }
 
-    /// Plans visibles d'un écran (masque TM ou TS), fenêtres appliquées (TMW ou TSW).
-    fn screen(&mut self, y: u16, layers: u8, wmask: u8) -> [Px; WIDTH] {
+    /// Plan `index` de la ligne `row` gardé à part (rendu par plans), fenêtre appliquée ; `slot` : place
+    /// dans la capture (5 de plus pour le second écran).
+    fn capture_layer(&mut self, row: usize, index: usize, slot: usize, layer: &[Px; WIDTH], wmask: u8) {
+        let windowed = wmask & (1 << index) != 0;
+        let cols: Vec<(u32, u8)> = (0..WIDTH)
+            .map(|x| {
+                let p = layer[x];
+                if !p.opaque || (windowed && self.window(index, x as u8)) {
+                    (0, 0)
+                } else {
+                    (bgr(self.rgb_of(&p, true)), p.z + 1)
+                }
+            })
+            .collect();
+        if let Some(cap) = self.capture.as_mut() {
+            let o = row * WIDTH;
+            for (x, (c, z)) in cols.into_iter().enumerate() {
+                cap.layers[slot][o + x] = c;
+                cap.z[slot][o + x] = z;
+            }
+        }
+    }
+
+    /// Plans visibles d'un écran (masque TM ou TS), fenêtres appliquées (TMW ou TSW) ; `capture` : (ligne,
+    /// premier emplacement) à garder plan par plan.
+    fn screen(&mut self, y: u16, layers: u8, wmask: u8, capture: Option<(usize, usize)>) -> [Px; WIDTH] {
         let mut out = [Px::default(); WIDTH];
         let mode = self.bgmode & 7;
         let bg3_high = self.bgmode & 8 != 0;
@@ -637,11 +716,17 @@ BG{} ligne {row} :", bg + 1);
                 }
                 self.render_bg(bg, y, &mut layer_px, zbg[bg].0, zbg[bg].1);
             }
+            if let Some((row, first)) = capture {
+                self.capture_layer(row, bg, first + bg, &layer_px, wmask);
+            }
             self.merge(&mut out, &layer_px, bg, wmask);
         }
         if layers & 0x10 != 0 {
             layer_px.fill(Px::default());
             self.render_obj(y, &mut layer_px, zobj);
+            if let Some((row, first)) = capture {
+                self.capture_layer(row, 4, first + 4, &layer_px, wmask);
+            }
             self.merge(&mut out, &layer_px, 4, wmask);
         }
         out
@@ -675,6 +760,15 @@ BG{} ligne {row} :", bg + 1);
         }
         self.line_regs[y] = [self.bgmode, self.tm, self.ts, self.cgwsel, self.cgadsub, self.inidisp];
         let row = y * WIDTH;
+        if let Some(cap) = self.capture.as_mut() {
+            for l in 0..10 {
+                cap.layers[l][row..row + WIDTH].fill(0);
+                cap.z[l][row..row + WIDTH].fill(0);
+            }
+            cap.post[row..row + WIDTH].fill(0);
+            cap.backdrop[y] = 0xFF00_0000;
+            cap.bright[y] = 0;
+        }
         if self.inidisp & 0x80 != 0 {
             self.frame[row..row + WIDTH].fill(0xFF00_0000);
             return;
@@ -682,10 +776,16 @@ BG{} ligne {row} :", bg + 1);
         // Mise au point : RCN_SNES_LAYERS=<masque> impose les plans de l'écran principal (1 BG1, 2 BG2, 4 BG3, 8 BG4, 16 sprites).
         static FORCED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
         let tm = FORCED.get_or_init(|| std::env::var("RCN_SNES_LAYERS").ok().and_then(|v| v.parse::<u8>().ok())).unwrap_or(self.tm);
-        let main = self.screen(line, tm, self.tmw);
+        let capturing = self.capture.is_some();
+        let main = self.screen(line, tm, self.tmw, if capturing { Some((y, 0)) } else { None });
         let math_on = self.cgadsub & 0x3F != 0;
-        let sub = if math_on && self.cgwsel & 2 != 0 { Some(self.screen(line, self.ts, self.tsw)) } else { None };
+        let sub = if math_on && self.cgwsel & 2 != 0 { Some(self.screen(line, self.ts, self.tsw, if capturing { Some((y, 5)) } else { None })) } else { None };
         let fixed = (self.fixed[0] as u16) | ((self.fixed[1] as u16) << 5) | ((self.fixed[2] as u16) << 10);
+        if let Some(cap) = self.capture.as_mut() {
+            cap.fixed[y] = bgr(fixed);
+            cap.backdrop[y] = bgr(self.cgram[0]);
+            cap.bright[y] = (self.inidisp & 0x0F) as u8;
+        }
         let bright = (self.inidisp & 0x0F) as u32;
         for x in 0..WIDTH {
             let m = &main[x];
@@ -698,9 +798,12 @@ BG{} ligne {row} :", bg + 1);
                 2 => win,
                 _ => true,
             };
+            let mut post = 0;
             if region(self.cgwsel >> 6) {
                 color = 0;
+                post |= POST_BLACK;
             }
+            let mut other_c = 0;
             if math && math_on && !region(self.cgwsel >> 4) {
                 let (other, sub_transparent) = match &sub {
                     Some(s) if s[x].opaque => (self.rgb_of(&s[x], true), false),
@@ -709,6 +812,15 @@ BG{} ligne {row} :", bg + 1);
                 };
                 let half = self.cgadsub & 0x40 != 0 && !sub_transparent && !region(self.cgwsel >> 6);
                 color = blend(color, other, self.cgadsub & 0x80 != 0, half);
+                post |= POST_MATH | if self.cgadsub & 0x80 != 0 { POST_SUB } else { 0 } | if half { POST_HALF } else { 0 };
+                if sub.is_some() {
+                    post |= POST_OTHER_SUB;
+                }
+                other_c = bgr(other);
+            }
+            if let Some(cap) = self.capture.as_mut() {
+                cap.post[row + x] = post;
+                cap.other[row + x] = other_c;
             }
             let mut c = bgr(color);
             if bright < 15 {

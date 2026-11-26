@@ -123,6 +123,7 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_size(_: Env, _: JObje
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setFilter(_: Env, _: JObject, h: i64, filter: i32) {
     if let Some(h) = handle(h) {
         h.filter = crate::filter::Filter::from_index(filter);
+        h.machine.set_layer_capture(matches!(h.filter, crate::filter::Filter::XbrzLayers(_)));
     }
 }
 
@@ -152,7 +153,13 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_runFrame(env: Env, _:
     guard(0, || {
         h.machine.run_frame(buttons as u32);
         let info = h.machine.info();
-        let px: &[u32] = if h.filter == crate::filter::Filter::None {
+        let layered = match h.filter {
+            crate::filter::Filter::XbrzLayers(n) => h.machine.render_layers(n as usize, &mut h.scaled).is_some(),
+            _ => false,
+        };
+        let px: &[u32] = if layered {
+            &h.scaled
+        } else if h.filter == crate::filter::Filter::None {
             h.machine.frame()
         } else {
             crate::filter::apply(h.filter, h.machine.frame(), info.width as usize, info.height as usize, &mut h.scaled, &mut h.tmp);

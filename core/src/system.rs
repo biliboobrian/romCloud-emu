@@ -28,6 +28,12 @@ pub trait Machine {
     fn stats(&self) -> String;
     /// Essais : chaque bloc recompilé refait par l'interpréteur de référence et comparé.
     fn set_verify(&mut self, _on: bool) {}
+    /// Rendu par plans (lissage séparé des sprites et des décors) : garde les plans de chaque image.
+    fn set_layer_capture(&mut self, _on: bool) {}
+    /// Image recomposée à partir des plans agrandis `n` fois ; None si le système ne le permet pas.
+    fn render_layers(&mut self, _n: usize, _out: &mut Vec<u32>) -> Option<(usize, usize)> {
+        None
+    }
     /// Différences trouvées en mode `set_verify`.
     fn verify_report(&self) -> Vec<String> {
         Vec::new()

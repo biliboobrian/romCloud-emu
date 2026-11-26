@@ -4,6 +4,7 @@
 pub mod bus;
 pub mod cpu;
 pub mod dsp;
+pub mod hd;
 pub mod ppu;
 pub mod recomp;
 pub mod spc;
@@ -38,6 +39,8 @@ pub struct Snes {
     pub verify: bool,
     pub mismatches: u64,
     verify_log: Vec<String>,
+    /// Plans agrandis du rendu par plans (gardés d'une image à l'autre).
+    hd_scratch: hd::Scratch,
 }
 
 fn apu<'a>(p: *mut Apu) -> &'a mut Apu {
@@ -117,6 +120,7 @@ impl Snes {
             verify: false,
             mismatches: 0,
             verify_log: Vec::new(),
+            hd_scratch: Default::default(),
         });
         let h = &mut s.cpu.helpers;
         h[recomp::H_READ] = h_read as *const () as usize;
@@ -456,6 +460,17 @@ impl Machine for Snes {
 
     fn set_verify(&mut self, on: bool) {
         self.verify = on;
+    }
+
+    fn set_layer_capture(&mut self, on: bool) {
+        if on != self.bus.ppu.capture.is_some() {
+            self.bus.ppu.capture = if on { Some(Box::new(ppu::LayerCapture::new())) } else { None };
+        }
+    }
+
+    fn render_layers(&mut self, n: usize, out: &mut Vec<u32>) -> Option<(usize, usize)> {
+        let cap = self.bus.ppu.capture.as_ref()?;
+        Some(hd::render(cap, &self.bus.ppu.frame, n, out, &mut self.hd_scratch))
     }
 
     fn verify_report(&self) -> Vec<String> {

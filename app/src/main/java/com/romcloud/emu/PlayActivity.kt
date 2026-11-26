@@ -148,7 +148,8 @@ class PlayActivity : Activity() {
         pad.release()
         controllers.releaseAll()
         val padShown = pad.visibility == View.VISIBLE
-        val filter = FILTERS[prefs().getInt("filter_${system.id}", 0).coerceIn(FILTERS.indices)]
+        val choices = filterChoices()
+        val filter = choices[prefs().getInt("filter_${system.id}", 0).coerceIn(choices.indices)]
         val items = arrayOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
             "Configurer la manette", "Informations", "Lissage des pixels : $filter", "Quitter")
         AlertDialog.Builder(this)
@@ -172,12 +173,17 @@ class PlayActivity : Activity() {
             .show()
     }
 
-    /** Agrandissement de l'image (Scale2x à Scale4x, xBRZ ×2 à ×6), gardé par système. */
+    /** Filtres proposés : ceux de tous les systèmes, plus le rendu par plans si le système le permet. */
+    private fun filterChoices(): Array<String> =
+        if (system.id == "snes") FILTERS + LAYER_FILTERS else FILTERS
+
+    /** Agrandissement de l'image (Scale2x à Scale4x, xBRZ ×2 à ×6, par plans), gardé par système. */
     private fun showFilters() {
-        val current = prefs().getInt("filter_${system.id}", 0)
+        val choices = filterChoices()
+        val current = prefs().getInt("filter_${system.id}", 0).coerceIn(choices.indices)
         AlertDialog.Builder(this)
             .setTitle("Lissage des pixels")
-            .setSingleChoiceItems(FILTERS, current) { d, which ->
+            .setSingleChoiceItems(choices, current) { d, which ->
                 prefs().edit().putInt("filter_${system.id}", which).apply()
                 Native.setFilter(handle, which)
                 screen.smooth = which != 0
@@ -305,6 +311,8 @@ class PlayActivity : Activity() {
     companion object {
         const val EXTRA_GAME = "game"
         val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6")
+        /** xBRZ sur chaque plan (sprites et décors séparés), indices 9 à 13 du moteur. */
+        val LAYER_FILTERS = arrayOf("xBRZ ×2 par plans", "xBRZ ×3 par plans", "xBRZ ×4 par plans", "xBRZ ×5 par plans", "xBRZ ×6 par plans")
     }
 }
 

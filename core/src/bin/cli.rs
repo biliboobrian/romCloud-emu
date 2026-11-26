@@ -138,6 +138,7 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     }
     let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
     m.set_verify(verify);
+    m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     if precompile {
         let t = Instant::now();
         let n = m.precompile();
@@ -199,7 +200,21 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
         let (mut out, mut tmp) = (Vec::new(), Vec::new());
         let t = Instant::now();
         let i = m.info();
-        let (fw, fh) = romcloud_emu::filter::apply(filter, m.frame(), i.width as usize, i.height as usize, &mut out, &mut tmp);
+        // Rendu par plans : premier appel (préparation), puis durée d'un appel courant.
+        let layered = match filter {
+            romcloud_emu::filter::Filter::XbrzLayers(n) => {
+                m.render_layers(n as usize, &mut out);
+                let t1 = Instant::now();
+                let r = m.render_layers(n as usize, &mut out);
+                println!("rendu par plans (appel courant) : {:.2} ms", t1.elapsed().as_secs_f64() * 1000.0);
+                r
+            }
+            _ => None,
+        };
+        let (fw, fh) = match layered {
+            Some(size) => size,
+            None => romcloud_emu::filter::apply(filter, m.frame(), i.width as usize, i.height as usize, &mut out, &mut tmp),
+        };
         println!("filtre {filter:?} : {fw} × {fh} en {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         write_png(std::path::Path::new(&p), &out, fw, fh);
         println!("image : {p}");

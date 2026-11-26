@@ -9,6 +9,8 @@
 //!    de la ligne (couverture calculée par sur-échantillonnage, tables préparées une fois par facteur).
 //!
 //! Résultat : courbes et diagonales lisses, aplats nets, couleurs d'origine conservées hors des contours.
+//! Les images avec transparence (plans séparés d'une console, transparent = 0) sont gérées : un bord n'est
+//! jamais fondu avec ce qui se trouve derrière, seule son opacité varie.
 
 use std::sync::OnceLock;
 
@@ -87,6 +89,10 @@ fn dist(a: u32, b: u32) -> f32 {
     if a == b {
         return 0.0;
     }
+    // Transparence (plans séparés) : le transparent (0) est loin de toute couleur opaque.
+    if (a ^ b) >> 24 != 0 {
+        return 1000.0;
+    }
     let dr = (a & 0xFF) as f32 - (b & 0xFF) as f32;
     let dg = ((a >> 8) & 0xFF) as f32 - ((b >> 8) & 0xFF) as f32;
     let db = ((a >> 16) & 0xFF) as f32 - ((b >> 16) & 0xFF) as f32;
@@ -109,6 +115,24 @@ fn mix(dst: u32, src: u32, a: u32) -> u32 {
     if a >= 255 {
         return src;
     }
+    let (da, sa) = (dst >> 24, src >> 24);
+    if da != 255 || sa != 255 {
+        // Avec transparence : moyenne pondérée par l'opacité (le transparent ne noircit pas les bords).
+        let wd = da * (255 - a);
+        let ws = sa * a;
+        let total = wd + ws;
+        if total == 0 {
+            return 0;
+        }
+        let alpha = total / 255;
+        let mut r = alpha.min(255) << 24;
+        for s in [0, 8, 16] {
+            let d = (dst >> s) & 0xFF;
+            let c = (src >> s) & 0xFF;
+            r |= ((c * ws + d * wd + total / 2) / total) << s;
+        }
+        return r;
+    }
     let mut r = 0;
     for s in [0, 8, 16, 24] {
         let d = (dst >> s) & 0xFF;
@@ -120,10 +144,26 @@ fn mix(dst: u32, src: u32, a: u32) -> u32 {
 
 /// `src` (w × h, 0xAABBGGRR) agrandi `n` fois (2 à 6) dans `out`.
 pub fn scale(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
+    scale_masked(n, src, w, h, out, None);
+}
+
+/// Comme `scale`, mais seuls les blocs des pixels dont un coin a été fondu sont écrits dans `out` (les
+/// autres ne sont que de simples carrés de leur couleur, à lire dans `src`) ; `touched` (w × h) reçoit 1
+/// pour ces pixels.
+pub fn scale_sparse(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, touched: &mut Vec<u8>) {
+    touched.clear();
+    touched.resize(w * h, 0);
+    scale_masked(n, src, w, h, out, Some(touched));
+}
+
+fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, mut touched: Option<&mut Vec<u8>>) {
+    let sparse = touched.is_some();
     let n = n.clamp(2, 6);
     let t = tables(n);
     let ow = w * n;
-    out.clear();
+    if !sparse {
+        out.clear();
+    }
     out.resize(ow * h * n, 0);
     let px = |x: isize, y: isize| -> u32 {
         let x = x.clamp(0, w as isize - 1) as usize;
@@ -180,12 +220,20 @@ pub fn scale(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
         for x in 0..w {
             let e = src[y * w + x];
             let o = y * n * ow + x * n;
+            let bl = blend[y * w + x];
+            if bl == [Blend::None; 4] {
+                if !sparse {
+                    for r in 0..n {
+                        out[o + r * ow..o + r * ow + n].fill(e);
+                    }
+                }
+                continue;
+            }
             for r in 0..n {
                 out[o + r * ow..o + r * ow + n].fill(e);
             }
-            let bl = blend[y * w + x];
-            if bl == [Blend::None; 4] {
-                continue;
+            if let Some(t) = touched.as_deref_mut() {
+                t[y * w + x] = 1;
             }
             for rot in 0..4 {
                 if bl[rot] == Blend::None {
@@ -242,6 +290,22 @@ pub fn scale(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
             }
         }
     }
+}
+
+#[test]
+fn transparent_edges_keep_color() {
+    // Sprite rouge sur fond transparent : les bords lissés restent rouges, seule l'opacité varie.
+    let r = 0xFF0000FFu32;
+    let mut src = vec![0u32; 64];
+    for y in 0..8 {
+        for x in 0..=y {
+            src[y * 8 + x] = r;
+        }
+    }
+    let mut out = Vec::new();
+    scale(4, &src, 8, 8, &mut out);
+    assert!(out.iter().all(|&p| p == 0 || p & 0xFFFFFF == 0x0000FF));
+    assert!(out.iter().any(|&p| p >> 24 != 0 && p >> 24 != 255));
 }
 
 #[test]

@@ -13,6 +13,9 @@ pub enum Filter {
     Scale4x,
     /// Méthode de xBRZ (contours lissés), facteur 2 à 6 (voir xbrz.rs).
     Xbrz(u8),
+    /// xBRZ appliqué à chaque plan séparément (sprites, décors) puis recomposé, si le système le permet
+    /// (Super Nintendo) ; sinon comme `Xbrz`.
+    XbrzLayers(u8),
 }
 
 impl Filter {
@@ -22,6 +25,7 @@ impl Filter {
             2 => Filter::Scale3x,
             3 => Filter::Scale4x,
             4..=8 => Filter::Xbrz((i - 2) as u8),
+            9..=13 => Filter::XbrzLayers((i - 7) as u8),
             _ => Filter::None,
         }
     }
@@ -31,7 +35,7 @@ impl Filter {
             Filter::Scale2x => 2,
             Filter::Scale3x => 3,
             Filter::Scale4x => 4,
-            Filter::Xbrz(n) => n as usize,
+            Filter::Xbrz(n) | Filter::XbrzLayers(n) => n as usize,
         }
     }
 }
@@ -57,7 +61,7 @@ pub fn apply(filter: Filter, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>
             scale2x(tmp, w * 2, h * 2, out);
             (w * 4, h * 4)
         }
-        Filter::Xbrz(n) => {
+        Filter::Xbrz(n) | Filter::XbrzLayers(n) => {
             let n = (n as usize).clamp(2, 6);
             crate::xbrz::scale(n, &src[..w * h], w, h, out);
             (w * n, h * n)
