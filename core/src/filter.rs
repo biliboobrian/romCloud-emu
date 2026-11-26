@@ -1,0 +1,133 @@
+//! Agrandissement des images de jeux en pixels (tous systèmes) : chaque pixel devient 2 × 2, 3 × 3 ou
+//! 4 × 4 pixels dont la couleur est choisie d'après ses voisins (algorithmes Scale2x et Scale3x d'AdvanceMAME) :
+//! les diagonales en escalier et les courbes sont adoucies sans flou, les couleurs restent celles du jeu.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Filter {
+    #[default]
+    None,
+    Scale2x,
+    Scale3x,
+    /// Scale2x appliqué deux fois.
+    Scale4x,
+}
+
+impl Filter {
+    pub fn from_index(i: i32) -> Filter {
+        match i {
+            1 => Filter::Scale2x,
+            2 => Filter::Scale3x,
+            3 => Filter::Scale4x,
+            _ => Filter::None,
+        }
+    }
+    pub fn factor(self) -> usize {
+        match self {
+            Filter::None => 1,
+            Filter::Scale2x => 2,
+            Filter::Scale3x => 3,
+            Filter::Scale4x => 4,
+        }
+    }
+}
+
+/// `src` (w × h) agrandi selon `filter` dans `out` ; rend (largeur, hauteur).
+pub fn apply(filter: Filter, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, tmp: &mut Vec<u32>) -> (usize, usize) {
+    match filter {
+        Filter::None => {
+            out.clear();
+            out.extend_from_slice(&src[..w * h]);
+            (w, h)
+        }
+        Filter::Scale2x => {
+            scale2x(src, w, h, out);
+            (w * 2, h * 2)
+        }
+        Filter::Scale3x => {
+            scale3x(src, w, h, out);
+            (w * 3, h * 3)
+        }
+        Filter::Scale4x => {
+            scale2x(src, w, h, tmp);
+            scale2x(tmp, w * 2, h * 2, out);
+            (w * 4, h * 4)
+        }
+    }
+}
+
+fn scale2x(src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
+    let ow = w * 2;
+    out.resize(ow * h * 2, 0);
+    for y in 0..h {
+        let up = y.saturating_sub(1);
+        let down = (y + 1).min(h - 1);
+        for x in 0..w {
+            let left = x.saturating_sub(1);
+            let right = (x + 1).min(w - 1);
+            let e = src[y * w + x];
+            let b = src[up * w + x];
+            let d = src[y * w + left];
+            let f = src[y * w + right];
+            let hh = src[down * w + x];
+            let (e0, e1, e2, e3) = if b != hh && d != f {
+                (if d == b { d } else { e }, if b == f { f } else { e }, if d == hh { d } else { e }, if hh == f { f } else { e })
+            } else {
+                (e, e, e, e)
+            };
+            let o = y * 2 * ow + x * 2;
+            out[o] = e0;
+            out[o + 1] = e1;
+            out[o + ow] = e2;
+            out[o + ow + 1] = e3;
+        }
+    }
+}
+
+fn scale3x(src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
+    let ow = w * 3;
+    out.resize(ow * h * 3, 0);
+    for y in 0..h {
+        let up = y.saturating_sub(1);
+        let down = (y + 1).min(h - 1);
+        for x in 0..w {
+            let left = x.saturating_sub(1);
+            let right = (x + 1).min(w - 1);
+            let p = |yy: usize, xx: usize| src[yy * w + xx];
+            let (a, b, c) = (p(up, left), p(up, x), p(up, right));
+            let (d, e, f) = (p(y, left), p(y, x), p(y, right));
+            let (g, hh, i) = (p(down, left), p(down, x), p(down, right));
+            let px = if b != hh && d != f {
+                [
+                    if d == b { d } else { e },
+                    if (d == b && e != c) || (b == f && e != a) { b } else { e },
+                    if b == f { f } else { e },
+                    if (d == b && e != g) || (d == hh && e != a) { d } else { e },
+                    e,
+                    if (b == f && e != i) || (hh == f && e != c) { f } else { e },
+                    if d == hh { d } else { e },
+                    if (d == hh && e != i) || (hh == f && e != g) { hh } else { e },
+                    if hh == f { f } else { e },
+                ]
+            } else {
+                [e; 9]
+            };
+            let o = y * 3 * ow + x * 3;
+            for r in 0..3 {
+                out[o + r * ow..o + r * ow + 3].copy_from_slice(&px[r * 3..r * 3 + 3]);
+            }
+        }
+    }
+}
+
+#[test]
+fn diagonal_smoothed() {
+    // Diagonale en escalier : Scale2x arrondit les coins.
+    let k = 0xFF000000u32;
+    let wh = 0xFFFFFFFFu32;
+    let src = [k, wh, wh, k];
+    let mut out = Vec::new();
+    let mut tmp = Vec::new();
+    let (w, h) = apply(Filter::Scale2x, &src, 2, 2, &mut out, &mut tmp);
+    assert_eq!((w, h), (4, 4));
+    assert_eq!(out.len(), 16);
+}

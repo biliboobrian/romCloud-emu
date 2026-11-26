@@ -59,6 +59,9 @@ fn set_error(e: String) {
 struct Handle {
     machine: Box<dyn Machine>,
     audio: Vec<i16>,
+    filter: crate::filter::Filter,
+    scaled: Vec<u32>,
+    tmp: Vec<u32>,
 }
 
 unsafe fn handle<'a>(h: i64) -> Option<&'a mut Handle> {
@@ -90,7 +93,7 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_open(env: Env, _: JOb
         };
         let dir = if dir.is_empty() { None } else { Some(Path::new(&dir)) };
         match system::open(&system, data, dir, recompile != 0) {
-            Ok(machine) => Box::into_raw(Box::new(Handle { machine, audio: Vec::with_capacity(8192) })) as i64,
+            Ok(machine) => Box::into_raw(Box::new(Handle { machine, audio: Vec::with_capacity(8192), filter: Default::default(), scaled: Vec::new(), tmp: Vec::new() })) as i64,
             Err(e) => {
                 set_error(e);
                 0
@@ -105,13 +108,22 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_lastError(env: Env, _
     new_string(env, &e)
 }
 
-/// info(handle) : largeur << 16 | hauteur.
+/// size(handle) : largeur << 16 | hauteur de l'image rendue (agrandie par le filtre).
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_size(_: Env, _: JObject, h: i64) -> i32 {
     handle(h).map(|h| {
         let i = h.machine.info();
-        ((i.width << 16) | i.height) as i32
+        let f = h.filter.factor() as u32;
+        (((i.width * f) << 16) | (i.height * f)) as i32
     }).unwrap_or(0)
+}
+
+/// setFilter(handle, filtre) : 0 aucun, 1 Scale2x, 2 Scale3x, 3 Scale4x.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setFilter(_: Env, _: JObject, h: i64, filter: i32) {
+    if let Some(h) = handle(h) {
+        h.filter = crate::filter::Filter::from_index(filter);
+    }
 }
 
 #[no_mangle]
@@ -139,7 +151,13 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_runFrame(env: Env, _:
     let (dst, cap) = buffer(env, frame);
     guard(0, || {
         h.machine.run_frame(buttons as u32);
-        let px = h.machine.frame();
+        let info = h.machine.info();
+        let px: &[u32] = if h.filter == crate::filter::Filter::None {
+            h.machine.frame()
+        } else {
+            crate::filter::apply(h.filter, h.machine.frame(), info.width as usize, info.height as usize, &mut h.scaled, &mut h.tmp);
+            &h.scaled
+        };
         let bytes = (px.len() * 4).min(cap);
         if !dst.is_null() {
             std::ptr::copy_nonoverlapping(px.as_ptr() as *const u8, dst, bytes);

@@ -1,8 +1,10 @@
 //! RomCloud Emu : consoles anciennes dont le code des jeux est recompilé en code machine de l'appareil.
+//! - `filter` : agrandissement des images (Scale2x, Scale3x, Scale4x) ;
 //! - `jit` : moteur commun (mémoire exécutable, compilateur, cache par jeu) ;
 //! - `system` : ce que fournit chaque système, et leur liste ;
 //! - un module par système (`gb`, `snes`) ;
 //! - `jni` : interface de l'application Android.
+pub mod filter;
 pub mod gb;
 pub mod jit;
 pub mod snes;

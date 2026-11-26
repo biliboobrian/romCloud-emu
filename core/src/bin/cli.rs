@@ -30,6 +30,7 @@ fn main() {
     let mut png_every: Option<(u32, PathBuf)> = None;
     let mut system = String::from("gb");
     let mut wav: Option<String> = None;
+    let mut filter = romcloud_emu::filter::Filter::None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -59,6 +60,10 @@ fn main() {
                 png_every = Some((args[i + 1].parse().unwrap(), PathBuf::from(&args[i + 2])));
                 i += 2;
             }
+            "--filter" => {
+                filter = romcloud_emu::filter::Filter::from_index(args[i + 1].parse().unwrap());
+                i += 1;
+            }
             "--wav" => {
                 wav = Some(args[i + 1].clone());
                 i += 1;
@@ -74,7 +79,7 @@ fn main() {
     inputs.sort();
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
-        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav);
+        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter);
         return;
     }
     if let Some(dir) = &cache {
@@ -127,7 +132,7 @@ fn main() {
 }
 
 /// Autres systèmes : par l'interface commune des machines.
-fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>) {
+fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter) {
     let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
     let info = m.info();
     let (w, h) = (info.width as usize, info.height as usize);
@@ -177,7 +182,11 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
         println!("son : {p}");
     }
     if let Some(p) = png {
-        write_png(std::path::Path::new(&p), m.frame(), w, h);
+        let (mut out, mut tmp) = (Vec::new(), Vec::new());
+        let t = Instant::now();
+        let (fw, fh) = romcloud_emu::filter::apply(filter, m.frame(), w, h, &mut out, &mut tmp);
+        println!("filtre {filter:?} : {fw} × {fh} en {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
+        write_png(std::path::Path::new(&p), &out, fw, fh);
         println!("image : {p}");
     }
     m.flush();

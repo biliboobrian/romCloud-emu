@@ -55,8 +55,10 @@ class PlayActivity : Activity() {
             finish()
             return
         }
+        Native.setFilter(handle, prefs().getInt("filter_${system.id}", 0))
         val size = Native.size(handle)
         screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
+        screen.smooth = prefs().getInt("filter_${system.id}", 0) != 0
         pad = VirtualPad(this, system) { padMask = it }
         pad.visibility = if (Controllers.gamepadConnected(this) || !prefs().getBoolean("pad_visible", true)) View.GONE else View.VISIBLE
         screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
@@ -146,8 +148,9 @@ class PlayActivity : Activity() {
         pad.release()
         controllers.releaseAll()
         val padShown = pad.visibility == View.VISIBLE
+        val filter = FILTERS[prefs().getInt("filter_${system.id}", 0).coerceIn(FILTERS.indices)]
         val items = arrayOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
-            "Configurer la manette", "Informations", "Quitter")
+            "Configurer la manette", "Informations", "Lissage des pixels : $filter", "Quitter")
         AlertDialog.Builder(this)
             .setTitle(game.title)
             .setItems(items) { _, which ->
@@ -160,9 +163,26 @@ class PlayActivity : Activity() {
                     2 -> showMapping()
                     3 -> AlertDialog.Builder(this).setTitle("Informations").setMessage(Native.stats(handle))
                         .setPositiveButton("OK") { _, _ -> paused = false }.setOnCancelListener { paused = false }.show()
-                    4 -> finish()
+                    4 -> showFilters()
+                    5 -> finish()
                     else -> paused = false
                 }
+            }
+            .setOnCancelListener { paused = false }
+            .show()
+    }
+
+    /** Agrandissement de l'image (Scale2x, Scale3x, Scale4x), gardé par système. */
+    private fun showFilters() {
+        val current = prefs().getInt("filter_${system.id}", 0)
+        AlertDialog.Builder(this)
+            .setTitle("Lissage des pixels")
+            .setSingleChoiceItems(FILTERS, current) { d, which ->
+                prefs().edit().putInt("filter_${system.id}", which).apply()
+                Native.setFilter(handle, which)
+                screen.smooth = which != 0
+                d.dismiss()
+                paused = false
             }
             .setOnCancelListener { paused = false }
             .show()
@@ -223,8 +243,8 @@ class PlayActivity : Activity() {
         @Volatile var running = true
 
         override fun run() {
-            val (w, h) = screen.size
-            val frame = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            var size = Native.size(handle)
+            var frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
             val rate = Native.sampleRate(handle)
             val audioBuf = ByteBuffer.allocateDirect(rate * 2 * 2 / 10).order(ByteOrder.nativeOrder())
             val shorts = ShortArray(audioBuf.capacity() / 2)
@@ -248,6 +268,13 @@ class PlayActivity : Activity() {
                         sleep(20)
                         next = System.nanoTime()
                         continue
+                    }
+                    // Filtre changé : image d'une autre taille.
+                    val now = Native.size(handle)
+                    if (now != size) {
+                        size = now
+                        frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
+                        screen.resize(size ushr 16, size and 0xFFFF)
                     }
                     Native.runFrame(handle, buttons(), frame)
                     frame.rewind()
@@ -277,17 +304,34 @@ class PlayActivity : Activity() {
 
     companion object {
         const val EXTRA_GAME = "game"
+        val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x")
     }
 }
 
 /** Image du jeu : en haut de l'écran en portrait (manette dessous), centrée en paysage ; pixels nets. */
 class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : View(context) {
-    val size = w to h
-    private val bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
+    private var bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
     @Volatile private var front = 0
     private val lock = Any()
     private val paint = Paint().apply { isFilterBitmap = false }
     private val src = Rect(0, 0, w, h)
+    private val baseHeight = h
+
+    /** Nouvelle taille de l'image (filtre d'agrandissement changé). */
+    fun resize(w: Int, h: Int) {
+        synchronized(lock) {
+            bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
+            src.set(0, 0, w, h)
+        }
+    }
+
+    /** Image agrandie par un filtre : lissée à la mise à l'échelle de l'écran ; sinon pixels nets. */
+    var smooth: Boolean
+        get() = paint.isFilterBitmap
+        set(v) {
+            paint.isFilterBitmap = v
+            postInvalidate()
+        }
     private val dst = RectF()
     var onLayoutGame: ((Float) -> Unit)? = null
 
@@ -303,7 +347,7 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         // Rapport d'aspect du système (Super Nintendo : 4:3), pixels nets.
-        val ih = size.second.toFloat()
+        val ih = baseHeight.toFloat()
         val iw = ih * aspect
         val portrait = h > w
         val scale = if (portrait) w.toFloat() / iw else minOf(w.toFloat() / iw, h.toFloat() / ih)
