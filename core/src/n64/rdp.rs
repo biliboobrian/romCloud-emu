@@ -700,15 +700,18 @@ impl Rdp {
             if yc < yh || yc >= yl {
                 continue;
             }
-            let dy = y as f64 - y_top;
+            // Bords évalués au centre de la ligne : XH et XM partent du haut de la première ligne, XL de YM.
+            let dy = yc - y_top;
             let x_major = xh + dxhdy * dy;
-            let x_minor = if yc < ym { xm + dxmdy * dy } else { xl + dxldy * (y as f64 - ym.floor()) };
+            let x_minor = if yc < ym { xm + dxmdy * dy } else { xl + dxldy * (yc - ym) };
             let (left, right) = if lft { (x_major, x_minor) } else { (x_minor, x_major) };
             if right <= left {
                 continue;
             }
-            let xs = left.round() as i32;
-            let xe = right.round() as i32;
+            // Règle de remplissage : pixel couvert si son centre est dans [gauche, droite) ; deux triangles
+            // qui partagent un bord se touchent sans trou ni recouvrement.
+            let xs = (left - 0.5).ceil() as i32;
+            let xe = (right - 0.5).ceil() as i32;
             for x in xs..xe {
                 if !self.in_scissor(x, y) {
                     continue;
