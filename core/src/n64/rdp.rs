@@ -755,7 +755,8 @@ impl Rdp {
                 } else {
                     ([0; 4], [0; 4])
                 };
-                let z = if zbuf { (val(zz).max(0.0) as u32).min(0x3FFFF) } else { 0 };
+                // Profondeur sur 18 bits : partie entière (15 bits) et trois bits de fraction du format s15.16.
+                let z = if zbuf { ((val(zz) * 8.0).max(0.0) as u32).min(0x3FFFF) } else { 0 };
                 let inp = Inputs { shade: shade_c, tex0, tex1 };
                 self.shade_pixel(rdram, x, y, &inp, z);
             }
