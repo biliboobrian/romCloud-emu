@@ -249,6 +249,8 @@ class PlayActivity : Activity() {
         @Volatile var running = true
 
         override fun run() {
+            // Priorité haute : garde l'émulation sur les cœurs rapides.
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             var size = Native.size(handle)
             var frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
             val rate = Native.sampleRate(handle)
@@ -259,7 +261,8 @@ class PlayActivity : Activity() {
                 AudioTrack.Builder()
                     .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                     .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build())
-                    .setBufferSizeInBytes(maxOf(minBuf * 2, rate / 10 * 4))
+                    // Un quart de seconde de réserve : absorbe les à-coups (traduction de code nouveau).
+                    .setBufferSizeInBytes(maxOf(minBuf * 4, rate / 4 * 4))
                     .setTransferMode(AudioTrack.MODE_STREAM)
                     .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
@@ -268,6 +271,10 @@ class PlayActivity : Activity() {
             val fps = Native.fpsMilli(handle).takeIf { it > 0 }?.div(1000.0) ?: 60.0
             val period = (1_000_000_000.0 / fps).toLong()
             var next = System.nanoTime()
+            var statFrames = 0
+            var statEmu = 0L
+            var statMax = 0L
+            var statShow = 0L
             try {
                 while (running) {
                     if (paused) {
@@ -282,9 +289,23 @@ class PlayActivity : Activity() {
                         frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
                         screen.resize(size ushr 16, size and 0xFFFF)
                     }
+                    val t0 = System.nanoTime()
                     Native.runFrame(handle, buttons(), frame)
+                    val t1 = System.nanoTime()
                     frame.rewind()
                     screen.submit(frame)
+                    // Mesure (journal) : durée de l'émulation et de l'affichage, tampon du son vidé.
+                    statFrames++
+                    statEmu += t1 - t0
+                    statMax = maxOf(statMax, t1 - t0)
+                    statShow += System.nanoTime() - t1
+                    if (statFrames == 100) {
+                        android.util.Log.i("romcloud-emu", "100 images : émulation %.1f ms (max %.1f), affichage %.1f ms, sous-alimentations du son %d".format(statEmu / 1e8, statMax / 1e6, statShow / 1e8, track?.underrunCount ?: -1))
+                        statFrames = 0
+                        statEmu = 0
+                        statMax = 0
+                        statShow = 0
+                    }
                     audioBuf.clear()
                     val n = Native.audio(handle, audioBuf)
                     if (n > 0 && track != null) {

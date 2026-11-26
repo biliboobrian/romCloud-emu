@@ -73,6 +73,7 @@ pub struct N64 {
     audio: Vec<i16>,
     /// Échantillons du tampon AI en cours déjà joués.
     ai_pos: f64,
+    audio_frac: f64,
     history: Vec<(u32, u32, u32, u32)>,
     dumped: bool,
     frames: u64,
@@ -326,6 +327,7 @@ impl N64 {
             height: 240,
             audio: Vec::new(),
             ai_pos: 0.0,
+            audio_frac: 0.0,
             history: Vec::new(),
             dumped: false,
             frames: 0,
@@ -865,7 +867,11 @@ impl N64 {
 
     /// Son d'une ligne : lecture des tampons AI à leur fréquence, rééchantillonnés à 44,1 kHz.
     fn run_audio(&mut self, seconds: f64) {
-        let out_n = (seconds * 44_100.0) as usize + if self.audio.len() % 2 == 0 { 0 } else { 0 };
+        // Reste fractionnaire gardé d'une ligne à l'autre (2,8 échantillons par ligne : sans lui, un tiers
+        // du son manquait).
+        self.audio_frac += seconds * 44_100.0;
+        let out_n = self.audio_frac as usize;
+        self.audio_frac -= out_n as f64;
         let step = self.ai_rate() / 44_100.0;
         for _ in 0..out_n {
             let Some(&(addr, len)) = self.bus.ai_fifo.first() else {
