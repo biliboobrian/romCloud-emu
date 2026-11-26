@@ -4,10 +4,14 @@
 //! commande (le système n'est pas encore proposé dans l'application) ; viendront ensuite le recompilateur
 //! du VR4300 (vérifié contre l'interpréteur), celui du RSP, et le RDP.
 pub mod bus;
+pub mod recomp;
 pub mod rsp;
 pub mod vr4300;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use crate::jit::{BlockFn, Jit};
 
 use crate::system::{Machine, SystemInfo};
 use bus::{N64Bus, MI_SP};
@@ -21,6 +25,19 @@ pub struct N64 {
     pub cpu: Vr4300,
     pub bus: N64Bus,
     pub rsp: Rsp,
+    /// Code traduit (None : interpréteur de référence, essais seulement).
+    pub jit: Option<Jit>,
+    /// Blocs de chaque page de 4 Ko de RDRAM (oubliés quand la page est réécrite).
+    page_blocks: HashMap<u32, Vec<u32>>,
+    /// Blocs traduits sous le TLB : (adresse virtuelle, physique) → fonction, et l'inverse par clé.
+    tlb_blocks: HashMap<(u32, u32), BlockFn>,
+    tlb_keys: HashMap<u32, (u32, u32)>,
+    next_tlb_key: u32,
+    pub blocks_run: u64,
+    /// Essais : chaque bloc est refait par l'interpréteur de référence et comparé.
+    pub verify: bool,
+    pub mismatches: u64,
+    verify_log: Vec<String>,
     pub rsp_instructions: u64,
     pub rdp_commands: u64,
     pub dir: Option<PathBuf>,
@@ -63,6 +80,45 @@ fn normalize(mut rom: Vec<u8>) -> Vec<u8> {
     rom
 }
 
+// --- Runtime du code recompilé (reçoit l'adresse de la machine) ---
+
+fn n64<'a>(p: *mut N64) -> &'a mut N64 {
+    // SAFETY : appelé par le code recompilé avec l'adresse de la machine qui l'exécute.
+    unsafe { &mut *p }
+}
+extern "C" fn h_load(p: *mut N64, va: u32, kind: u32) -> u64 {
+    let m = n64(p);
+    match m.cpu.load(&mut m.bus, va, kind) {
+        Some(v) => v,
+        None => {
+            m.cpu.fault = 1;
+            0
+        }
+    }
+}
+extern "C" fn h_store(p: *mut N64, va: u32, v: u64, kind: u32) -> u32 {
+    let m = n64(p);
+    if !m.cpu.store(&mut m.bus, va, v, kind) {
+        m.cpu.fault = 1;
+        return 1;
+    }
+    (!m.bus.dirty_pages.is_empty() as u32) << 1
+}
+extern "C" fn h_runtime(p: *mut N64, op: u32) -> u32 {
+    let m = n64(p);
+    if m.cpu.exec_runtime(&mut m.bus, op) {
+        m.cpu.fault = 1;
+        return 1;
+    }
+    (!m.bus.dirty_pages.is_empty() as u32) << 1
+}
+extern "C" fn h_exception(p: *mut N64, code: u32) -> u32 {
+    let m = n64(p);
+    m.cpu.exception(code, None);
+    m.cpu.fault = 1;
+    1
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -75,7 +131,7 @@ fn crc32(data: &[u8]) -> u32 {
 }
 
 impl N64 {
-    pub fn new(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<N64>, String> {
+    pub fn new(rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<N64>, String> {
         if rom.len() < 0x101000 {
             return Err("fichier trop court pour une cartouche de Nintendo 64".into());
         }
@@ -98,6 +154,15 @@ impl N64 {
             cpu: Vr4300::new(),
             bus: N64Bus::new(rom, pal),
             rsp: Rsp::default(),
+            jit: None,
+            page_blocks: HashMap::new(),
+            tlb_blocks: HashMap::new(),
+            tlb_keys: HashMap::new(),
+            next_tlb_key: 0x4000_0000,
+            blocks_run: 0,
+            verify: false,
+            mismatches: 0,
+            verify_log: Vec::new(),
             rsp_instructions: 0,
             rdp_commands: 0,
             dir: dir.map(Path::to_path_buf),
@@ -117,6 +182,14 @@ impl N64 {
             dbg_int: std::env::var("N64_TRACE_INT").is_ok(),
             dbg_task: std::env::var("N64_TRACE_TASK").is_ok(),
         });
+        if recompile {
+            n.jit = Some(Jit::new(dir, crate::jit::hash(&n.bus.rom))?);
+        }
+        let h = &mut n.cpu.helpers;
+        h[recomp::H_LOAD] = h_load as *const () as usize;
+        h[recomp::H_STORE] = h_store as *const () as usize;
+        h[recomp::H_RUNTIME] = h_runtime as *const () as usize;
+        h[recomp::H_EXCEPTION] = h_exception as *const () as usize;
         n.boot();
         if let Some(save) = n.save_path().and_then(|p| std::fs::read(p).ok()) {
             n.load_ram(&save);
@@ -244,6 +317,146 @@ impl N64 {
         self.bus.dp_start = cur;
     }
 
+    /// Bloc traduit qui commence au PC (traduit maintenant s'il ne l'est pas) ; None : exception levée
+    /// en lisant l'instruction.
+    fn block(&mut self) -> Option<BlockFn> {
+        let pc = self.cpu.pc as u32;
+        if pc & 3 != 0 {
+            self.cpu.exception(vr4300::EXC_ADEL, Some(pc));
+            return None;
+        }
+        let paddr = match self.cpu.translate_quiet(pc, false) {
+            Ok(p) => p,
+            Err(code) => {
+                self.cpu.exception(code, Some(pc));
+                return None;
+            }
+        };
+        let direct = matches!(pc >> 29, 4 | 5);
+        let jit = self.jit.as_mut().unwrap();
+        if direct {
+            if let Some(f) = jit.get(paddr) {
+                return Some(f);
+            }
+        } else if let Some(&f) = self.tlb_blocks.get(&(pc, paddr)) {
+            return Some(f);
+        }
+        let built = {
+            let bus = &self.bus;
+            let base_v = self.cpu.pc;
+            let code = |va: u64| bus.code_word(paddr.wrapping_add(va.wrapping_sub(base_v) as u32));
+            recomp::build(&*jit.isa, &code, self.cpu.pc, recomp::MAX_INSTRUCTIONS)
+        };
+        let key = if direct {
+            paddr
+        } else {
+            let k = self.next_tlb_key;
+            self.next_tlb_key += 1;
+            k
+        };
+        let f = match jit.compile_with(key, built.func, false) {
+            Ok(f) => f,
+            Err(e) => panic!("VR4300 : bloc {pc:08X} non traduit : {e}"),
+        };
+        if !direct {
+            self.tlb_blocks.insert((pc, paddr), f);
+            self.tlb_keys.insert(key, (pc, paddr));
+        }
+        if (paddr as usize) < bus::RDRAM_SIZE {
+            let page = paddr >> 12;
+            self.bus.code_pages[page as usize] = 1;
+            self.page_blocks.entry(page).or_default().push(key);
+        }
+        Some(f)
+    }
+
+    /// Blocs des pages de RDRAM réécrites oubliés.
+    fn forget_dirty_pages(&mut self) {
+        let Some(jit) = self.jit.as_mut() else {
+            self.bus.dirty_pages.clear();
+            return;
+        };
+        for page in self.bus.dirty_pages.drain(..) {
+            if let Some(keys) = self.page_blocks.remove(&page) {
+                for k in keys {
+                    jit.remove(k);
+                    if let Some(vp) = self.tlb_keys.remove(&k) {
+                        self.tlb_blocks.remove(&vp);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Un bloc du VR4300 ; rend ses instructions.
+    fn exec_block(&mut self) -> u32 {
+        self.forget_dirty_pages();
+        let Some(f) = self.block() else { return 1 };
+        self.blocks_run += 1;
+        let n = if self.verify {
+            self.run_verified(f)
+        } else {
+            // SAFETY : bloc traduit pour cette machine (processeur en tête, runtime dans `helpers`).
+            unsafe { f(self as *mut N64 as *mut u8) }
+        };
+        self.forget_dirty_pages();
+        n
+    }
+
+    /// Essais : le bloc, puis l'interpréteur depuis le même état pour autant d'instructions ; registres
+    /// et écritures en RDRAM comparés. La suite part du résultat de l'interpréteur (la référence).
+    fn run_verified(&mut self, f: BlockFn) -> u32 {
+        let cpu0 = self.cpu.clone();
+        let rd = std::mem::take(&mut self.bus.rdram);
+        let bus0 = self.bus.clone();
+        self.bus.rdram = rd;
+        let start = self.cpu.pc as u32;
+        self.bus.wlog = Some(Vec::new());
+        let n = unsafe { f(self as *mut N64 as *mut u8) };
+        let log_j = self.bus.wlog.take().unwrap_or_default();
+        let cpu_j = self.cpu.clone();
+        self.bus.undo_writes(&log_j);
+        let rd = std::mem::take(&mut self.bus.rdram);
+        self.bus = bus0;
+        self.bus.rdram = rd;
+        self.cpu = cpu0;
+        self.bus.wlog = Some(Vec::new());
+        for _ in 0..n {
+            self.cpu.step(&mut self.bus);
+        }
+        let log_i = self.bus.wlog.take().unwrap_or_default();
+        let (r, j) = (&self.cpu, &cpu_j);
+        let mut diff = Vec::new();
+        for i in 0..32 {
+            if r.gpr[i] != j.gpr[i] {
+                diff.push(format!("r{i} {:016X}≠{:016X}", r.gpr[i], j.gpr[i]));
+            }
+            if r.fpr[i] != j.fpr[i] {
+                diff.push(format!("f{i}"));
+            }
+        }
+        if r.hi != j.hi || r.lo != j.lo {
+            diff.push("HI/LO".into());
+        }
+        if r.pc != j.pc || r.next_pc != j.next_pc || r.delay_slot != j.delay_slot {
+            diff.push(format!("PC {:08X}/{:08X}/{}≠{:08X}/{:08X}/{}", r.pc as u32, r.next_pc as u32, r.delay_slot, j.pc as u32, j.next_pc as u32, j.delay_slot));
+        }
+        if r.fcr31 != j.fcr31 || r.cop0[12] != j.cop0[12] || r.cop0[13] != j.cop0[13] || r.cop0[14] != j.cop0[14] {
+            diff.push("FCR31/COP0".into());
+        }
+        let nl = |l: &[(u32, u8, u64, u64)]| l.iter().map(|w| (w.0, w.1, w.3)).collect::<Vec<_>>();
+        if nl(&log_i) != nl(&log_j) {
+            diff.push(format!("écritures {}≠{}", log_i.len(), log_j.len()));
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("bloc {start:08X} ({n} instructions) : {}", diff.join(", ")));
+            }
+        }
+        n
+    }
+
     fn run_cpu(&mut self, cycles: u64) {
         let end = self.cpu.cycles + cycles;
         let trace = self.dbg_hist;
@@ -273,8 +486,12 @@ impl N64 {
                     eprintln!("[{}] appel {watch:08X} depuis {:08X} a0 {:08X} a1 {:08X} a2 {:08X}", self.frames, self.cpu.gpr[31] as u32, self.cpu.gpr[4] as u32, self.cpu.gpr[5] as u32, self.cpu.gpr[6] as u32);
                 }
             }
-            let c = self.cpu.step(&mut self.bus);
-            self.instructions += 1;
+            let c = if self.jit.is_some() {
+                self.exec_block()
+            } else {
+                self.cpu.step(&mut self.bus)
+            };
+            self.instructions += c as u64;
             self.cpu.tick(c);
             if self.bus.sp_started {
                 self.run_rsp();
@@ -444,6 +661,14 @@ impl Machine for N64 {
         0
     }
 
+    fn set_verify(&mut self, on: bool) {
+        self.verify = on;
+    }
+
+    fn verify_report(&self) -> Vec<String> {
+        self.verify_log.clone()
+    }
+
     fn flush(&mut self) {
         if self.bus.save_dirty {
             if let (Some(p), Some(d)) = (self.save_path(), self.save_ram()) {
@@ -457,12 +682,14 @@ impl Machine for N64 {
     fn stats(&self) -> String {
         format!(
             "VI {:08X?}
-{} ({}, CIC {}) : {} instructions, {} tâches du RSP ({} instructions), {} commandes du RDP ; PC {:08X}, VI origine {:06X} largeur {} ctrl {:X}, MI {:02X}/{:02X}",
+{} ({}, CIC {}) : {} instructions, {} blocs{}, {} tâches du RSP ({} instructions), {} commandes du RDP ; PC {:08X}, VI origine {:06X} largeur {} ctrl {:X}, MI {:02X}/{:02X}",
             self.bus.vi,
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
             self.cic,
             self.instructions,
+            self.blocks_run,
+            if self.verify { format!(" ({} différences avec l'interpréteur)", self.mismatches) } else { String::new() },
             self.rsp_tasks,
             self.rsp_instructions,
             self.rdp_commands,

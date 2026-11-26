@@ -94,7 +94,10 @@ pub struct Vr4300 {
     pub cycles: u64,
     /// Fonctions du runtime appelées par le code recompilé.
     pub helpers: [usize; 32],
-    /// Interpréteur : une exception vient d'être prise (le PC a déjà été changé).
+    /// Une exception vient d'être prise (le PC a déjà été changé) ; lu par le code recompilé après chaque
+    /// appel du runtime qui peut en lever une.
+    pub fault: u8,
+    /// Interpréteur : une exception vient d'être prise.
     exception: bool,
 }
 
@@ -114,6 +117,7 @@ impl Default for Vr4300 {
             tlb: [TlbEntry::default(); 32],
             cycles: 0,
             helpers: [0; 32],
+            fault: 0,
             exception: false,
         }
     }
@@ -133,6 +137,7 @@ pub mod offsets {
     pub const LL_BIT: i32 = offset_of!(Vr4300, ll_bit) as i32;
     pub const COP0: i32 = offset_of!(Vr4300, cop0) as i32;
     pub const HELPERS: i32 = offset_of!(Vr4300, helpers) as i32;
+    pub const FAULT: i32 = offset_of!(Vr4300, fault) as i32;
 }
 
 #[inline]
@@ -534,6 +539,46 @@ impl Vr4300 {
         if r != 0 {
             self.gpr[r] = v;
         }
+    }
+
+    /// Runtime du code recompilé : une instruction sans saut (FPU, COP0, divisions, accès non alignés…),
+    /// le PC et le créneau de retard déjà rangés ; vrai si une exception a été prise.
+    pub fn exec_runtime<B: Bus>(&mut self, bus: &mut B, op: u32) -> bool {
+        self.exception = false;
+        let mut t = None;
+        let mut skip = false;
+        self.exec(bus, op, &mut t, &mut skip);
+        self.exception
+    }
+
+    /// Runtime du code recompilé : chargement aligné (`kind` : 0 LB, 1 LBU, 2 LH, 3 LHU, 4 LW, 5 LWU, 6 LD).
+    pub fn load<B: Bus>(&mut self, bus: &mut B, va: u32, kind: u32) -> Option<u64> {
+        self.exception = false;
+        let size = [1, 1, 2, 2, 4, 4, 8][kind as usize];
+        let p = self.data_addr(va, size, false)?;
+        Some(match kind {
+            0 => bus.read8(p) as i8 as i64 as u64,
+            1 => bus.read8(p) as u64,
+            2 => bus.read16(p) as i16 as i64 as u64,
+            3 => bus.read16(p) as u64,
+            4 => sext32(bus.read32(p)),
+            5 => bus.read32(p) as u64,
+            _ => bus.read64(p),
+        })
+    }
+
+    /// Runtime du code recompilé : rangement aligné (`kind` : 0 SB, 1 SH, 2 SW, 3 SD) ; faux si exception.
+    pub fn store<B: Bus>(&mut self, bus: &mut B, va: u32, v: u64, kind: u32) -> bool {
+        self.exception = false;
+        let size = [1, 2, 4, 8][kind as usize];
+        let Some(p) = self.data_addr(va, size, true) else { return false };
+        match kind {
+            0 => bus.write8(p, v as u8),
+            1 => bus.write16(p, v as u16),
+            2 => bus.write32(p, v as u32),
+            _ => bus.write64(p, v),
+        }
+        true
     }
 
     /// Une instruction ; rend ses cycles.

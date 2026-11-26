@@ -98,6 +98,8 @@ pub struct N64Bus {
     pub code_pages: Vec<u8>,
     /// Pages réécrites depuis la dernière vérification.
     pub dirty_pages: Vec<u32>,
+    /// Essais : écritures en RDRAM notées (adresse, taille, ancienne valeur, nouvelle valeur).
+    pub wlog: Option<Vec<(u32, u8, u64, u64)>>,
     pub pal: bool,
 }
 
@@ -143,6 +145,7 @@ impl N64Bus {
             dp_pending: false,
             code_pages: vec![0; RDRAM_SIZE >> 12],
             dirty_pages: Vec::new(),
+            wlog: None,
             pal,
         }
     }
@@ -184,6 +187,45 @@ impl N64Bus {
                 self.dirty_pages.push(p as u32);
             }
             p += 1;
+        }
+    }
+
+    /// Mot de code (RDRAM, cartouche, mémoires du RSP), sans effet ; 0 ailleurs.
+    pub fn code_word(&self, a: u32) -> u32 {
+        match a {
+            0..=0x007F_FFFC => self.rd32(a),
+            0x0400_0000..=0x0400_1FFF => {
+                let m = if a & 0x1000 != 0 { &self.imem } else { &self.dmem };
+                let i = (a & 0xFFC) as usize;
+                u32::from_be_bytes([m[i], m[i + 1], m[i + 2], m[i + 3]])
+            }
+            0x1000_0000..=0x1FBF_FFFF => {
+                let i = (a - 0x1000_0000) as usize;
+                u32::from_be_bytes([self.rom_byte(i), self.rom_byte(i + 1), self.rom_byte(i + 2), self.rom_byte(i + 3)])
+            }
+            _ => 0,
+        }
+    }
+
+    /// Essais : note une écriture en RDRAM (avant qu'elle soit faite).
+    #[inline]
+    fn log_write(&mut self, a: u32, size: u8, new: u64) {
+        if let Some(l) = self.wlog.as_mut() {
+            let i = a as usize;
+            let mut old = 0u64;
+            for k in 0..size as usize {
+                old = (old << 8) | self.rdram[(i + k) & (RDRAM_SIZE - 1)] as u64;
+            }
+            l.push((a, size, old, new));
+        }
+    }
+
+    /// Essais : annule des écritures notées (dans l'ordre inverse).
+    pub fn undo_writes(&mut self, log: &[(u32, u8, u64, u64)]) {
+        for &(a, size, old, _) in log.iter().rev() {
+            for k in 0..size as usize {
+                self.rdram[(a as usize + k) & (RDRAM_SIZE - 1)] = (old >> (8 * (size as usize - 1 - k))) as u8;
+            }
         }
     }
 
@@ -586,6 +628,7 @@ impl Bus for N64Bus {
     fn write8(&mut self, a: u32, v: u8) {
         match a {
             0..=0x007F_FFFF => {
+                self.log_write(a, 1, v as u64);
                 self.rdram[a as usize] = v;
                 self.touch(a);
             }
@@ -605,6 +648,7 @@ impl Bus for N64Bus {
     fn write16(&mut self, a: u32, v: u16) {
         match a {
             0..=0x007F_FFFE => {
+                self.log_write(a, 2, v as u64);
                 self.rdram[a as usize..a as usize + 2].copy_from_slice(&v.to_be_bytes());
                 self.touch(a);
             }
@@ -618,6 +662,7 @@ impl Bus for N64Bus {
     fn write32(&mut self, a: u32, v: u32) {
         match a {
             0..=0x007F_FFFC => {
+                self.log_write(a, 4, v as u64);
                 let i = a as usize;
                 self.rdram[i..i + 4].copy_from_slice(&v.to_be_bytes());
                 self.touch(a);

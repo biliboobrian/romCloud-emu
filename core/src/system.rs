@@ -50,7 +50,7 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "snes" => Ok(crate::snes::Snes::new(rom, dir)?),
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
         // En cours : outil en ligne de commande seulement (pas encore dans SYSTEMS ni l'application).
-        "n64" => Ok(crate::n64::N64::new(rom, dir)?),
+        "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
     }
 }
