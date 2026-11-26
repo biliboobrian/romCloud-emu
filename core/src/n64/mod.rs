@@ -5,7 +5,9 @@
 //! du VR4300 (vérifié contre l'interpréteur), celui du RSP, et le RDP.
 pub mod bus;
 pub mod recomp;
+pub mod rdp;
 pub mod rsp;
+pub mod rsp_recomp;
 pub mod vr4300;
 
 use std::collections::HashMap;
@@ -15,16 +17,20 @@ use crate::jit::{BlockFn, Jit};
 
 use crate::system::{Machine, SystemInfo};
 use bus::{N64Bus, MI_SP};
+use rdp::Rdp;
 use rsp::Rsp;
 use vr4300::Vr4300;
 
 const CPU_HZ: f64 = 93_750_000.0;
+/// Bloc d'attente : le reste de la tranche passe d'un coup.
+const IDLE: u32 = u32::MAX;
 
 #[repr(C)]
 pub struct N64 {
     pub cpu: Vr4300,
     pub bus: N64Bus,
     pub rsp: Rsp,
+    pub rdp: Rdp,
     /// Code traduit (None : interpréteur de référence, essais seulement).
     pub jit: Option<Jit>,
     /// Blocs de chaque page de 4 Ko de RDRAM (oubliés quand la page est réécrite).
@@ -32,7 +38,14 @@ pub struct N64 {
     /// Blocs traduits sous le TLB : (adresse virtuelle, physique) → fonction, et l'inverse par clé.
     tlb_blocks: HashMap<(u32, u32), BlockFn>,
     tlb_keys: HashMap<u32, (u32, u32)>,
+    /// Blocs qui sont des boucles d'attente (adresse de la fonction).
+    idle_blocks: std::collections::HashSet<usize>,
     next_tlb_key: u32,
+    /// Blocs du RSP : (empreinte de la mémoire de code, adresse) → fonction.
+    rsp_blocks: HashMap<(u64, u32), BlockFn>,
+    imem_hash: u64,
+    next_rsp_key: u32,
+    pub rsp_blocks_run: u64,
     pub blocks_run: u64,
     /// Essais : chaque bloc est refait par l'interpréteur de référence et comparé.
     pub verify: bool,
@@ -119,6 +132,63 @@ extern "C" fn h_exception(p: *mut N64, code: u32) -> u32 {
     1
 }
 
+/// Machine qui contient le RSP `r`.
+fn n64_of_rsp<'a>(r: *mut Rsp) -> &'a mut N64 {
+    // SAFETY : `r` est le champ `rsp` d'une N64 (repr(C)).
+    unsafe { &mut *((r as *mut u8).sub(std::mem::offset_of!(N64, rsp)) as *mut N64) }
+}
+extern "C" fn hr_load(r: *mut Rsp, a: u32, kind: u32) -> u32 {
+    let d = &n64_of_rsp(r).bus.dmem;
+    let b = |i: u32| d[(a.wrapping_add(i) & 0xFFF) as usize] as u32;
+    match kind {
+        0 => b(0) as u8 as i8 as i32 as u32,
+        1 => b(0),
+        2 => ((b(0) << 8) | b(1)) as u16 as i16 as i32 as u32,
+        3 => (b(0) << 8) | b(1),
+        _ => (b(0) << 24) | (b(1) << 16) | (b(2) << 8) | b(3),
+    }
+}
+extern "C" fn hr_store(r: *mut Rsp, a: u32, v: u32, kind: u32) -> u32 {
+    let d = &mut n64_of_rsp(r).bus.dmem;
+    let n = [1u32, 2, 4][kind as usize];
+    for i in 0..n {
+        d[(a.wrapping_add(i) & 0xFFF) as usize] = (v >> (8 * (n - 1 - i))) as u8;
+    }
+    0
+}
+extern "C" fn hr_mfc0(r: *mut Rsp, reg: u32) -> u32 {
+    Rsp::cop0_read(&mut n64_of_rsp(r).bus, reg as usize)
+}
+extern "C" fn hr_mtc0(r: *mut Rsp, reg: u32, v: u32) -> u32 {
+    Rsp::cop0_write(&mut n64_of_rsp(r).bus, reg as usize, v);
+    0
+}
+extern "C" fn hr_cop2(r: *mut Rsp, op: u32) -> u32 {
+    // SAFETY : état du RSP reçu du code recompilé.
+    unsafe { (*r).cop2(op) };
+    0
+}
+extern "C" fn hr_lwc2(r: *mut Rsp, op: u32) -> u32 {
+    let m = n64_of_rsp(r);
+    let base = m.rsp.r[((op >> 21) & 31) as usize];
+    m.rsp.vload(&m.bus.dmem, op, base);
+    0
+}
+extern "C" fn hr_swc2(r: *mut Rsp, op: u32) -> u32 {
+    let m = n64_of_rsp(r);
+    let base = m.rsp.r[((op >> 21) & 31) as usize];
+    m.rsp.vstore(&mut m.bus.dmem, op, base);
+    0
+}
+extern "C" fn hr_break(r: *mut Rsp) -> u32 {
+    let m = n64_of_rsp(r);
+    m.bus.sp_status |= bus::SP_HALT | bus::SP_BROKE;
+    if m.bus.sp_status & bus::SP_INTR_BREAK != 0 {
+        m.bus.raise(MI_SP);
+    }
+    0
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -154,11 +224,17 @@ impl N64 {
             cpu: Vr4300::new(),
             bus: N64Bus::new(rom, pal),
             rsp: Rsp::default(),
+            rdp: Rdp::default(),
             jit: None,
             page_blocks: HashMap::new(),
             tlb_blocks: HashMap::new(),
             tlb_keys: HashMap::new(),
+            idle_blocks: std::collections::HashSet::new(),
             next_tlb_key: 0x4000_0000,
+            rsp_blocks: HashMap::new(),
+            imem_hash: 0,
+            next_rsp_key: 0x2000_0000,
+            rsp_blocks_run: 0,
             blocks_run: 0,
             verify: false,
             mismatches: 0,
@@ -190,6 +266,15 @@ impl N64 {
         h[recomp::H_STORE] = h_store as *const () as usize;
         h[recomp::H_RUNTIME] = h_runtime as *const () as usize;
         h[recomp::H_EXCEPTION] = h_exception as *const () as usize;
+        let h = &mut n.rsp.helpers;
+        h[rsp_recomp::H_LOAD] = hr_load as *const () as usize;
+        h[rsp_recomp::H_STORE] = hr_store as *const () as usize;
+        h[rsp_recomp::H_MFC0] = hr_mfc0 as *const () as usize;
+        h[rsp_recomp::H_MTC0] = hr_mtc0 as *const () as usize;
+        h[rsp_recomp::H_COP2] = hr_cop2 as *const () as usize;
+        h[rsp_recomp::H_LWC2] = hr_lwc2 as *const () as usize;
+        h[rsp_recomp::H_SWC2] = hr_swc2 as *const () as usize;
+        h[rsp_recomp::H_BREAK] = hr_break as *const () as usize;
         n.boot();
         if let Some(save) = n.save_path().and_then(|p| std::fs::read(p).ok()) {
             n.load_ram(&save);
@@ -263,12 +348,17 @@ impl N64 {
         self.rsp.set_pc(self.bus.sp_pc);
         let mut n = 0u64;
         while n < 20_000_000 {
-            n += 1;
-            let go = self.rsp.step(&mut self.bus);
+            let c = if self.jit.is_some() {
+                self.exec_rsp_block()
+            } else {
+                self.rsp.step(&mut self.bus);
+                1
+            };
+            n += c as u64;
             if self.bus.dp_pending {
                 self.run_rdp();
             }
-            if !go || self.bus.sp_status & bus::SP_HALT != 0 {
+            if self.bus.sp_status & bus::SP_HALT != 0 {
                 break;
             }
         }
@@ -277,7 +367,84 @@ impl N64 {
         let _ = MI_SP;
     }
 
-    /// RDP (en attendant le dessin) : lit la liste de commandes et signale la fin (« sync full »).
+    /// Un bloc du RSP (traduit maintenant s'il ne l'est pas) ; rend ses instructions.
+    fn exec_rsp_block(&mut self) -> u32 {
+        if self.bus.imem_dirty {
+            self.bus.imem_dirty = false;
+            self.imem_hash = crate::jit::hash(&self.bus.imem);
+        }
+        let pc = self.rsp.pc & 0xFFC;
+        let f = match self.rsp_blocks.get(&(self.imem_hash, pc)) {
+            Some(&f) => f,
+            None => {
+                let jit = self.jit.as_mut().unwrap();
+                let imem = &self.bus.imem;
+                let code = |a: u32| {
+                    let i = (a & 0xFFC) as usize;
+                    u32::from_be_bytes([imem[i], imem[i + 1], imem[i + 2], imem[i + 3]])
+                };
+                let built = rsp_recomp::build(&*jit.isa, &code, pc, rsp_recomp::MAX_INSTRUCTIONS);
+                let key = self.next_rsp_key;
+                self.next_rsp_key += 1;
+                let f = match jit.compile_with(key, built.func, false) {
+                    Ok(f) => f,
+                    Err(e) => panic!("RSP : bloc {pc:03X} non traduit : {e}"),
+                };
+                self.rsp_blocks.insert((self.imem_hash, pc), f);
+                f
+            }
+        };
+        self.rsp_blocks_run += 1;
+        if self.verify {
+            return self.run_verified_rsp(f);
+        }
+        // SAFETY : bloc traduit pour ce RSP ; le runtime retrouve la machine depuis son adresse.
+        unsafe { f(&mut self.rsp as *mut Rsp as *mut u8) }
+    }
+
+    /// Essais : le bloc du RSP, puis l'interpréteur depuis le même état ; registres et DMEM comparés.
+    fn run_verified_rsp(&mut self, f: BlockFn) -> u32 {
+        // Registres du RSP et du RDP (un DMA lancé par le bloc les fait avancer) remis aussi.
+        let regs = |b: &N64Bus| (b.sp_mem_addr, b.sp_dram_addr, b.sp_status, b.sp_semaphore, b.dp_start, b.dp_end, b.dp_current, b.dp_status, b.dp_pending, b.mi_intr);
+        let (r0, dmem0, imem0, regs0) = (self.rsp.clone(), self.bus.dmem.clone(), self.bus.imem.clone(), regs(&self.bus));
+        let start = self.rsp.pc;
+        let n = unsafe { f(&mut self.rsp as *mut Rsp as *mut u8) };
+        let (rj, dmem_j) = (self.rsp.clone(), self.bus.dmem.clone());
+        self.rsp = r0;
+        self.bus.dmem = dmem0;
+        self.bus.imem = imem0;
+        let b = &mut self.bus;
+        (b.sp_mem_addr, b.sp_dram_addr, b.sp_status, b.sp_semaphore, b.dp_start, b.dp_end, b.dp_current, b.dp_status, b.dp_pending, b.mi_intr) = regs0;
+        for _ in 0..n {
+            self.rsp.step(&mut self.bus);
+        }
+        let (r, j) = (&self.rsp, &rj);
+        let mut diff = Vec::new();
+        if r.r != j.r {
+            diff.push("registres".to_string());
+        }
+        if r.vr != j.vr {
+            diff.push("vecteurs".into());
+        }
+        if r.acc != j.acc || (r.vco_c, r.vco_ne, r.vcc_lo, r.vcc_hi, r.vce) != (j.vco_c, j.vco_ne, j.vcc_lo, j.vcc_hi, j.vce) {
+            diff.push("accumulateurs/drapeaux".into());
+        }
+        if r.pc != j.pc || r.next_pc != j.next_pc {
+            diff.push(format!("PC {:03X}/{:03X}≠{:03X}/{:03X}", r.pc, r.next_pc, j.pc, j.next_pc));
+        }
+        if self.bus.dmem != dmem_j {
+            diff.push("DMEM".into());
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("RSP bloc {start:03X} ({n} instructions) : {}", diff.join(", ")));
+            }
+        }
+        n
+    }
+
+    /// RDP : exécute la liste de commandes (dessin dans la RDRAM) et signale la fin (« sync full »).
     fn run_rdp(&mut self) {
         self.bus.dp_pending = false;
         let from_dmem = self.bus.dp_status & 1 != 0;
@@ -308,7 +475,8 @@ impl N64 {
                 break;
             }
             self.rdp_commands += 1;
-            if cmd == 0x29 {
+            let words: Vec<u64> = (0..len / 8).map(|k| read(&self.bus, cur + k * 8)).collect();
+            if self.rdp.command(&words, &mut self.bus.rdram) {
                 self.bus.raise(bus::MI_DP);
             }
             cur += len;
@@ -354,10 +522,14 @@ impl N64 {
             self.next_tlb_key += 1;
             k
         };
+        let idle = built.idle;
         let f = match jit.compile_with(key, built.func, false) {
             Ok(f) => f,
             Err(e) => panic!("VR4300 : bloc {pc:08X} non traduit : {e}"),
         };
+        if idle {
+            self.idle_blocks.insert(f as usize);
+        }
         if !direct {
             self.tlb_blocks.insert((pc, paddr), f);
             self.tlb_keys.insert(key, (pc, paddr));
@@ -393,6 +565,10 @@ impl N64 {
         self.forget_dirty_pages();
         let Some(f) = self.block() else { return 1 };
         self.blocks_run += 1;
+        if !self.verify && self.idle_blocks.contains(&(f as usize)) {
+            // Boucle d'attente : l'horloge avance jusqu'à la fin de la tranche (le saut est sur lui-même).
+            return IDLE;
+        }
         let n = if self.verify {
             self.run_verified(f)
         } else {
@@ -486,11 +662,14 @@ impl N64 {
                     eprintln!("[{}] appel {watch:08X} depuis {:08X} a0 {:08X} a1 {:08X} a2 {:08X}", self.frames, self.cpu.gpr[31] as u32, self.cpu.gpr[4] as u32, self.cpu.gpr[5] as u32, self.cpu.gpr[6] as u32);
                 }
             }
-            let c = if self.jit.is_some() {
+            let mut c = if self.jit.is_some() {
                 self.exec_block()
             } else {
                 self.cpu.step(&mut self.bus)
             };
+            if c == IDLE {
+                c = (end - self.cpu.cycles).max(1) as u32;
+            }
             self.instructions += c as u64;
             self.cpu.tick(c);
             if self.bus.sp_started {

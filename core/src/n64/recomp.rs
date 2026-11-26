@@ -34,6 +34,9 @@ pub struct Built {
     pub instructions: usize,
     /// Adresse virtuelle qui suit la dernière instruction lue.
     pub end: u64,
+    /// Boucle d'attente (saut sur lui-même, créneau vide) : rien ne change tant qu'aucune interruption
+    /// n'arrive ; la machine peut avancer l'horloge d'un coup.
+    pub idle: bool,
 }
 
 /// Fin d'une instruction ordinaire.
@@ -100,10 +103,17 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
             }
         }
     }
+    let first = code(start);
+    let self_target = match first >> 26 {
+        2 => (start.wrapping_add(4) & 0xFFFF_FFFF_F000_0000) | ((first as u64 & 0x03FF_FFFF) << 2) == start,
+        4 => (first >> 16) & 0x3FF == 0 && start.wrapping_add(4).wrapping_add(((first & 0xFFFF) as u16 as i16 as i64 as u64) << 2) == start,
+        _ => false,
+    };
+    let idle = self_target && code(start + 4) == 0;
     let Emitter { mut b, .. } = e;
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
-    Built { func, instructions: count as usize, end: pc }
+    Built { func, instructions: count as usize, end: pc, idle }
 }
 
 /// Instruction de saut (avec créneau de retard).

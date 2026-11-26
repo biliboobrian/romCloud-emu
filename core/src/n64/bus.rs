@@ -94,6 +94,8 @@ pub struct N64Bus {
     pub sp_started: bool,
     /// Le RDP a reçu des commandes (DP_END écrit).
     pub dp_pending: bool,
+    /// La mémoire de code du RSP a changé (son empreinte est à recalculer).
+    pub imem_dirty: bool,
     /// Pages de 4 Ko de RDRAM qui portent du code traduit ; une écriture dessus l'invalide.
     pub code_pages: Vec<u8>,
     /// Pages réécrites depuis la dernière vérification.
@@ -143,6 +145,7 @@ impl N64Bus {
             save_dirty: false,
             sp_started: false,
             dp_pending: false,
+            imem_dirty: true,
             code_pages: vec![0; RDRAM_SIZE >> 12],
             dirty_pages: Vec::new(),
             wlog: None,
@@ -414,6 +417,7 @@ impl N64Bus {
                     let b = self.rdram[d];
                     if mem & 0x1000 != 0 {
                         self.imem[m as usize] = b;
+                        self.imem_dirty = true;
                     } else {
                         self.dmem[m as usize] = b;
                     }
@@ -633,7 +637,10 @@ impl Bus for N64Bus {
                 self.touch(a);
             }
             0x0400_0000..=0x0400_0FFF => self.dmem[(a & 0xFFF) as usize] = v,
-            0x0400_1000..=0x0400_1FFF => self.imem[(a & 0xFFF) as usize] = v,
+            0x0400_1000..=0x0400_1FFF => {
+                self.imem[(a & 0xFFF) as usize] = v;
+                self.imem_dirty = true;
+            }
             0x0800_0000..=0x0FFF_FFFF => {
                 let n = self.sram.len();
                 self.sram[((a - 0x0800_0000) as usize) % n] = v;
@@ -671,6 +678,9 @@ impl Bus for N64Bus {
                 let i = (a & 0xFFC) as usize;
                 let m = if a & 0x1000 != 0 { &mut self.imem } else { &mut self.dmem };
                 m[i..i + 4].copy_from_slice(&v.to_be_bytes());
+                if a & 0x1000 != 0 {
+                    self.imem_dirty = true;
+                }
             }
             0x0800_0000..=0x0FFF_FFFF | 0x1FC0_07C0..=0x1FC0_07FF => {
                 for k in 0..4 {

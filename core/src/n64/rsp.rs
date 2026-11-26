@@ -483,6 +483,56 @@ impl Rsp {
         self.vr[vd] = out;
     }
 
+    /// Instruction du COP2 : opération vectorielle, ou transfert avec un registre scalaire (MFC2, CFC2,
+    /// MTC2, CTC2). Partagée avec le recompilateur.
+    pub fn cop2(&mut self, op: u32) {
+        if op & (1 << 25) != 0 {
+            self.vu_op(op);
+            return;
+        }
+        let rs = (op >> 21) & 31;
+        let rt = ((op >> 16) & 31) as usize;
+        let rd = ((op >> 11) & 31) as usize;
+        let e = ((op >> 7) & 15) as usize;
+        let t = self.r[rt];
+        match rs {
+            0 => {
+                let v = ((self.byte(rd, e) as u16) << 8) | self.byte(rd, e + 1) as u16;
+                if rt != 0 {
+                    self.r[rt] = v as i16 as i32 as u32;
+                }
+            }
+            2 => {
+                let v = match rd & 3 {
+                    0 => ((self.vco_ne as u16) << 8) | self.vco_c as u16,
+                    1 => ((self.vcc_hi as u16) << 8) | self.vcc_lo as u16,
+                    _ => self.vce as u16,
+                };
+                if rt != 0 {
+                    self.r[rt] = v as i16 as i32 as u32;
+                }
+            }
+            4 => {
+                self.set_byte(rd, e, (t >> 8) as u8);
+                if e + 1 < 16 {
+                    self.set_byte(rd, e + 1, t as u8);
+                }
+            }
+            6 => match rd & 3 {
+                0 => {
+                    self.vco_c = t as u8;
+                    self.vco_ne = (t >> 8) as u8;
+                }
+                1 => {
+                    self.vcc_lo = t as u8;
+                    self.vcc_hi = (t >> 8) as u8;
+                }
+                _ => self.vce = t as u8,
+            },
+            _ => {}
+        }
+    }
+
     #[inline]
     fn set_acc_lo(&mut self, i: usize, v: u16) {
         self.acc[i] = (self.acc[i] & !0xFFFF) | v as i64;
@@ -751,45 +801,7 @@ impl Rsp {
                 }
                 _ => {}
             },
-            18 => {
-                if op & (1 << 25) != 0 {
-                    self.vu_op(op);
-                } else {
-                    let e = ((op >> 7) & 15) as usize;
-                    match rs {
-                        0 => {
-                            let v = ((self.byte(rd, e) as u16) << 8) | self.byte(rd, e + 1) as u16;
-                            wr(&mut self.r, rt, v as i16 as i32 as u32);
-                        }
-                        2 => {
-                            let v = match rd & 3 {
-                                0 => ((self.vco_ne as u16) << 8) | self.vco_c as u16,
-                                1 => ((self.vcc_hi as u16) << 8) | self.vcc_lo as u16,
-                                _ => self.vce as u16,
-                            };
-                            wr(&mut self.r, rt, v as i16 as i32 as u32);
-                        }
-                        4 => {
-                            self.set_byte(rd, e, (t >> 8) as u8);
-                            if e + 1 < 16 {
-                                self.set_byte(rd, e + 1, t as u8);
-                            }
-                        }
-                        6 => match rd & 3 {
-                            0 => {
-                                self.vco_c = t as u8;
-                                self.vco_ne = (t >> 8) as u8;
-                            }
-                            1 => {
-                                self.vcc_lo = t as u8;
-                                self.vcc_hi = (t >> 8) as u8;
-                            }
-                            _ => self.vce = t as u8,
-                        },
-                        _ => {}
-                    }
-                }
-            }
+            18 => self.cop2(op),
             32 | 36 => {
                 let b = bus.dmem[(s.wrapping_add(simm) & 0xFFF) as usize];
                 wr(&mut self.r, rt, if op >> 26 == 32 { b as i8 as i32 as u32 } else { b as u32 });

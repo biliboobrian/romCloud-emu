@@ -186,7 +186,67 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD)
+    /**
+     * Nintendo 64 : boutons de la manette (bits 0-13, voir core/src/n64/bus.rs) ; la croix de la manette
+     * virtuelle commande le stick analogique (bits 16-19).
+     */
+    val N64 = EmuSystem(
+        id = "n64",
+        name = "Nintendo 64",
+        shortName = "N64",
+        extensions = listOf("z64", "n64", "v64"),
+        buttons = listOf(
+            PadButton("A", "A", 1 shl 0),
+            PadButton("B", "B", 1 shl 1),
+            PadButton("Z", "Z", 1 shl 2),
+            PadButton("START", "START", 1 shl 3),
+            PadButton("DUP", "D↑", 1 shl 4),
+            PadButton("DDOWN", "D↓", 1 shl 5),
+            PadButton("DLEFT", "D←", 1 shl 6),
+            PadButton("DRIGHT", "D→", 1 shl 7),
+            PadButton("L", "L", 1 shl 8),
+            PadButton("R", "R", 1 shl 9),
+            PadButton("CU", "C↑", 1 shl 10),
+            PadButton("CD", "C↓", 1 shl 11),
+            PadButton("CL", "C←", 1 shl 12),
+            PadButton("CR", "C→", 1 shl 13),
+            PadButton("LEFT", "←", 1 shl 16),
+            PadButton("RIGHT", "→", 1 shl 17),
+            PadButton("UP", "↑", 1 shl 18),
+            PadButton("DOWN", "↓", 1 shl 19),
+        ),
+        // Losange : B à gauche, A en bas, C↑ en haut, C→ à droite ; gâchettes Z, R, puis C←, C↓.
+        pad = PadLayout(face = listOf("B", "A", "CU", "CR"), center = listOf("START"), shoulders = listOf("Z", "R", "CL", "CD")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_X to "B",
+            KeyEvent.KEYCODE_BUTTON_B to "CR",
+            KeyEvent.KEYCODE_BUTTON_Y to "CU",
+            KeyEvent.KEYCODE_BUTTON_L1 to "Z",
+            KeyEvent.KEYCODE_BUTTON_L2 to "Z",
+            KeyEvent.KEYCODE_BUTTON_R1 to "R",
+            KeyEvent.KEYCODE_BUTTON_R2 to "R",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "L",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_X to "A",
+            KeyEvent.KEYCODE_Z to "B",
+            KeyEvent.KEYCODE_A to "Z",
+            KeyEvent.KEYCODE_S to "R",
+            KeyEvent.KEYCODE_I to "CU",
+            KeyEvent.KEYCODE_K to "CD",
+            KeyEvent.KEYCODE_J to "CL",
+            KeyEvent.KEYCODE_L to "CR",
+            KeyEvent.KEYCODE_ENTER to "START",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, N64)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

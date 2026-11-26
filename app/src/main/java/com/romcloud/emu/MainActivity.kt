@@ -75,7 +75,7 @@ private suspend fun precompile(game: Game): String = withContext(Dispatchers.Def
     if (h == 0L) return@withContext "erreur : ${Native.lastError()}"
     val n = Native.precompile(h)
     Native.close(h)
-    "$n blocs de code traduits"
+    if (n == 0) "code traduit pendant le jeu (il est chargé en mémoire par le jeu lui-même)" else "$n blocs de code traduits"
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
