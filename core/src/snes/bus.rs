@@ -296,6 +296,13 @@ impl Bus {
     }
 
     fn write_b(&mut self, r: u8, v: u8) {
+        // Mise au point : RCN_SNES_TRACE=<registre du bus B en hexadécimal> note chaque écriture.
+        static TRACE: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+        if let Some(t) = *TRACE.get_or_init(|| std::env::var("RCN_SNES_TRACE").ok().and_then(|v| u8::from_str_radix(&v, 16).ok())) {
+            if t == r {
+                eprintln!("[{}] ligne {} point {} : 21{r:02X} = {v:02X}", self.clock / (LINE_CYCLES as u64 * self.lines() as u64), self.vpos, self.hpos);
+            }
+        }
         match r {
             0x00..=0x33 => self.ppu.write(r, v),
             0x40..=0x7F => self.apu.cpu_write(r & 3, v),
@@ -565,12 +572,11 @@ impl Bus {
         self.apu.pending += cycles as u64;
         let old = self.hpos;
         self.hpos += cycles;
-        // Minuterie H : IRQ au point HTIME de la ligne (ou de la ligne VTIME).
-        if self.nmitimen & 0x30 != 0 {
-            let h_irq = self.nmitimen & 0x10 != 0;
-            let v_irq = self.nmitimen & 0x20 != 0;
-            let target = if h_irq { self.htime as u32 * 4 } else { 0 };
-            if old <= target && self.hpos > target && (!v_irq || self.vpos == self.vtime as u32) {
+        // Minuterie H (seule, ou avec V) : IRQ quand le point HTIME de la ligne est franchi.
+        if self.nmitimen & 0x10 != 0 {
+            let target = self.htime as u32 * 4;
+            let v_ok = self.nmitimen & 0x20 == 0 || self.vpos == self.vtime as u32;
+            if v_ok && old <= target && target < self.hpos {
                 self.irq_flag = true;
             }
         }
@@ -584,6 +590,13 @@ impl Bus {
         if self.hpos >= LINE_CYCLES {
             self.hpos -= LINE_CYCLES;
             self.vpos += 1;
+            if self.vpos >= self.lines() {
+                self.vpos = 0;
+            }
+            // Minuterie V seule : IRQ au début de la ligne VTIME.
+            if self.nmitimen & 0x30 == 0x20 && self.vpos == self.vtime as u32 {
+                self.irq_flag = true;
+            }
             let vis = if self.ppu.overscan { 240 } else { 225 };
             if self.vpos == vis {
                 // VBlank : NMI, lecture automatique des manettes, image terminée.
@@ -598,8 +611,7 @@ impl Bus {
                 self.ppu.vblank_start();
                 self.frame_ready = true;
             }
-            if self.vpos >= self.lines() {
-                self.vpos = 0;
+            if self.vpos == 0 {
                 self.nmi_flag = false;
                 self.ppu.frame_start();
                 self.hdma_init();

@@ -57,6 +57,8 @@ pub struct Ppu {
     vlatch_high: bool,
     counters_latched: bool,
     obj_range_over: bool,
+    /// Mise au point : registres de composition relevés à chaque ligne.
+    pub line_regs: Vec<[u8; 6]>,
 }
 
 /// Pixel d'un plan : couleur (0 transparent), priorité, drapeau de mélange pour les sprites.
@@ -126,6 +128,7 @@ impl Ppu {
             vlatch_high: false,
             counters_latched: false,
             obj_range_over: false,
+            line_regs: vec![[0; 6]; 240],
         }
     }
 
@@ -321,6 +324,38 @@ impl Ppu {
                 val
             }
             _ => 0,
+        }
+    }
+
+    /// Mise au point : registres de composition de l'image.
+    pub fn debug_regs(&self) -> String {
+        format!(
+            "mode {:02X} tm {:02X} ts {:02X} tmw {:02X} tsw {:02X} wsel {:02X?} wpos {:02X?} wlog {:02X?} cgwsel {:02X} cgadsub {:02X} sc {:02X?} nba {:02X?} hofs {:?} vofs {:?}",
+            self.bgmode, self.tm, self.ts, self.tmw, self.tsw, self.wsel, self.wpos, self.wlog, self.cgwsel, self.cgadsub, self.bg_sc, self.bg_nba, self.hofs, self.vofs
+        ) + &{
+            let mut t = String::new();
+            for y in [60usize, 90, 96, 100, 104, 110, 130, 160] {
+                t += &format!("
+ligne {y} : mode tm ts cgwsel cgadsub inidisp {:02X?}", self.line_regs[y]);
+            }
+            t += &format!("
+obsel {:02X}, sprites sur la ligne 100 :", self.obsel);
+            for i in 0..128 {
+                let (x, y, tile, attr) = (self.oam[i * 4], self.oam[i * 4 + 1], self.oam[i * 4 + 2], self.oam[i * 4 + 3]);
+                let high = (self.oam[0x200 + i / 4] >> ((i & 3) * 2)) & 3;
+                if (100u8.wrapping_sub(y)) < 32 {
+                    t += &format!(" [{i} x{x} y{y} t{tile:02X} a{attr:02X} h{high}]");
+                }
+            }
+            for (bg, row) in [(2usize, 12usize), (0, 12), (2, 17)] {
+                let base = ((self.bg_sc[bg] as usize & 0xFC) << 8) & 0x7FFF;
+                t += &format!("
+BG{} ligne {row} :", bg + 1);
+                for col in 0..14 {
+                    t += &format!(" {:04X}", self.vram[(base + row * 32 + col) & 0x7FFF]);
+                }
+            }
+            t
         }
     }
 
@@ -638,12 +673,16 @@ impl Ppu {
         if y >= HEIGHT {
             return;
         }
+        self.line_regs[y] = [self.bgmode, self.tm, self.ts, self.cgwsel, self.cgadsub, self.inidisp];
         let row = y * WIDTH;
         if self.inidisp & 0x80 != 0 {
             self.frame[row..row + WIDTH].fill(0xFF00_0000);
             return;
         }
-        let main = self.screen(line, self.tm, self.tmw);
+        // Mise au point : RCN_SNES_LAYERS=<masque> impose les plans de l'écran principal (1 BG1, 2 BG2, 4 BG3, 8 BG4, 16 sprites).
+        static FORCED: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
+        let tm = FORCED.get_or_init(|| std::env::var("RCN_SNES_LAYERS").ok().and_then(|v| v.parse::<u8>().ok())).unwrap_or(self.tm);
+        let main = self.screen(line, tm, self.tmw);
         let math_on = self.cgadsub & 0x3F != 0;
         let sub = if math_on && self.cgwsel & 2 != 0 { Some(self.screen(line, self.ts, self.tsw)) } else { None };
         let fixed = (self.fixed[0] as u16) | ((self.fixed[1] as u16) << 5) | ((self.fixed[2] as u16) << 10);
