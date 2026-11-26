@@ -495,6 +495,16 @@ impl N64Bus {
 
     /// Commandes du bus des manettes (joybus) écrites dans la mémoire du PIF.
     fn pif_commands(&mut self) {
+        if debug_flag("N64_TRACE_PIF") {
+            eprintln!("PIF avant : {:02X?}", &self.pif_ram);
+        }
+        self.pif_commands_inner();
+        if debug_flag("N64_TRACE_PIF") {
+            eprintln!("PIF après : {:02X?}", &self.pif_ram);
+        }
+    }
+
+    fn pif_commands_inner(&mut self) {
         let mut i = 0usize;
         let mut channel = 0;
         while i < 63 && channel < 6 {

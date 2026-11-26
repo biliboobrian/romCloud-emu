@@ -97,6 +97,10 @@ pub struct Vr4300 {
     /// Une exception vient d'être prise (le PC a déjà été changé) ; lu par le code recompilé après chaque
     /// appel du runtime qui peut en lever une.
     pub fault: u8,
+    /// Accès directs du code recompilé : adresse de la RDRAM (0 : désactivés) et des repères de pages de
+    /// code, mises à jour avant chaque bloc.
+    pub rdram_ptr: usize,
+    pub code_pages_ptr: usize,
     /// Interpréteur : une exception vient d'être prise.
     exception: bool,
 }
@@ -118,6 +122,8 @@ impl Default for Vr4300 {
             cycles: 0,
             helpers: [0; 32],
             fault: 0,
+            rdram_ptr: 0,
+            code_pages_ptr: 0,
             exception: false,
         }
     }
@@ -138,6 +144,8 @@ pub mod offsets {
     pub const COP0: i32 = offset_of!(Vr4300, cop0) as i32;
     pub const HELPERS: i32 = offset_of!(Vr4300, helpers) as i32;
     pub const FAULT: i32 = offset_of!(Vr4300, fault) as i32;
+    pub const RDRAM_PTR: i32 = offset_of!(Vr4300, rdram_ptr) as i32;
+    pub const CODE_PAGES_PTR: i32 = offset_of!(Vr4300, code_pages_ptr) as i32;
 }
 
 #[inline]

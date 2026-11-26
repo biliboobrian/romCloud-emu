@@ -33,6 +33,8 @@ pub const H_LWC2: usize = 5;
 pub const H_SWC2: usize = 6;
 /// (RSP) : BREAK.
 pub const H_BREAK: usize = 7;
+/// Première des 64 fonctions vectorielles (indice + champ de fonction) : (RSP, e, vt, vs, vd).
+pub const H_VU: usize = 16;
 
 pub struct Built {
     pub func: Function,
@@ -68,7 +70,8 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: 
     let sig1 = mk(&mut b, &[I64, I32]);
     let sig2 = mk(&mut b, &[I64, I32, I32]);
     let sig3 = mk(&mut b, &[I64, I32, I32, I32]);
-    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3 };
+    let sig4 = mk(&mut b, &[I64, I32, I32, I32, I32]);
+    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4 };
     let mut pc = start & 0xFFC;
     let mut count: u32 = 0;
     loop {
@@ -117,6 +120,7 @@ struct Emitter<'a> {
     sig1: SigRef,
     sig2: SigRef,
     sig3: SigRef,
+    sig4: SigRef,
 }
 
 impl Emitter<'_> {
@@ -139,6 +143,147 @@ impl Emitter<'_> {
         let c = self.b.ins().call_indirect(sig, p, args);
         self.b.inst_results(c)[0]
     }
+    /// Accès à la DMEM : direct si l'adresse ne déborde pas de la fin (grand-boutiste), sinon par le
+    /// runtime (octets repliés sur 4 Ko). `store` : valeur à ranger ; sinon chargement (valeur rendue).
+    fn dmem_access(&mut self, addr: Value, size: u32, store: Option<Value>, kind: u32) -> Value {
+        let m = self.k(0xFFF);
+        let a = self.b.ins().band(addr, m);
+        let limit = self.k(0x1000 - size);
+        let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, limit);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I32);
+        self.b.ins().brif(fits, fast, &[], slow, &[]);
+        // Direct.
+        self.b.switch_to_block(fast);
+        let base = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
+        let a64 = self.b.ins().uextend(I64, a);
+        let p = self.b.ins().iadd(base, a64);
+        let fl = MemFlagsData::trusted();
+        let fast_v = match (store, size) {
+            (Some(v), 1) => {
+                self.b.ins().istore8(fl, v, p, 0);
+                self.k(0)
+            }
+            (Some(v), 2) => {
+                let v16 = self.b.ins().ireduce(cranelift_codegen::ir::types::I16, v);
+                let sw = self.b.ins().bswap(v16);
+                self.b.ins().store(fl, sw, p, 0);
+                self.k(0)
+            }
+            (Some(v), _) => {
+                let sw = self.b.ins().bswap(v);
+                self.b.ins().store(fl, sw, p, 0);
+                self.k(0)
+            }
+            (None, 1) => {
+                if kind == 0 {
+                    self.b.ins().sload8(I32, fl, p, 0)
+                } else {
+                    self.b.ins().uload8(I32, fl, p, 0)
+                }
+            }
+            (None, 2) => {
+                let h = self.b.ins().load(cranelift_codegen::ir::types::I16, fl, p, 0);
+                let h = self.b.ins().bswap(h);
+                if kind == 2 {
+                    self.b.ins().sextend(I32, h)
+                } else {
+                    self.b.ins().uextend(I32, h)
+                }
+            }
+            (None, _) => {
+                let w = self.b.ins().load(I32, fl, p, 0);
+                self.b.ins().bswap(w)
+            }
+        };
+        self.b.ins().jump(done, &[fast_v.into()]);
+        // Débordement : par le runtime.
+        self.b.switch_to_block(slow);
+        let ctx = self.ctx;
+        let kv = self.k(kind);
+        let slow_v = match store {
+            Some(v) => {
+                let sig = self.sig3;
+                self.call(sig, H_STORE, &[ctx, addr, v, kv]);
+                self.k(0)
+            }
+            None => {
+                let sig = self.sig2;
+                self.call(sig, H_LOAD, &[ctx, addr, kv])
+            }
+        };
+        self.b.ins().jump(done, &[slow_v.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
+    /// Chargement ou rangement vectoriel direct pour les cas courants (LSV, LLV, LDV, LQV et leurs
+    /// rangements, élément pair, sans débordement) ; faux si le cas passe par le runtime.
+    fn vec_mem(&mut self, op: u32, load: bool) -> bool {
+        let kind = (op >> 11) & 31;
+        let e = ((op >> 7) & 15) as i32;
+        let base = ((op >> 21) & 31) as usize;
+        let vt = ((op >> 16) & 31) as i32;
+        let size: u32 = match kind {
+            1 => 2,
+            2 => 4,
+            3 => 8,
+            4 => 16,
+            _ => return false,
+        };
+        if e & 1 != 0 || (kind == 4 && e != 0) || (e as u32 + size > 16) {
+            return false;
+        }
+        let off = (((op & 0x7F) as i32) << 25 >> 25) * size as i32;
+        let b = self.r(base);
+        let o_ = self.k(off as u32);
+        let addr = self.b.ins().iadd(b, o_);
+        let m = self.k(0xFFF);
+        let a = self.b.ins().band(addr, m);
+        let lim = self.k(0x1000 - size);
+        let mut ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, lim);
+        if kind == 4 {
+            let m15 = self.k(15);
+            let lo = self.b.ins().band(a, m15);
+            let z = self.k(0);
+            let al = self.b.ins().icmp(IntCC::Equal, lo, z);
+            ok = self.b.ins().band(ok, al);
+        }
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let dp = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
+        let a64 = self.b.ins().uextend(I64, a);
+        let p = self.b.ins().iadd(dp, a64);
+        let fl = MemFlagsData::trusted();
+        let i16t = cranelift_codegen::ir::types::I16;
+        for j in 0..(size / 2) as i32 {
+            let voff = o::VR + vt * 16 + (e / 2 + j) * 2;
+            if load {
+                let h = self.b.ins().load(i16t, fl, p, 2 * j);
+                let h = self.b.ins().bswap(h);
+                self.b.ins().store(fl, h, self.ctx, voff);
+            } else {
+                let h = self.b.ins().load(i16t, fl, self.ctx, voff);
+                let h = self.b.ins().bswap(h);
+                self.b.ins().store(fl, h, p, 2 * j);
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        let opv = self.k(op);
+        let ctx = self.ctx;
+        let s = self.sig1;
+        self.call(s, if load { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        true
+    }
+
     fn exit_dyn(&mut self, target: Value, count: u32) {
         let m = self.k(0xFFC);
         let t = self.b.ins().band(target, m);
@@ -270,44 +415,49 @@ impl Emitter<'_> {
                 _ => {}
             },
             18 => {
-                let opv = self.k(op);
-                let s = self.sig1;
-                self.call(s, H_COP2, &[ctx, opv]);
+                if op & (1 << 25) != 0 {
+                    // Opération vectorielle : fonction dédiée, champs décodés ici.
+                    let a = [(op >> 21) & 15, (op >> 16) & 31, (op >> 11) & 31, (op >> 6) & 31].map(|v| self.k(v));
+                    let s = self.sig4;
+                    self.call(s, H_VU + (op & 63) as usize, &[ctx, a[0], a[1], a[2], a[3]]);
+                } else {
+                    let opv = self.k(op);
+                    let s = self.sig1;
+                    self.call(s, H_COP2, &[ctx, opv]);
+                }
             }
             32 | 33 | 35 | 36 | 37 | 39 => {
-                let kind = match op >> 26 {
-                    32 => 0,
-                    36 => 1,
-                    33 => 2,
-                    37 => 3,
-                    _ => 4,
+                let (kind, size) = match op >> 26 {
+                    32 => (0, 1),
+                    36 => (1, 1),
+                    33 => (2, 2),
+                    37 => (3, 2),
+                    _ => (4, 4),
                 };
                 let s = self.r(rs);
                 let i = self.k(simm);
                 let a = self.b.ins().iadd(s, i);
-                let kv = self.k(kind);
-                let sig = self.sig2;
-                let v = self.call(sig, H_LOAD, &[ctx, a, kv]);
+                let v = self.dmem_access(a, size, None, kind);
                 self.set_r(rt, v);
             }
             40 | 41 | 43 => {
-                let kind = match op >> 26 {
-                    40 => 0,
-                    41 => 1,
-                    _ => 2,
+                let (kind, size) = match op >> 26 {
+                    40 => (0, 1),
+                    41 => (1, 2),
+                    _ => (2, 4),
                 };
                 let s = self.r(rs);
                 let i = self.k(simm);
                 let a = self.b.ins().iadd(s, i);
                 let v = self.r(rt);
-                let kv = self.k(kind);
-                let sig = self.sig3;
-                self.call(sig, H_STORE, &[ctx, a, v, kv]);
+                self.dmem_access(a, size, Some(v), kind);
             }
             50 | 58 => {
-                let opv = self.k(op);
-                let s = self.sig1;
-                self.call(s, if op >> 26 == 50 { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
+                if !self.vec_mem(op, op >> 26 == 50) {
+                    let opv = self.k(op);
+                    let s = self.sig1;
+                    self.call(s, if op >> 26 == 50 { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
+                }
             }
             _ => {}
         }

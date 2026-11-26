@@ -28,7 +28,10 @@ pub struct Rsp {
     pub div_in: i32,
     pub div_out: u16,
     pub div_dp: bool,
-    pub helpers: [usize; 16],
+    /// Fonctions du runtime : 0-15 générales, 16-79 une par opération vectorielle.
+    pub helpers: [usize; 80],
+    /// Adresse de la DMEM (accès directs du code recompilé), mise à jour avant chaque bloc.
+    pub dmem_ptr: usize,
 }
 
 impl Default for Rsp {
@@ -48,7 +51,8 @@ impl Default for Rsp {
             div_in: 0,
             div_out: 0,
             div_dp: false,
-            helpers: [0; 16],
+            helpers: [0; 80],
+            dmem_ptr: 0,
         }
     }
 }
@@ -62,6 +66,7 @@ pub mod offsets {
     pub const DELAY_SLOT: i32 = offset_of!(Rsp, delay_slot) as i32;
     pub const VR: i32 = offset_of!(Rsp, vr) as i32;
     pub const HELPERS: i32 = offset_of!(Rsp, helpers) as i32;
+    pub const DMEM_PTR: i32 = offset_of!(Rsp, dmem_ptr) as i32;
 }
 
 // --- Tables de l'unité de division (calculées) ---
@@ -150,6 +155,44 @@ fn clamp_lo(acc: i64) -> u16 {
     }
 }
 
+/// Sélecteurs d'éléments précalculés : SEL[e][i].
+const SEL: [[usize; 8]; 16] = {
+    let mut t = [[0usize; 8]; 16];
+    let mut e = 0;
+    while e < 16 {
+        let mut i = 0;
+        while i < 8 {
+            t[e][i] = match e {
+                0 | 1 => i,
+                2 | 3 => (i & !1) | (e & 1),
+                4..=7 => (i & !3) | (e & 3),
+                _ => e & 7,
+            };
+            i += 1;
+        }
+        e += 1;
+    }
+    t
+};
+
+/// Runtime du code recompilé : une fonction par opération vectorielle (registres et sélecteur déjà
+/// décodés), spécialisée par le compilateur.
+pub extern "C" fn vu_fn<const F: u32>(r: *mut Rsp, e: u32, vt: u32, vs: u32, vd: u32) -> u32 {
+    // SAFETY : état du RSP reçu du code recompilé.
+    unsafe { (*r).vu_exec(F, e & 15, vt as usize & 31, vs as usize & 31, vd as usize & 31) };
+    0
+}
+
+macro_rules! vu_table {
+    ($($f:literal)*) => { [$(vu_fn::<$f> as *const () as usize),*] };
+}
+
+/// Table des 64 fonctions vectorielles (indice : champ de fonction de l'instruction).
+pub fn vu_functions() -> [usize; 64] {
+    vu_table!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+              32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63)
+}
+
 /// Élément de `vt` vu par l'élément `i` selon le sélecteur `e`.
 #[inline]
 pub fn sel(e: u32, i: usize) -> usize {
@@ -181,86 +224,116 @@ impl Rsp {
         *w = if i & 1 == 0 { (*w & 0x00FF) | ((b as u16) << 8) } else { (*w & 0xFF00) | b as u16 };
     }
 
+    /// Un élément des multiplications-accumulations (VMULF … VMADH) : (accumulateur, résultat).
+    #[inline(always)]
+    fn mul_lane(f: u32, s: u16, t: u16, a: i64, vs: usize) -> (i64, u16) {
+        let (si, ti) = (s as i16 as i64, t as i16 as i64);
+        let (su, tu) = (s as i64, t as i64);
+        match f {
+            0 | 1 => {
+                let acc = wrap48(si * ti * 2 + 0x8000);
+                (acc, if f == 0 { clamp_s(acc) } else { clamp_u(acc) })
+            }
+            2 | 10 => {
+                let v = if vs & 1 != 0 { ti << 16 } else { ti };
+                let acc = if (f == 2 && a >= 0) || (f == 10 && a < 0) { wrap48(a + v) } else { a };
+                (acc, clamp_s(acc))
+            }
+            3 => {
+                let mut acc = wrap48((si * ti) << 16);
+                if acc < 0 {
+                    acc = wrap48(acc + 0x1F_0000);
+                }
+                (acc, (((acc >> 17).clamp(-32768, 32767)) as u16) & !0xF)
+            }
+            11 => {
+                let mut acc = a;
+                if acc >> 21 & 1 == 0 && acc & 0x20_0000 == 0 {
+                    acc = if acc < 0 { wrap48(acc + 0x20_0000) } else { wrap48(acc - 0x20_0000) };
+                }
+                (acc, (((acc >> 17).clamp(-32768, 32767)) as u16) & !0xF)
+            }
+            4 => {
+                let acc = (su * tu) >> 16;
+                (acc, acc as u16)
+            }
+            5 => {
+                let acc = wrap48(si * tu);
+                (acc, (acc >> 16) as u16)
+            }
+            6 => {
+                let acc = wrap48(su * ti);
+                (acc, acc as u16)
+            }
+            7 => {
+                let acc = wrap48((si * ti) << 16);
+                (acc, clamp_s(acc))
+            }
+            8 | 9 => {
+                let acc = wrap48(a + si * ti * 2);
+                (acc, if f == 8 { clamp_s(acc) } else { clamp_u(acc) })
+            }
+            12 => {
+                let acc = wrap48(a + ((su * tu) >> 16));
+                (acc, clamp_lo(acc))
+            }
+            13 => {
+                let acc = wrap48(a + si * tu);
+                (acc, clamp_s(acc))
+            }
+            14 => {
+                let acc = wrap48(a + su * ti);
+                (acc, clamp_lo(acc))
+            }
+            _ => {
+                let acc = wrap48(a + ((si * ti) << 16));
+                (acc, clamp_s(acc))
+            }
+        }
+    }
+
     /// Une opération de l'unité vectorielle (instruction COP2 complète). Partagée avec le recompilateur.
     pub fn vu_op(&mut self, op: u32) {
-        let e = (op >> 21) & 15;
-        let vt = ((op >> 16) & 31) as usize;
-        let vs = ((op >> 11) & 31) as usize;
-        let vd = ((op >> 6) & 31) as usize;
+        self.vu_exec(op & 63, (op >> 21) & 15, ((op >> 16) & 31) as usize, ((op >> 11) & 31) as usize, ((op >> 6) & 31) as usize);
+    }
+
+    /// Opération vectorielle `f` décodée (sélecteur `e`, registres vt, vs, vd).
+    #[inline(always)]
+    pub fn vu_exec(&mut self, f: u32, e: u32, vt: usize, vs: usize, vd: usize) {
         let s = self.vr[vs];
         let tv = self.vr[vt];
-        let t: [u16; 8] = std::array::from_fn(|i| tv[sel(e, i)]);
+        let sl = &SEL[e as usize];
+        let t: [u16; 8] = std::array::from_fn(|i| tv[sl[i]]);
         let mut out = [0u16; 8];
-        let f = op & 63;
         match f {
             0..=15 => {
-                for i in 0..8 {
-                    let (si, ti) = (s[i] as i16 as i64, t[i] as i16 as i64);
-                    let (su, tu) = (s[i] as i64, t[i] as i64);
-                    let a = self.acc[i];
-                    let (acc, res) = match f {
-                        0 | 1 => {
-                            let acc = wrap48(si * ti * 2 + 0x8000);
-                            (acc, if f == 0 { clamp_s(acc) } else { clamp_u(acc) })
-                        }
-                        2 | 10 => {
-                            let v = if vs & 1 != 0 { ti << 16 } else { ti };
-                            let acc = if (f == 2 && a >= 0) || (f == 10 && a < 0) { wrap48(a + v) } else { a };
-                            (acc, clamp_s(acc))
-                        }
-                        3 => {
-                            let mut acc = wrap48((si * ti) << 16);
-                            if acc < 0 {
-                                acc = wrap48(acc + 0x1F_0000);
-                            }
-                            (acc, (((acc >> 17).clamp(-32768, 32767)) as u16) & !0xF)
-                        }
-                        11 => {
-                            let mut acc = a;
-                            if acc >> 21 & 1 == 0 && acc & 0x20_0000 == 0 {
-                                acc = if acc < 0 { wrap48(acc + 0x20_0000) } else { wrap48(acc - 0x20_0000) };
-                            }
-                            (acc, (((acc >> 17).clamp(-32768, 32767)) as u16) & !0xF)
-                        }
-                        4 => {
-                            let acc = (su * tu) >> 16;
-                            (acc, acc as u16)
-                        }
-                        5 => {
-                            let acc = wrap48(si * tu);
-                            (acc, (acc >> 16) as u16)
-                        }
-                        6 => {
-                            let acc = wrap48(su * ti);
-                            (acc, acc as u16)
-                        }
-                        7 => {
-                            let acc = wrap48((si * ti) << 16);
-                            (acc, clamp_s(acc))
-                        }
-                        8 | 9 => {
-                            let acc = wrap48(a + si * ti * 2);
-                            (acc, if f == 8 { clamp_s(acc) } else { clamp_u(acc) })
-                        }
-                        12 => {
-                            let acc = wrap48(a + ((su * tu) >> 16));
-                            (acc, clamp_lo(acc))
-                        }
-                        13 => {
-                            let acc = wrap48(a + si * tu);
-                            (acc, clamp_s(acc))
-                        }
-                        14 => {
-                            let acc = wrap48(a + su * ti);
-                            (acc, clamp_lo(acc))
-                        }
-                        _ => {
-                            let acc = wrap48(a + ((si * ti) << 16));
-                            (acc, clamp_s(acc))
+                // L'opération choisie une fois : chaque branche est spécialisée par le compilateur.
+                macro_rules! run {
+                    ($f:expr) => {
+                        for i in 0..8 {
+                            let (acc, res) = Self::mul_lane($f, s[i], t[i], self.acc[i], vs);
+                            self.acc[i] = acc;
+                            out[i] = res;
                         }
                     };
-                    self.acc[i] = acc;
-                    out[i] = res;
+                }
+                match f {
+                    0 => run!(0),
+                    1 => run!(1),
+                    2 => run!(2),
+                    3 => run!(3),
+                    4 => run!(4),
+                    5 => run!(5),
+                    6 => run!(6),
+                    7 => run!(7),
+                    8 => run!(8),
+                    9 => run!(9),
+                    10 => run!(10),
+                    11 => run!(11),
+                    12 => run!(12),
+                    13 => run!(13),
+                    14 => run!(14),
+                    _ => run!(15),
                 }
             }
             16 | 17 => {

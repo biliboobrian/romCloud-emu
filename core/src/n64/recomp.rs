@@ -10,7 +10,7 @@
 //! - Avant tout appel qui peut lever une exception, le PC (et le drapeau de créneau de retard) est rangé ;
 //!   après, l'indicateur `fault` est relu et le bloc sort aussitôt si besoin.
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64, I8};
+use cranelift_codegen::ir::types::{F32, F64, I16, I32, I64, I8};
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName, Value};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -49,8 +49,8 @@ enum Flow {
 }
 
 /// Traduit le bloc qui commence en `start` (adresse virtuelle) ; `code` lit le mot à l'adresse virtuelle
-/// donnée (même page).
-pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: usize) -> Built {
+/// donnée (même page) ; `fr` : mode de la FPU (Status.FR) pour lequel le bloc est traduit.
+pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: usize, fr: bool) -> Built {
     let call_conv = isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(I64));
@@ -71,7 +71,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
     let sig_load = mk(&mut b, &[I64, I32, I32], I64);
     let sig_store = mk(&mut b, &[I64, I32, I64, I32], I32);
     let sig_op = mk(&mut b, &[I64, I32], I32);
-    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op };
+    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr };
     let zero8 = e.b.ins().iconst(I8, 0);
     e.b.ins().store(MemFlagsData::trusted(), zero8, ctx, o::FAULT);
 
@@ -113,7 +113,37 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
     let Emitter { mut b, .. } = e;
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
+    if idle {
+        return Built { func: idle_func(isa, start), instructions: count as usize, end: pc, idle };
+    }
     Built { func, instructions: count as usize, end: pc, idle }
+}
+
+/// Boucle d'attente (saut sur lui-même, créneau vide) : le PC reste en place et la fonction rend
+/// u32::MAX, que la machine comprend comme « avancer l'horloge jusqu'au prochain événement ».
+fn idle_func(isa: &dyn TargetIsa, start: u64) -> Function {
+    let mut sig = Signature::new(isa.default_call_conv());
+    sig.params.push(AbiParam::new(I64));
+    sig.returns.push(AbiParam::new(I32));
+    let mut func = Function::with_name_signature(UserFuncName::default(), sig);
+    let mut fctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let ctx = b.block_params(entry)[0];
+    let fl = MemFlagsData::trusted();
+    let pc = b.ins().iconst(I64, start as i64);
+    b.ins().store(fl, pc, ctx, o::PC);
+    let n = b.ins().iconst(I64, start.wrapping_add(4) as i64);
+    b.ins().store(fl, n, ctx, o::NEXT_PC);
+    let z = b.ins().iconst(I8, 0);
+    b.ins().store(fl, z, ctx, o::DELAY_SLOT);
+    let r = b.ins().iconst(I32, u32::MAX as i64);
+    b.ins().return_(&[r]);
+    b.seal_all_blocks();
+    b.finalize(isa.frontend_config());
+    func
 }
 
 /// Instruction de saut (avec créneau de retard).
@@ -133,6 +163,7 @@ struct Emitter<'a> {
     sig_load: SigRef,
     sig_store: SigRef,
     sig_op: SigRef,
+    fr: bool,
 }
 
 impl Emitter<'_> {
@@ -471,12 +502,8 @@ impl Emitter<'_> {
                     39 => 5,
                     _ => 6,
                 };
-                self.set_fault_pc(pc, delay);
                 let va = self.vaddr(rs, imm);
-                let k = self.k32(kind);
-                let (ctx, s) = (self.ctx, self.sig_load);
-                let v = self.call(s, H_LOAD, &[ctx, va, k]);
-                self.check_fault(count);
+                let v = self.mem_load(va, kind, pc, delay, count);
                 self.set_gpr(rt, v);
             }
             40 | 41 | 43 | 63 => {
@@ -486,31 +513,41 @@ impl Emitter<'_> {
                     43 => 2,
                     _ => 3,
                 };
-                self.set_fault_pc(pc, delay);
                 let va = self.vaddr(rs, imm);
                 let v = self.gpr(rt);
-                let k = self.k32(kind);
-                let (ctx, s) = (self.ctx, self.sig_store);
-                let r = self.call(s, H_STORE, &[ctx, va, v, k]);
-                let one = self.k32(1);
-                let f = self.b.ins().band(r, one);
-                self.exit_if(f, count);
-                // Code réécrit (cette page ou une autre traduite) : sortie après l'instruction.
-                let two = self.k32(2);
-                let d = self.b.ins().band(r, two);
-                let out = self.b.create_block();
-                let cont = self.b.create_block();
-                self.b.ins().brif(d, out, &[], cont, &[]);
-                self.b.switch_to_block(out);
-                if delay {
-                    // Dans un créneau de retard, le saut décide de la suite : rien à faire ici.
-                    self.b.ins().jump(cont, &[]);
-                } else {
-                    self.exit_const(pc + 4, count);
-                }
-                self.b.switch_to_block(cont);
+                self.mem_store(va, v, kind, pc, delay, count);
             }
             47 => {}
+            17 if self.cop1(op, pc, delay, count) => {}
+            49 | 53 | 57 | 61 => {
+                // LWC1, LDC1, SWC1, SDC1 : FPU utilisable vérifiée, puis accès direct si possible.
+                self.fpu_usable_check(op, pc, delay, count);
+                let va = self.vaddr(rs, imm);
+                match op >> 26 {
+                    49 => {
+                        let v = self.mem_load(va, 5, pc, delay, count);
+                        let v32 = self.lo32(v);
+                        let off = self.single_off(rt);
+                        self.b.ins().store(MemFlagsData::trusted(), v32, self.ctx, off);
+                    }
+                    53 => {
+                        let v = self.mem_load(va, 6, pc, delay, count);
+                        let off = self.double_off(rt);
+                        self.store_at(off, v);
+                    }
+                    57 => {
+                        let off = self.single_off(rt);
+                        let v32 = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, off);
+                        let v = self.b.ins().uextend(I64, v32);
+                        self.mem_store(va, v, 2, pc, delay, count);
+                    }
+                    _ => {
+                        let off = self.double_off(rt);
+                        let v = self.load_at(off);
+                        self.mem_store(va, v, 3, pc, delay, count);
+                    }
+                }
+            }
             _ => {
                 // FPU (sauf BC1), COP2/3, accès non alignés, LL/SC, DADDI…
                 let dirty = self.runtime(op, pc, delay, count);
@@ -525,6 +562,319 @@ impl Emitter<'_> {
             }
         }
         Flow::Next
+    }
+
+    // --- Mémoire : accès directs à la RDRAM (segments 0x8000_0000-0xBFFF_FFFF), sinon le runtime ---
+
+    /// Condition d'accès direct : segment direct, dans les 8 Mo, aligné, accès directs actifs ; rend
+    /// (condition, adresse physique).
+    fn direct_cond(&mut self, va: Value, size: u32) -> (Value, Value) {
+        let base = self.k32(0x8000_0000);
+        let seg = self.b.ins().isub(va, base);
+        let lim = self.k32(0x4000_0000);
+        let in_seg = self.b.ins().icmp(IntCC::UnsignedLessThan, seg, lim);
+        let pm = self.k32(0x1FFF_FFFF);
+        let phys = self.b.ins().band(va, pm);
+        let maxp = self.k32(0x0080_0000 - size);
+        let in_ram = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, phys, maxp);
+        let am = self.k32(size - 1);
+        let mis = self.b.ins().band(va, am);
+        let z = self.k32(0);
+        let aligned = self.b.ins().icmp(IntCC::Equal, mis, z);
+        let ptr = self.load_at(o::RDRAM_PTR);
+        let z64 = self.k64(0);
+        let on = self.b.ins().icmp(IntCC::NotEqual, ptr, z64);
+        let c = self.b.ins().band(in_seg, in_ram);
+        let c = self.b.ins().band(c, aligned);
+        let c = self.b.ins().band(c, on);
+        (c, phys)
+    }
+
+    /// Chargement aligné (genre de `Vr4300::load`) : valeur sur 64 bits.
+    fn mem_load(&mut self, va: Value, kind: u32, pc: u64, delay: bool, count: u32) -> Value {
+        let size = [1, 1, 2, 2, 4, 4, 8][kind as usize];
+        let (ok, phys) = self.direct_cond(va, size);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I64);
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let ptr = self.load_at(o::RDRAM_PTR);
+        let p64 = self.b.ins().uextend(I64, phys);
+        let p = self.b.ins().iadd(ptr, p64);
+        let fl = MemFlagsData::trusted();
+        let v = match kind {
+            0 => self.b.ins().sload8(I64, fl, p, 0),
+            1 => self.b.ins().uload8(I64, fl, p, 0),
+            2 | 3 => {
+                let h = self.b.ins().load(I16, fl, p, 0);
+                let h = self.b.ins().bswap(h);
+                if kind == 2 {
+                    self.b.ins().sextend(I64, h)
+                } else {
+                    self.b.ins().uextend(I64, h)
+                }
+            }
+            4 | 5 => {
+                let w = self.b.ins().load(I32, fl, p, 0);
+                let w = self.b.ins().bswap(w);
+                if kind == 4 {
+                    self.b.ins().sextend(I64, w)
+                } else {
+                    self.b.ins().uextend(I64, w)
+                }
+            }
+            _ => {
+                let d = self.b.ins().load(I64, fl, p, 0);
+                self.b.ins().bswap(d)
+            }
+        };
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.switch_to_block(slow);
+        self.set_fault_pc(pc, delay);
+        let k = self.k32(kind);
+        let (ctx, s) = (self.ctx, self.sig_load);
+        let v = self.call(s, H_LOAD, &[ctx, va, k]);
+        self.check_fault(count);
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
+    /// Rangement aligné (genre de `Vr4300::store`) : direct si la page ne porte pas de code traduit.
+    fn mem_store(&mut self, va: Value, v: Value, kind: u32, pc: u64, delay: bool, count: u32) {
+        let size = [1, 2, 4, 8][kind as usize];
+        let (ok, phys) = self.direct_cond(va, size);
+        let check = self.b.create_block();
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(ok, check, &[], slow, &[]);
+        // Page sans code traduit : écriture directe.
+        self.b.switch_to_block(check);
+        let pages = self.load_at(o::CODE_PAGES_PTR);
+        let sh = self.k32(12);
+        let page = self.b.ins().ushr(phys, sh);
+        let page64 = self.b.ins().uextend(I64, page);
+        let pp = self.b.ins().iadd(pages, page64);
+        let flag = self.b.ins().uload8(I32, MemFlagsData::trusted(), pp, 0);
+        self.b.ins().brif(flag, slow, &[], fast, &[]);
+        self.b.switch_to_block(fast);
+        let ptr = self.load_at(o::RDRAM_PTR);
+        let p64 = self.b.ins().uextend(I64, phys);
+        let p = self.b.ins().iadd(ptr, p64);
+        let fl = MemFlagsData::trusted();
+        match kind {
+            0 => {
+                self.b.ins().istore8(fl, v, p, 0);
+            }
+            1 => {
+                let h = self.b.ins().ireduce(I16, v);
+                let h = self.b.ins().bswap(h);
+                self.b.ins().store(fl, h, p, 0);
+            }
+            2 => {
+                let w = self.b.ins().ireduce(I32, v);
+                let w = self.b.ins().bswap(w);
+                self.b.ins().store(fl, w, p, 0);
+            }
+            _ => {
+                let d = self.b.ins().bswap(v);
+                self.b.ins().store(fl, d, p, 0);
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        // Par le runtime (registres, autres zones, page de code, exception).
+        self.b.switch_to_block(slow);
+        self.set_fault_pc(pc, delay);
+        let k = self.k32(kind);
+        let (ctx, s) = (self.ctx, self.sig_store);
+        let r = self.call(s, H_STORE, &[ctx, va, v, k]);
+        let one = self.k32(1);
+        let f = self.b.ins().band(r, one);
+        self.exit_if(f, count);
+        // Code réécrit (cette page ou une autre traduite) : sortie après l'instruction.
+        let two = self.k32(2);
+        let d = self.b.ins().band(r, two);
+        let out = self.b.create_block();
+        self.b.ins().brif(d, out, &[], done, &[]);
+        self.b.switch_to_block(out);
+        if delay {
+            // Dans un créneau de retard, le saut décide de la suite.
+            self.b.ins().jump(done, &[]);
+        } else {
+            self.exit_const(pc + 4, count);
+        }
+        self.b.switch_to_block(done);
+    }
+
+    // --- FPU ---
+
+    /// Position d'un registre simple précision (selon le mode FR fixé à la traduction).
+    fn single_off(&self, n: usize) -> i32 {
+        if self.fr {
+            o::FPR + 8 * n as i32
+        } else {
+            o::FPR + 8 * (n & !1) as i32 + 4 * (n & 1) as i32
+        }
+    }
+    fn double_off(&self, n: usize) -> i32 {
+        if self.fr {
+            o::FPR + 8 * n as i32
+        } else {
+            o::FPR + 8 * (n & !1) as i32
+        }
+    }
+
+    /// FPU non utilisable (Status.CU1 à 0) : l'instruction passe par le runtime, qui lève l'exception
+    /// (le système l'utilise pour changer de contexte).
+    fn fpu_usable_check(&mut self, op: u32, pc: u64, delay: bool, count: u32) {
+        let st = self.load_at(o::COP0 + 8 * 12);
+        let bit = self.k64(1 << 29);
+        let u = self.b.ins().band(st, bit);
+        let no = self.b.create_block();
+        let yes = self.b.create_block();
+        self.b.ins().brif(u, yes, &[], no, &[]);
+        self.b.switch_to_block(no);
+        self.set_fault_pc(pc, delay);
+        let opv = self.k32(op);
+        let (ctx, s) = (self.ctx, self.sig_op);
+        self.call(s, H_RUNTIME, &[ctx, opv]);
+        self.ret(count);
+        self.b.switch_to_block(yes);
+    }
+
+    /// Instruction COP1 sans saut : vrai si traduite ici (sinon le runtime s'en charge).
+    fn cop1(&mut self, op: u32, pc: u64, delay: bool, count: u32) -> bool {
+        let fmt = (op >> 21) & 31;
+        let ft = ((op >> 16) & 31) as usize;
+        let fs = ((op >> 11) & 31) as usize;
+        let fd = ((op >> 6) & 31) as usize;
+        let func = op & 63;
+        let supported = match fmt {
+            0 | 1 | 4 | 5 => true,
+            16 | 17 => matches!(func, 0..=7 | 13 | 32 | 33 | 48..=63),
+            20 => matches!(func, 32 | 33),
+            _ => false,
+        };
+        if !supported {
+            return false;
+        }
+        self.fpu_usable_check(op, pc, delay, count);
+        let fl = MemFlagsData::trusted();
+        match fmt {
+            0 => {
+                let off = self.single_off(fs);
+                let v = self.b.ins().load(I32, fl, self.ctx, off);
+                let v = self.sext32(v);
+                self.set_gpr(ft, v);
+            }
+            1 => {
+                let off = self.double_off(fs);
+                let v = self.load_at(off);
+                self.set_gpr(ft, v);
+            }
+            4 => {
+                let v = self.gpr(ft);
+                let v = self.lo32(v);
+                let off = self.single_off(fs);
+                self.b.ins().store(fl, v, self.ctx, off);
+            }
+            5 => {
+                let v = self.gpr(ft);
+                let off = self.double_off(fs);
+                self.store_at(off, v);
+            }
+            16 | 17 => {
+                let single = fmt == 16;
+                let (ty, offs) = if single { (F32, [self.single_off(fs), self.single_off(ft), self.single_off(fd)]) } else { (F64, [self.double_off(fs), self.double_off(ft), self.double_off(fd)]) };
+                let a = self.b.ins().load(ty, fl, self.ctx, offs[0]);
+                match func {
+                    0..=7 => {
+                        let r = match func {
+                            0..=3 => {
+                                let b = self.b.ins().load(ty, fl, self.ctx, offs[1]);
+                                match func {
+                                    0 => self.b.ins().fadd(a, b),
+                                    1 => self.b.ins().fsub(a, b),
+                                    2 => self.b.ins().fmul(a, b),
+                                    _ => self.b.ins().fdiv(a, b),
+                                }
+                            }
+                            4 => self.b.ins().sqrt(a),
+                            5 => self.b.ins().fabs(a),
+                            6 => a,
+                            _ => self.b.ins().fneg(a),
+                        };
+                        self.b.ins().store(fl, r, self.ctx, offs[2]);
+                    }
+                    13 => {
+                        // TRUNC.W : vers zéro, saturé comme l'interpréteur (i64 puis 32 bits).
+                        let d = if single { self.b.ins().fpromote(F64, a) } else { a };
+                        let i = self.b.ins().fcvt_to_sint_sat(I64, d);
+                        let w = self.lo32(i);
+                        let off = self.single_off(fd);
+                        self.b.ins().store(fl, w, self.ctx, off);
+                    }
+                    32 => {
+                        // CVT.S (depuis D ; depuis S : copie arrondie à la simple précision).
+                        let r = if single { a } else { self.b.ins().fdemote(F32, a) };
+                        let off = self.single_off(fd);
+                        self.b.ins().store(fl, r, self.ctx, off);
+                    }
+                    33 => {
+                        let r = if single { self.b.ins().fpromote(F64, a) } else { a };
+                        let off = self.double_off(fd);
+                        self.b.ins().store(fl, r, self.ctx, off);
+                    }
+                    _ => {
+                        // C.cond : moins, égal, non ordonné selon les bits de la condition.
+                        use cranelift_codegen::ir::condcodes::FloatCC;
+                        let b = self.b.ins().load(ty, fl, self.ctx, offs[1]);
+                        let cond = func & 15;
+                        let mut c = self.b.ins().iconst(I8, 0);
+                        if cond & 4 != 0 {
+                            let t = self.b.ins().fcmp(FloatCC::LessThan, a, b);
+                            c = self.b.ins().bor(c, t);
+                        }
+                        if cond & 2 != 0 {
+                            let t = self.b.ins().fcmp(FloatCC::Equal, a, b);
+                            c = self.b.ins().bor(c, t);
+                        }
+                        if cond & 1 != 0 {
+                            let t = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+                            c = self.b.ins().bor(c, t);
+                        }
+                        let c32 = self.b.ins().uextend(I32, c);
+                        let sh = self.k32(23);
+                        let bit = self.b.ins().ishl(c32, sh);
+                        let f = self.b.ins().load(I32, fl, self.ctx, o::FCR31);
+                        let m = self.k32(!(1u32 << 23));
+                        let f = self.b.ins().band(f, m);
+                        let f = self.b.ins().bor(f, bit);
+                        self.b.ins().store(fl, f, self.ctx, o::FCR31);
+                    }
+                }
+            }
+            _ => {
+                // CVT.S.W, CVT.D.W
+                let off = self.single_off(fs);
+                let w = self.b.ins().load(I32, fl, self.ctx, off);
+                if func == 32 {
+                    // Comme l'interpréteur : entier → double → simple.
+                    let d = self.b.ins().fcvt_from_sint(F64, w);
+                    let r = self.b.ins().fdemote(F32, d);
+                    let off = self.single_off(fd);
+                    self.b.ins().store(fl, r, self.ctx, off);
+                } else {
+                    let r = self.b.ins().fcvt_from_sint(F64, w);
+                    let off = self.double_off(fd);
+                    self.b.ins().store(fl, r, self.ctx, off);
+                }
+            }
+        }
+        true
     }
 
     fn overflow_check(&mut self, ov: Value, pc: u64, delay: bool, count: u32) {

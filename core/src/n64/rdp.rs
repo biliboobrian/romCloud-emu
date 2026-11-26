@@ -44,6 +44,8 @@ pub struct Rdp {
     tiles: [Tile; 8],
     tmem: Vec<u8>,
     combine: u64,
+    /// Sélecteurs du combineur décodés (cycle 0, cycle 1) : A, B, C, D pour la couleur puis l'alpha.
+    cc: [[u32; 8]; 2],
     modes: u64,
     fill_color: u32,
     fog: [i32; 4],
@@ -65,6 +67,7 @@ impl Default for Rdp {
             tiles: [Tile::default(); 8],
             tmem: vec![0; 4096],
             combine: 0,
+            cc: [[0; 8]; 2],
             modes: 0,
             fill_color: 0,
             fog: [0; 4],
@@ -149,7 +152,15 @@ impl Rdp {
                 self.prim_lod_frac = ((w0 >> 32) & 0xFF) as i32;
             }
             0x3B => self.env = rgba32(w0 as u32),
-            0x3C => self.combine = w0 & 0x00FF_FFFF_FFFF_FFFF,
+            0x3C => {
+                self.combine = w0 & 0x00FF_FFFF_FFFF_FFFF;
+                let c = self.combine;
+                let f = |hi: u32, bits: u32| ((c >> hi) & ((1 << bits) - 1)) as u32;
+                self.cc = [
+                    [f(52, 4), f(28, 4), f(47, 5), f(15, 3), f(44, 3), f(12, 3), f(41, 3), f(9, 3)],
+                    [f(37, 4), f(24, 4), f(32, 5), f(6, 3), f(21, 3), f(3, 3), f(18, 3), f(0, 3)],
+                ];
+            }
             0x3D | 0x3F => {
                 let img = Image { format: ((w0 >> 53) & 7) as u32, size: ((w0 >> 51) & 3) as u32, width: ((w0 >> 32) & 0x3FF) as u32 + 1, addr: (w0 & 0x03FF_FFFF) as u32 };
                 if cmd == 0x3D {
@@ -345,13 +356,7 @@ impl Rdp {
     // --- Combineur et mélangeur ---
 
     fn combine(&self, cycle: usize, combined: [i32; 4], inp: &Inputs) -> [i32; 4] {
-        let c = self.combine;
-        let f = |hi: u32, bits: u32| ((c >> hi) & ((1 << bits) - 1)) as u32;
-        let (sa_r, sb_r, mul_r, add_r, sa_a, sb_a, mul_a, add_a) = if cycle == 0 {
-            (f(52, 4), f(28, 4), f(47, 5), f(15, 3), f(44, 3), f(12, 3), f(41, 3), f(9, 3))
-        } else {
-            (f(37, 4), f(24, 4), f(32, 5), f(6, 3), f(21, 3), f(3, 3), f(18, 3), f(0, 3))
-        };
+        let [sa_r, sb_r, mul_r, add_r, sa_a, sb_a, mul_a, add_a] = self.cc[cycle];
         let common = |i: u32| -> Option<[i32; 4]> {
             Some(match i {
                 0 => combined,
@@ -604,9 +609,14 @@ impl Rdp {
         let yh = (w0 & 0xFFF) as i32;
         let s0 = (w1 >> 48) as i16 as i32;
         let t0 = (w1 >> 32) as i16 as i32;
-        let dsdx = (w1 >> 16) as i16 as i32;
+        let mut dsdx = (w1 >> 16) as i16 as i32;
         let dtdy = w1 as i16 as i32;
         let copy = self.cycle_type() == 2;
+        if copy {
+            // En mode copie, le RDP sort quatre pixels par cycle : le pas donné vaut quatre fois celui d'un
+            // pixel.
+            dsdx >>= 2;
+        }
         let (x1, y1) = if self.cycle_type() >= 2 { ((xl >> 2) + 1, (yl >> 2) + 1) } else { ((xl + 3) >> 2, (yl + 3) >> 2) };
         let (x0, y0) = (xh >> 2, yh >> 2);
         for y in y0..y1 {
