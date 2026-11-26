@@ -14,6 +14,8 @@ object Native {
     /** Largeur << 16 | hauteur de l'image. */
     @JvmStatic external fun size(handle: Long): Int
     @JvmStatic external fun sampleRate(handle: Long): Int
+    /** Images par seconde × 1000 (Game Boy 59 727, Super Nintendo PAL 50 007, NTSC 60 099). */
+    @JvmStatic external fun fpsMilli(handle: Long): Int
     /** Traduction d'avance du code atteignable ; rend le nombre de blocs. */
     @JvmStatic external fun precompile(handle: Long): Int
     /** Une image, copiée dans [frame] (ByteBuffer direct, RGBA). */

@@ -56,7 +56,7 @@ class PlayActivity : Activity() {
             return
         }
         val size = Native.size(handle)
-        screen = GameScreen(this, size ushr 16, size and 0xFFFF)
+        screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
         pad = VirtualPad(this, system) { padMask = it }
         pad.visibility = if (Controllers.gamepadConnected(this) || !prefs().getBoolean("pad_visible", true)) View.GONE else View.VISIBLE
         screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
@@ -239,7 +239,8 @@ class PlayActivity : Activity() {
                     .build()
             }.getOrNull()
             track?.play()
-            val period = (1_000_000_000.0 / FPS).toLong()
+            val fps = Native.fpsMilli(handle).takeIf { it > 0 }?.div(1000.0) ?: 60.0
+            val period = (1_000_000_000.0 / fps).toLong()
             var next = System.nanoTime()
             try {
                 while (running) {
@@ -276,13 +277,11 @@ class PlayActivity : Activity() {
 
     companion object {
         const val EXTRA_GAME = "game"
-        /** Images par seconde du Game Boy ; les autres systèmes donneront la leur. */
-        const val FPS = 4194304.0 / 70224.0
     }
 }
 
 /** Image du jeu : en haut de l'écran en portrait (manette dessous), centrée en paysage ; pixels nets. */
-class GameScreen(context: Context, w: Int, h: Int) : View(context) {
+class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : View(context) {
     val size = w to h
     private val bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
     @Volatile private var front = 0
@@ -303,7 +302,9 @@ class GameScreen(context: Context, w: Int, h: Int) : View(context) {
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        val (iw, ih) = size
+        // Rapport d'aspect du système (Super Nintendo : 4:3), pixels nets.
+        val ih = size.second.toFloat()
+        val iw = ih * aspect
         val portrait = h > w
         val scale = if (portrait) w.toFloat() / iw else minOf(w.toFloat() / iw, h.toFloat() / ih)
         val dw = iw * scale

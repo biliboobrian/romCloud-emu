@@ -28,6 +28,8 @@ fn main() {
     let mut inputs: Vec<(u32, u32)> = Vec::new();
     let mut png: Option<String> = None;
     let mut png_every: Option<(u32, PathBuf)> = None;
+    let mut system = String::from("gb");
+    let mut wav: Option<String> = None;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -57,13 +59,24 @@ fn main() {
                 png_every = Some((args[i + 1].parse().unwrap(), PathBuf::from(&args[i + 2])));
                 i += 2;
             }
-            "--system" => i += 1,
+            "--wav" => {
+                wav = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--system" => {
+                system = args[i + 1].clone();
+                i += 1;
+            }
             other => panic!("option inconnue : {other}"),
         }
         i += 1;
     }
     inputs.sort();
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
+    if system != "gb" && system != "gbc" {
+        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav);
+        return;
+    }
     if let Some(dir) = &cache {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -111,6 +124,63 @@ fn main() {
         println!("image : {p}");
     }
     gb.flush();
+}
+
+/// Autres systèmes : par l'interface commune des machines.
+fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>) {
+    let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    let info = m.info();
+    let (w, h) = (info.width as usize, info.height as usize);
+    let mut buttons = 0;
+    let mut next = 0;
+    let mut audio = Vec::new();
+    let t = Instant::now();
+    for f in 0..frames {
+        while next < inputs.len() && inputs[next].0 <= f {
+            buttons = inputs[next].1;
+            next += 1;
+        }
+        m.run_frame(buttons);
+        m.take_audio(&mut audio);
+        if let Some((every, d)) = &png_every {
+            if f % every == 0 {
+                std::fs::create_dir_all(d).unwrap();
+                write_png(&d.join(format!("{f:05}.png")), m.frame(), w, h);
+            }
+        }
+    }
+    let secs = t.elapsed().as_secs_f64();
+    println!("{frames} images en {secs:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", frames as f64 / secs, frames as f64 / secs / info.fps);
+    println!("{}", m.stats());
+    let peak = audio.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
+    let rms = (audio.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / audio.len().max(1) as f64).sqrt();
+    println!("son : {} échantillons stéréo, crête {peak}, efficace {rms:.0}", audio.len() / 2);
+    if let Some(p) = wav {
+        let mut out = Vec::new();
+        let data = audio.len() as u32 * 2;
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(36 + data).to_le_bytes());
+        out.extend_from_slice(b"WAVEfmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.extend_from_slice(&info.sample_rate.to_le_bytes());
+        out.extend_from_slice(&(info.sample_rate * 4).to_le_bytes());
+        out.extend_from_slice(&4u16.to_le_bytes());
+        out.extend_from_slice(&16u16.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data.to_le_bytes());
+        for s in &audio {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&p, out).expect("écriture du son");
+        println!("son : {p}");
+    }
+    if let Some(p) = png {
+        write_png(std::path::Path::new(&p), m.frame(), w, h);
+        println!("image : {p}");
+    }
+    m.flush();
 }
 
 /// PNG sans compression (blocs « stored » de zlib) : suffisant pour regarder une image.

@@ -29,12 +29,13 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes"];
 
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
 pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
     match system {
         "gb" | "gbc" => Ok(crate::gb::Gb::new(rom, dir, recompile)?),
+        "snes" => Ok(crate::snes::Snes::new(rom, dir)?),
         _ => Err(format!("système non géré : {system}")),
     }
 }

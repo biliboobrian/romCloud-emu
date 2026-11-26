@@ -133,7 +133,7 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
                 Column(Modifier.align(Alignment.Center).padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Icon(Icons.Default.SportsEsports, null, Modifier.size(64.dp), tint = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.size(16.dp))
-                    Text("Ajoutez un jeu : son système est reconnu d'après l'extension du fichier (.gb, .gbc, ou une archive .zip).")
+                    Text("Ajoutez un jeu : son système est reconnu d'après l'extension du fichier (" + Systems.extensions.joinToString(", ") { ".$it" } + ", ou une archive .zip).")
                     Spacer(Modifier.size(8.dp))
                     Text("Systèmes : " + Systems.all.joinToString(", ") { it.name }, color = Color.Gray)
                 }

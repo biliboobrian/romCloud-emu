@@ -120,6 +120,11 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_sampleRate(_: Env, _:
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_fpsMilli(_: Env, _: JObject, h: i64) -> i32 {
+    handle(h).map(|h| (h.machine.info().fps * 1000.0) as i32).unwrap_or(60_000)
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_precompile(_: Env, _: JObject, h: i64) -> i32 {
     match handle(h) {
         Some(h) => guard(-1, || h.machine.precompile() as i32),

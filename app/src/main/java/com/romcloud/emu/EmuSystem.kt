@@ -90,7 +90,56 @@ object Systems {
         aspect = 160f / 144f,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC)
+    /** Super Nintendo : bits dans l'ordre de lecture de la manette (B, Y, Select, Start, haut, bas, gauche, droite, A, X, L, R). */
+    val SNES = EmuSystem(
+        id = "snes",
+        name = "Super Nintendo",
+        shortName = "SNES",
+        extensions = listOf("sfc", "smc", "fig", "swc"),
+        buttons = listOf(
+            PadButton("B", "B", 0x001),
+            PadButton("Y", "Y", 0x002),
+            PadButton("SELECT", "SELECT", 0x004),
+            PadButton("START", "START", 0x008),
+            PadButton("UP", "↑", 0x010),
+            PadButton("DOWN", "↓", 0x020),
+            PadButton("LEFT", "←", 0x040),
+            PadButton("RIGHT", "→", 0x080),
+            PadButton("A", "A", 0x100),
+            PadButton("X", "X", 0x200),
+            PadButton("L", "L", 0x400),
+            PadButton("R", "R", 0x800),
+        ),
+        // Losange : Y à gauche, B en bas, X en haut, A à droite.
+        pad = PadLayout(face = listOf("Y", "B", "X", "A"), center = listOf("SELECT", "START"), shoulders = listOf("L", "R")),
+        // Par position : le bouton du bas de la manette est B, celui de droite A…
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "B",
+            KeyEvent.KEYCODE_BUTTON_B to "A",
+            KeyEvent.KEYCODE_BUTTON_X to "Y",
+            KeyEvent.KEYCODE_BUTTON_Y to "X",
+            KeyEvent.KEYCODE_BUTTON_L1 to "L",
+            KeyEvent.KEYCODE_BUTTON_R1 to "R",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "SELECT",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_Z to "B",
+            KeyEvent.KEYCODE_X to "A",
+            KeyEvent.KEYCODE_A to "Y",
+            KeyEvent.KEYCODE_S to "X",
+            KeyEvent.KEYCODE_Q to "L",
+            KeyEvent.KEYCODE_W to "R",
+            KeyEvent.KEYCODE_ENTER to "START",
+            KeyEvent.KEYCODE_SHIFT_RIGHT to "SELECT",
+        ),
+        // Image de 256 × 224 montrée en 4:3, comme sur un téléviseur.
+        aspect = 4f / 3f,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 
