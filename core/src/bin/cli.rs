@@ -79,7 +79,7 @@ fn main() {
     inputs.sort();
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
-        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter);
+        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile);
         return;
     }
     if let Some(dir) = &cache {
@@ -132,8 +132,17 @@ fn main() {
 }
 
 /// Autres systèmes : par l'interface commune des machines.
-fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter) {
+fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool) {
+    if let Some(d) = dir {
+        std::fs::create_dir_all(d).unwrap();
+    }
     let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    m.set_verify(verify);
+    if precompile {
+        let t = Instant::now();
+        let n = m.precompile();
+        println!("traduction à l'import : {n} blocs en {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let info = m.info();
     let mut buttons = 0;
     let mut next = 0;
@@ -157,6 +166,11 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     let secs = t.elapsed().as_secs_f64();
     println!("{frames} images en {secs:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", frames as f64 / secs, frames as f64 / secs / info.fps);
     println!("{}", m.stats());
+    if verify {
+        for line in m.verify_report() {
+            println!("  {line}");
+        }
+    }
     let peak = audio.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
     let rms = (audio.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / audio.len().max(1) as f64).sqrt();
     println!("son : {} échantillons stéréo, crête {peak}, efficace {rms:.0}", audio.len() / 2);

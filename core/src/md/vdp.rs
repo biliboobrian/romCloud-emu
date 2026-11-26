@@ -33,6 +33,7 @@ pub struct Vdp {
 }
 
 /// Demande DMA du 68000 vers le VDP : (source en octets, nombre de mots).
+#[derive(Clone)]
 pub struct DmaRequest {
     pub source: u32,
     pub words: u32,

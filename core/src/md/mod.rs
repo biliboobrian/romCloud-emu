@@ -1,7 +1,8 @@
-//! Mega Drive (Genesis) : processeur 68000, vidéo (VDP), manettes, son (Z80, YM2612, PSG).
-//! Interpréteur de référence ; le recompilateur du 68000 sera vérifié contre lui.
+//! Mega Drive (Genesis) : processeur 68000 recompilé (recomp.rs), vidéo (VDP), manettes, son (Z80,
+//! YM2612, PSG). L'interpréteur du 68000 (m68k.rs) ne sert qu'aux essais (`verify`).
 pub mod m68k;
 pub mod psg;
+pub mod recomp;
 pub mod vdp;
 pub mod ym2612;
 pub mod z80;
@@ -9,6 +10,7 @@ pub mod z80;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::jit::{BlockFn, Jit};
 use crate::system::{Machine, SystemInfo};
 use m68k::{Bus68k, M68k};
 use psg::Psg;
@@ -26,6 +28,7 @@ pub const BTN_DOWN: u32 = 0x20;
 pub const BTN_LEFT: u32 = 0x40;
 pub const BTN_RIGHT: u32 = 0x80;
 
+#[derive(Clone)]
 pub struct MdBus {
     pub rom: Arc<Vec<u8>>,
     pub ram: Vec<u8>,
@@ -54,6 +57,11 @@ pub struct MdBus {
     psg_clock: u32,
     /// Son produit (stéréo entrelacée) depuis le dernier `take_audio`.
     audio: Vec<i16>,
+    /// Le code recompilé doit rendre la main (bus du Z80, DMA, code modifié).
+    pub sync: bool,
+    /// Octets de la mémoire vive qui portent du code traduit ; une écriture dessus l'invalide.
+    pub code_map: Vec<u8>,
+    pub code_dirty: bool,
 }
 
 impl MdBus {
@@ -129,6 +137,7 @@ impl MdBus {
             0x04 | 0x06 => {
                 if let Some(req) = self.vdp.write_control(v) {
                     self.dma = Some(req);
+                    self.sync = true;
                 }
             }
             _ => {} // PSG (0x11) : son à venir
@@ -279,8 +288,14 @@ impl Bus68k for MdBus {
                 _ => {}
             },
             0xA10000..=0xA1001F => self.io_write(a, v),
-            0xA11100 => self.z80_busreq = v & 1 != 0,
-            0xA11200 => self.set_z80_reset(v & 1 == 0),
+            0xA11100 => {
+                self.z80_busreq = v & 1 != 0;
+                self.sync = true;
+            }
+            0xA11200 => {
+                self.set_z80_reset(v & 1 == 0);
+                self.sync = true;
+            }
             0xC00000..=0xC0001F => {
                 if a & 0x1E < 0x08 {
                     self.vdp_write16(a, ((v as u16) << 8) | v as u16);
@@ -288,7 +303,14 @@ impl Bus68k for MdBus {
                     self.psg.write(v);
                 }
             }
-            0xE00000..=0xFFFFFF => self.ram[(a & 0xFFFF) as usize] = v,
+            0xE00000..=0xFFFFFF => {
+                let i = (a & 0xFFFF) as usize;
+                self.ram[i] = v;
+                if self.code_map[i] != 0 {
+                    self.code_dirty = true;
+                    self.sync = true;
+                }
+            }
             _ => {}
         }
     }
@@ -304,9 +326,19 @@ impl Bus68k for MdBus {
                 let i = (a & 0xFFFF) as usize;
                 self.ram[i] = (v >> 8) as u8;
                 self.ram[i + 1] = v as u8;
+                if self.code_map[i] | self.code_map[i + 1] != 0 {
+                    self.code_dirty = true;
+                    self.sync = true;
+                }
             }
-            0xA11100 => self.z80_busreq = v & 0x100 != 0,
-            0xA11200 => self.set_z80_reset(v & 0x100 == 0),
+            0xA11100 => {
+                self.z80_busreq = v & 0x100 != 0;
+                self.sync = true;
+            }
+            0xA11200 => {
+                self.set_z80_reset(v & 0x100 == 0);
+                self.sync = true;
+            }
             _ => {
                 self.write8(a, (v >> 8) as u8);
                 self.write8(a + 1, v as u8);
@@ -315,9 +347,21 @@ impl Bus68k for MdBus {
     }
 }
 
+/// En tête : le processeur, dont le code recompilé reçoit l'adresse (celle de la machine).
+#[repr(C)]
 pub struct MegaDrive {
     pub cpu: M68k,
     pub bus: MdBus,
+    pub jit: Jit,
+    /// Blocs traduits depuis la mémoire vive (oubliés quand ce code est réécrit).
+    ram_blocks: Vec<u32>,
+    vint_pending: bool,
+    hint_pending: bool,
+    /// Essais : chaque bloc est refait par l'interpréteur de référence et comparé.
+    pub verify: bool,
+    pub mismatches: u64,
+    pub blocks_run: u64,
+    verify_log: Vec<String>,
     pub dir: Option<PathBuf>,
     pub instructions: u64,
     /// Cycles du 68000 en avance (instruction qui dépasse la ligne).
@@ -372,8 +416,42 @@ impl MegaDrive {
             z80_irq: false,
             psg_clock: 0,
             audio: Vec::new(),
+            sync: false,
+            code_map: vec![0; 0x10000],
+            code_dirty: false,
         };
-        let mut md = Box::new(MegaDrive { cpu: M68k::default(), bus, dir: dir.map(Path::to_path_buf), instructions: 0, debt: 0, z80: Z80::default(), sound_clock: 0, z80_budget: 0, out: Vec::new() });
+        let jit = Jit::new(dir, crate::jit::hash(&bus.rom))?;
+        let mut md = Box::new(MegaDrive {
+            cpu: M68k::default(),
+            bus,
+            jit,
+            ram_blocks: Vec::new(),
+            vint_pending: false,
+            hint_pending: false,
+            verify: false,
+            mismatches: 0,
+            blocks_run: 0,
+            verify_log: Vec::new(),
+            dir: dir.map(Path::to_path_buf),
+            instructions: 0,
+            debt: 0,
+            z80: Z80::default(),
+            sound_clock: 0,
+            z80_budget: 0,
+            out: Vec::new(),
+        });
+        let h = &mut md.cpu.helpers;
+        h[recomp::H_READ8] = h_read8 as *const () as usize;
+        h[recomp::H_READ16] = h_read16 as *const () as usize;
+        h[recomp::H_WRITE8] = h_write8 as *const () as usize;
+        h[recomp::H_WRITE16] = h_write16 as *const () as usize;
+        h[recomp::H_EXCEPTION] = h_exception as *const () as usize;
+        h[recomp::H_DIVIDE] = h_divide as *const () as usize;
+        h[recomp::H_SHIFT] = h_shift as *const () as usize;
+        h[recomp::H_BCD] = h_bcd as *const () as usize;
+        h[recomp::H_SET_SR] = h_set_sr as *const () as usize;
+        h[recomp::H_STOP] = h_stop as *const () as usize;
+        h[recomp::H_RTE] = h_rte as *const () as usize;
         md.z80.reset();
         md.cpu.reset(&mut md.bus);
         if let Some(save) = md.save_path().and_then(|p| std::fs::read(p).ok()) {
@@ -409,13 +487,180 @@ impl MegaDrive {
         }
     }
 
+    /// Interruption en attente prise si le masque de SR la permet (VBlank 6, puis ligne 4).
+    fn take_interrupts(&mut self) {
+        if self.vint_pending && self.bus.vdp.regs[1] & 0x20 != 0 && self.cpu.interrupt(&mut self.bus, 6) {
+            self.vint_pending = false;
+        } else if self.hint_pending && self.bus.vdp.regs[0] & 0x10 != 0 && self.cpu.interrupt(&mut self.bus, 4) {
+            self.hint_pending = false;
+        }
+    }
+
+    /// Bloc traduit qui commence au PC (traduit maintenant s'il ne l'est pas encore).
+    fn block(&mut self) -> BlockFn {
+        let pc = self.cpu.pc & 0xFF_FFFF;
+        if let Some(f) = self.jit.get(pc) {
+            return f;
+        }
+        let in_ram = pc >= 0xE0_0000;
+        let built = {
+            let bus = &self.bus;
+            let code = |a: u32| -> u16 {
+                let a = a & 0xFF_FFFE;
+                if a >= 0xE0_0000 {
+                    let i = (a & 0xFFFF) as usize;
+                    ((bus.ram[i] as u16) << 8) | bus.ram[(i + 1) & 0xFFFF] as u16
+                } else {
+                    bus.rom_word(a)
+                }
+            };
+            recomp::build(&*self.jit.isa, &code, pc, recomp::MAX_INSTRUCTIONS)
+        };
+        if in_ram {
+            let mut a = pc;
+            while a < built.end.max(pc + 2) {
+                self.bus.code_map[(a & 0xFFFF) as usize] = 1;
+                a += 1;
+            }
+            self.ram_blocks.push(pc);
+        }
+        match self.jit.compile_with(pc, built.func, !in_ram) {
+            Ok(f) => f,
+            Err(e) => panic!("68000 : bloc {pc:06X} non traduit : {e}"),
+        }
+    }
+
+    /// Un bloc du 68000 (ou l'attente après STOP) ; rend ses cycles.
+    fn exec(&mut self) -> u32 {
+        self.take_interrupts();
+        if self.cpu.stopped {
+            return 4;
+        }
+        let f = self.block();
+        self.blocks_run += 1;
+        let c = if self.verify {
+            self.run_verified(f)
+        } else {
+            // SAFETY : bloc traduit pour cette machine (processeur en tête, runtime dans `helpers`).
+            unsafe { f(self as *mut MegaDrive as *mut u8) }
+        };
+        self.bus.sync = false;
+        if self.bus.code_dirty {
+            self.bus.code_dirty = false;
+            for key in self.ram_blocks.drain(..) {
+                self.jit.remove(key);
+            }
+            self.bus.code_map.fill(0);
+        }
+        c
+    }
+
+    /// Essais : le bloc, puis l'interpréteur depuis le même état ; différences notées. La suite part du
+    /// résultat de l'interpréteur (la référence).
+    fn run_verified(&mut self, f: BlockFn) -> u32 {
+        let (cpu0, bus0) = (self.cpu.clone(), self.bus.clone());
+        let start = self.cpu.pc;
+        let cycles = unsafe { f(self as *mut MegaDrive as *mut u8) };
+        let (cpu_j, bus_j) = (self.cpu.clone(), self.bus.clone());
+        self.cpu = cpu0;
+        self.bus = bus0;
+        let mut done = 0;
+        let mut steps = 0;
+        while done < cycles && steps < 200 {
+            done += self.cpu.step(&mut self.bus);
+            steps += 1;
+            if self.cpu.stopped {
+                break;
+            }
+        }
+        let (r, j) = (&self.cpu, &cpu_j);
+        let mut diff = Vec::new();
+        for i in 0..8 {
+            if r.d[i] != j.d[i] {
+                diff.push(format!("D{i} {:08X}≠{:08X}", r.d[i], j.d[i]));
+            }
+            if r.a[i] != j.a[i] {
+                diff.push(format!("A{i} {:08X}≠{:08X}", r.a[i], j.a[i]));
+            }
+        }
+        if r.sr != j.sr {
+            diff.push(format!("SR {:04X}≠{:04X}", r.sr, j.sr));
+        }
+        if r.pc != j.pc {
+            diff.push(format!("PC {:06X}≠{:06X}", r.pc, j.pc));
+        }
+        if r.other_sp != j.other_sp {
+            diff.push(format!("USP {:08X}≠{:08X}", r.other_sp, j.other_sp));
+        }
+        if r.stopped != j.stopped {
+            diff.push("STOP".into());
+        }
+        if done != cycles {
+            diff.push(format!("cycles {done}≠{cycles}"));
+        }
+        let mem = |name: &str, a: &[u8], b: &[u8], diff: &mut Vec<String>| {
+            if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+                diff.push(format!("{name}[{i:04X}] {:02X}≠{:02X}", a[i], b[i]));
+            }
+        };
+        mem("RAM", &self.bus.ram, &bus_j.ram, &mut diff);
+        mem("Z80", &self.bus.zram, &bus_j.zram, &mut diff);
+        mem("VRAM", &self.bus.vdp.vram, &bus_j.vdp.vram, &mut diff);
+        if self.bus.vdp.cram != bus_j.vdp.cram || self.bus.vdp.vsram != bus_j.vdp.vsram {
+            diff.push("CRAM/VSRAM".into());
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("bloc {start:06X} ({steps} instructions, interpréteur ≠ recompilé) : {}", diff.join(", ")));
+            }
+        }
+        self.instructions += steps;
+        done
+    }
+
+    /// Traduction à l'import : le code atteignable depuis l'entrée et les vecteurs d'exception, en suivant
+    /// sauts et appels.
+    pub fn precompile_reachable(&mut self, limit: usize) -> usize {
+        let rom_len = self.bus.rom.len() as u32;
+        let mut work: Vec<u32> = Vec::new();
+        for v in 1..64u32 {
+            let a = ((self.bus.rom_word(v * 4) as u32) << 16) | self.bus.rom_word(v * 4 + 2) as u32;
+            if a & 1 == 0 && a < rom_len {
+                work.push(a);
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut compiled = 0;
+        while let Some(pc) = work.pop() {
+            if compiled >= limit {
+                break;
+            }
+            let pc = pc & 0xFF_FFFF;
+            if pc & 1 != 0 || pc >= rom_len || !seen.insert(pc) || self.jit.get(pc).is_some() {
+                continue;
+            }
+            let built = {
+                let bus = &self.bus;
+                let code = |a: u32| bus.rom_word(a & 0xFF_FFFE);
+                recomp::build(&*self.jit.isa, &code, pc, recomp::MAX_INSTRUCTIONS)
+            };
+            let successors = built.successors.clone();
+            if self.jit.compile(pc, built.func).is_ok() {
+                compiled += 1;
+                work.extend(successors);
+            }
+        }
+        self.jit.save_cache();
+        compiled
+    }
+
     /// Fait tourner le 68000 pendant `master` horloges maîtresses (7 par cycle) ; le Z80 et le son
-    /// avancent après chaque instruction, pour qu'il voie les courts instants où le 68000 lui rend le bus.
+    /// avancent après chaque bloc (un bloc s'arrête dès que le 68000 touche au bus du Z80).
     fn run_cpu(&mut self, master: i32) {
         let mut left = master - self.debt;
         while left > 0 {
-            let c = self.cpu.step(&mut self.bus) as i32 * 7;
-            self.instructions += 1;
+            let c = self.exec() as i32 * 7;
             left -= c;
             self.advance_sound(c);
             if self.bus.dma.is_some() {
@@ -487,7 +732,7 @@ impl Machine for MegaDrive {
                 // VBlank : interruption de niveau 6.
                 self.bus.vdp.status_vint = true;
                 if self.bus.vdp.regs[1] & 0x20 != 0 {
-                    self.cpu.interrupt(&mut self.bus, 6);
+                    self.vint_pending = true;
                 }
                 self.bus.z80_irq = true;
             }
@@ -500,21 +745,12 @@ impl Machine for MegaDrive {
             self.bus.vdp.hblank = true;
             self.bus.hpos = 0xA0;
             if self.bus.vdp.hint_tick(line) {
-                self.cpu.interrupt(&mut self.bus, 4);
+                self.hint_pending = true;
             }
             self.run_cpu(HBLANK);
             self.bus.z80_irq = false;
         }
         self.bus.vdp.status_vint = false;
-        // Mise au point : RCN_MD_TRACE=<n> note les n instructions suivantes (pc, code, registres).
-        if let Some(n) = std::env::var("RCN_MD_TRACE").ok().and_then(|v| v.parse::<u32>().ok()) {
-            for _ in 0..n {
-                let pc = self.cpu.pc;
-                let op = self.bus.read16(pc);
-                self.cpu.step(&mut self.bus);
-                eprintln!("{pc:06X} {op:04X} sr {:04X} d0 {:08X} d1 {:08X} a0 {:08X} a7 {:08X}", self.cpu.sr, self.cpu.d[0], self.cpu.d[1], self.cpu.a[0], self.cpu.a[7]);
-            }
-        }
         let (w, h) = (self.bus.vdp.width, self.bus.vdp.height);
         self.out.clear();
         for y in 0..h {
@@ -545,10 +781,19 @@ impl Machine for MegaDrive {
     }
 
     fn precompile(&mut self) -> usize {
-        0
+        self.precompile_reachable(20_000)
+    }
+
+    fn set_verify(&mut self, on: bool) {
+        self.verify = on;
+    }
+
+    fn verify_report(&self) -> Vec<String> {
+        self.verify_log.clone()
     }
 
     fn flush(&mut self) {
+        self.jit.save_cache();
         if self.bus.sram_dirty {
             if let (Some(path), Some(data)) = (self.save_path(), self.save_ram()) {
                 if std::fs::write(&path, &data).is_ok() {
@@ -560,10 +805,14 @@ impl Machine for MegaDrive {
 
     fn stats(&self) -> String {
         format!(
-            "{} ({}) : {} instructions interprétées ; PC {:06X}, SR {:04X}, VDP reg1 {:02X} ; Z80 PC {:04X}{}{}, A01000={:02X}",
+            "{} ({}) : {} blocs exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; PC {:06X}, SR {:04X}, VDP reg1 {:02X} ; Z80 PC {:04X}{}{}, A01000={:02X}",
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
-            self.instructions,
+            self.blocks_run,
+            self.jit.len(),
+            self.jit.loaded,
+            self.jit.compiled,
+            if self.verify { format!(", {} différences avec l'interpréteur", self.mismatches) } else { String::new() },
             self.cpu.pc,
             self.cpu.sr,
             self.bus.vdp.regs[1],
@@ -573,6 +822,66 @@ impl Machine for MegaDrive {
             self.bus.zram[0x1000]
         )
     }
+}
+
+// --- Runtime du code recompilé (reçoit l'adresse de la machine) ---
+
+fn md<'a>(p: *mut MegaDrive) -> &'a mut MegaDrive {
+    // SAFETY : appelé par le code recompilé avec l'adresse de la machine qui l'exécute.
+    unsafe { &mut *p }
+}
+extern "C" fn h_read8(m: *mut MegaDrive, a: u32) -> u32 {
+    md(m).bus.read8(a) as u32
+}
+extern "C" fn h_read16(m: *mut MegaDrive, a: u32) -> u32 {
+    md(m).bus.read16(a) as u32
+}
+extern "C" fn h_write8(m: *mut MegaDrive, a: u32, v: u32) -> u32 {
+    let m = md(m);
+    m.bus.write8(a, v as u8);
+    m.bus.sync as u32
+}
+extern "C" fn h_write16(m: *mut MegaDrive, a: u32, v: u32) -> u32 {
+    let m = md(m);
+    m.bus.write16(a, v as u16);
+    m.bus.sync as u32
+}
+extern "C" fn h_exception(m: *mut MegaDrive, vector: u32) -> u32 {
+    let m = md(m);
+    m.cpu.cycles = 0;
+    m.cpu.exception(&mut m.bus, vector);
+    m.cpu.cycles
+}
+extern "C" fn h_divide(m: *mut MegaDrive, info: u32, s: u32) -> u32 {
+    let m = md(m);
+    m.cpu.cycles = 0;
+    let exc = m.cpu.divide(&mut m.bus, (info & 7) as usize, info & 0x100 != 0, s);
+    m.cpu.cycles | (exc as u32) << 16
+}
+extern "C" fn h_shift(packed: u32, v: u32, count: u32, sr: u32) -> u64 {
+    let (r, sr) = m68k::shift_op((packed & 3) as u16, packed & 4 != 0, packed >> 3, count, v, sr as u16);
+    r as u64 | (sr as u64) << 32
+}
+extern "C" fn h_bcd(add: u32, d: u32, s: u32, sr: u32) -> u32 {
+    let (r, sr) = m68k::bcd_op(add != 0, d, s, sr as u16);
+    r | (sr as u32) << 16
+}
+extern "C" fn h_set_sr(m: *mut MegaDrive, v: u32) -> u32 {
+    md(m).cpu.set_sr(v as u16);
+    0
+}
+extern "C" fn h_stop(m: *mut MegaDrive, v: u32) -> u32 {
+    let m = md(m);
+    m.cpu.set_sr(v as u16);
+    m.cpu.stopped = true;
+    0
+}
+extern "C" fn h_rte(m: *mut MegaDrive) -> u32 {
+    let m = md(m);
+    let sr = m.cpu.pop16(&mut m.bus);
+    m.cpu.pc = m.cpu.pop32(&mut m.bus);
+    m.cpu.set_sr(sr);
+    0
 }
 
 /// Région de l'en-tête : lettres (« J », « U », « E ») ou chiffre hexadécimal (1 : Japon, 4 : Amérique,

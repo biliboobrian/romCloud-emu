@@ -1,5 +1,6 @@
-//! Processeur Motorola 68000 de la Mega Drive : registres et interpréteur de référence (le recompilateur
-//! sera vérifié contre lui). Durées approchées : 4 cycles par accès mémoire de 16 bits, plus le temps
+//! Processeur Motorola 68000 de la Mega Drive : registres, routines partagées avec le recompilateur
+//! (décalages, BCD, division, exceptions) et interpréteur de référence, qui ne sert qu'aux essais : le
+//! recompilateur (recomp.rs) est comparé à lui bloc par bloc. Durées approchées : 4 cycles par accès mémoire de 16 bits, plus le temps
 //! interne des instructions longues (multiplications, divisions, décalages).
 
 pub trait Bus68k {
@@ -16,6 +17,8 @@ pub const N: u16 = 0x08;
 pub const X: u16 = 0x10;
 pub const S: u16 = 0x2000;
 
+/// État du processeur, lu et écrit par le code recompilé (positions dans `offsets`).
+#[repr(C)]
 #[derive(Clone, Default)]
 pub struct M68k {
     pub d: [u32; 8],
@@ -26,6 +29,130 @@ pub struct M68k {
     pub sr: u16,
     pub stopped: bool,
     pub cycles: u32,
+    /// Fonctions du runtime appelées par le code recompilé.
+    pub helpers: [usize; 16],
+}
+
+pub mod offsets {
+    use super::M68k;
+    use std::mem::offset_of;
+    pub const D: i32 = offset_of!(M68k, d) as i32;
+    pub const A: i32 = offset_of!(M68k, a) as i32;
+    pub const OTHER_SP: i32 = offset_of!(M68k, other_sp) as i32;
+    pub const PC: i32 = offset_of!(M68k, pc) as i32;
+    pub const SR: i32 = offset_of!(M68k, sr) as i32;
+    pub const HELPERS: i32 = offset_of!(M68k, helpers) as i32;
+}
+
+/// Décalage ou rotation `kind` (0 ASx, 1 LSx, 2 ROXx, 3 ROx) de `count` positions : valeur et SR.
+pub fn shift_op(kind: u16, left: bool, size: u32, count: u32, v: u32, sr: u16) -> (u32, u16) {
+    let m = mask(size);
+    let top = msb(size);
+    let mut v = v & m;
+    let mut c = false;
+    let mut overflow = false;
+    let mut x = sr & X != 0;
+    for _ in 0..count {
+        match (kind, left) {
+            (0, true) | (1, true) => {
+                c = v & top != 0;
+                let nv = (v << 1) & m;
+                if kind == 0 && (nv & top != 0) != (v & top != 0) {
+                    overflow = true;
+                }
+                v = nv;
+                x = c;
+            }
+            (0, false) => {
+                c = v & 1 != 0;
+                v = (v >> 1) | (v & top);
+                x = c;
+            }
+            (1, false) => {
+                c = v & 1 != 0;
+                v >>= 1;
+                x = c;
+            }
+            (2, true) => {
+                c = v & top != 0;
+                v = ((v << 1) | x as u32) & m;
+                x = c;
+            }
+            (2, false) => {
+                c = v & 1 != 0;
+                v = (v >> 1) | if x { top } else { 0 };
+                x = c;
+            }
+            (3, true) => {
+                c = v & top != 0;
+                v = ((v << 1) | c as u32) & m;
+            }
+            _ => {
+                c = v & 1 != 0;
+                v = (v >> 1) | if c { top } else { 0 };
+            }
+        }
+    }
+    let keep_x = sr & X;
+    let mut sr = (sr & !(N | Z | V | C)) | if v & top != 0 { N } else { 0 } | if v == 0 { Z } else { 0 };
+    if count == 0 {
+        // Aucun décalage : C vaut X pour ROXL/ROXR, 0 sinon ; X inchangé.
+        if kind == 2 && keep_x != 0 {
+            sr |= C;
+        }
+    } else {
+        if c {
+            sr |= C;
+        }
+        if kind != 3 {
+            sr = (sr & !X) | if x { X } else { 0 };
+        }
+        if overflow {
+            sr |= V;
+        }
+    }
+    (v, sr)
+}
+
+/// ABCD (`add`) ou SBCD / NBCD : résultat et SR.
+pub fn bcd_op(add: bool, d: u32, s: u32, sr: u16) -> (u32, u16) {
+    let x = (sr & X != 0) as i32;
+    let (r, c) = if add {
+        let mut lo = (d & 0xF) as i32 + (s & 0xF) as i32 + x;
+        let mut hi = (d >> 4) as i32 + (s >> 4) as i32;
+        if lo > 9 {
+            lo -= 10;
+            hi += 1;
+        }
+        let c = hi > 9;
+        if c {
+            hi -= 10;
+        }
+        ((((hi << 4) | lo) & 0xFF) as u32, c)
+    } else {
+        let mut lo = (d & 0xF) as i32 - (s & 0xF) as i32 - x;
+        let mut hi = (d >> 4) as i32 - (s >> 4) as i32;
+        if lo < 0 {
+            lo += 10;
+            hi -= 1;
+        }
+        let c = hi < 0;
+        if c {
+            hi += 10;
+        }
+        ((((hi << 4) | lo) & 0xFF) as u32, c)
+    };
+    let mut sr = sr & !(C | X | N);
+    if c {
+        sr |= C | X;
+    }
+    if r != 0 {
+        sr &= !Z;
+    }
+    if r & 0x80 != 0 {
+        sr |= N;
+    }
+    (r, sr)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -129,7 +256,7 @@ impl M68k {
         true
     }
 
-    fn exception<B: Bus68k>(&mut self, bus: &mut B, vector: u32) {
+    pub(crate) fn exception<B: Bus68k>(&mut self, bus: &mut B, vector: u32) {
         let old = self.sr;
         self.set_sr((self.sr | S) & !0x8000);
         self.push32(bus, self.pc);
@@ -147,12 +274,12 @@ impl M68k {
         bus.write16(self.a[7], (v >> 16) as u16);
         bus.write16(self.a[7].wrapping_add(2), v as u16);
     }
-    fn pop16<B: Bus68k>(&mut self, bus: &mut B) -> u16 {
+    pub(crate) fn pop16<B: Bus68k>(&mut self, bus: &mut B) -> u16 {
         let v = bus.read16(self.a[7]);
         self.a[7] = self.a[7].wrapping_add(2);
         v
     }
-    fn pop32<B: Bus68k>(&mut self, bus: &mut B) -> u32 {
+    pub(crate) fn pop32<B: Bus68k>(&mut self, bus: &mut B) -> u32 {
         let hi = bus.read16(self.a[7]) as u32;
         let lo = bus.read16(self.a[7].wrapping_add(2)) as u32;
         self.a[7] = self.a[7].wrapping_add(4);
@@ -888,44 +1015,42 @@ impl M68k {
     }
 
     fn bcd_add(&mut self, d: u32, s: u32) -> u32 {
-        let x = self.flag(X) as u32;
-        let mut lo = (d & 0xF) + (s & 0xF) + x;
-        let mut hi = (d >> 4) + (s >> 4);
-        if lo > 9 {
-            lo -= 10;
-            hi += 1;
-        }
-        let c = hi > 9;
-        if c {
-            hi -= 10;
-        }
-        let r = ((hi << 4) | lo) & 0xFF;
-        self.bcd_flags(r, c);
+        let (r, sr) = bcd_op(true, d, s, self.sr);
+        self.sr = sr;
         r
     }
     fn bcd_sub(&mut self, d: u32, s: u32) -> u32 {
-        let x = self.flag(X) as i32;
-        let mut lo = (d & 0xF) as i32 - (s & 0xF) as i32 - x;
-        let mut hi = (d >> 4) as i32 - (s >> 4) as i32;
-        if lo < 0 {
-            lo += 10;
-            hi -= 1;
-        }
-        let c = hi < 0;
-        if c {
-            hi += 10;
-        }
-        let r = (((hi << 4) | lo) & 0xFF) as u32;
-        self.bcd_flags(r, c);
+        let (r, sr) = bcd_op(false, d, s, self.sr);
+        self.sr = sr;
         r
     }
-    fn bcd_flags(&mut self, r: u32, c: bool) {
-        self.set_flag(C, c);
-        self.set_flag(X, c);
-        if r != 0 {
-            self.sr &= !Z;
+
+    /// DIVU / DIVS de Dn par `s` (16 bits) ; vrai si une exception (division par zéro) a été prise.
+    pub(crate) fn divide<B: Bus68k>(&mut self, bus: &mut B, rx: usize, signed: bool, s: u32) -> bool {
+        self.cycles += 136;
+        if s == 0 {
+            self.exception(bus, 5);
+            return true;
         }
-        self.set_flag(N, r & 0x80 != 0);
+        let d = self.d[rx];
+        if signed {
+            let (q, rem) = ((d as i32).wrapping_div(s as i16 as i32), (d as i32).wrapping_rem(s as i16 as i32));
+            if !(-32768..=32767).contains(&q) {
+                self.sr = (self.sr & !(C | N | Z)) | V | N;
+                return false;
+            }
+            self.d[rx] = ((rem as u32 & 0xFFFF) << 16) | (q as u32 & 0xFFFF);
+            self.nz(q as u32, 2);
+        } else {
+            let (q, rem) = (d / s, d % s);
+            if q > 0xFFFF {
+                self.sr = (self.sr & !(C | N | Z)) | V | N;
+                return false;
+            }
+            self.d[rx] = (rem << 16) | q;
+            self.nz(q, 2);
+        }
+        false
     }
 
     /// Groupes 8 (OR, DIVU, DIVS, SBCD) et C (AND, MULU, MULS, ABCD, EXG).
@@ -942,29 +1067,7 @@ impl M68k {
                 self.nz(r, 4);
                 self.cycles += 66;
             } else {
-                self.cycles += 136;
-                if s == 0 {
-                    self.exception(bus, 5);
-                    return;
-                }
-                let d = self.d[rx];
-                if signed {
-                    let (q, rem) = ((d as i32).wrapping_div(s as i16 as i32), (d as i32).wrapping_rem(s as i16 as i32));
-                    if !(-32768..=32767).contains(&q) {
-                        self.sr = (self.sr & !(C | N | Z)) | V | N;
-                        return;
-                    }
-                    self.d[rx] = ((rem as u32 & 0xFFFF) << 16) | (q as u32 & 0xFFFF);
-                    self.nz(q as u32, 2);
-                } else {
-                    let (q, rem) = (d / s, d % s);
-                    if q > 0xFFFF {
-                        self.sr = (self.sr & !(C | N | Z)) | V | N;
-                        return;
-                    }
-                    self.d[rx] = (rem << 16) | q;
-                    self.nz(q, 2);
-                }
+                self.divide(bus, rx, signed, s);
             }
             return;
         }
@@ -1021,74 +1124,14 @@ impl M68k {
             let count = if op & 0x20 != 0 { self.d[rx] & 63 } else if rx == 0 { 8 } else { rx as u32 };
             ((op >> 3) & 3, op & 0x100 != 0, Self::size_bits((op >> 6) & 3), count, None)
         };
-        let mut v = match target {
+        let v = match target {
             Some(ea) => self.read(bus, ea, 2),
             None => self.d[reg as usize] & mask(size),
         };
         let m = mask(size);
-        let top = msb(size);
-        let mut c = false;
-        let mut overflow = false;
-        let mut x = self.flag(X);
-        for _ in 0..count {
-            match (kind, left) {
-                (0, true) | (1, true) => {
-                    c = v & top != 0;
-                    let nv = (v << 1) & m;
-                    if kind == 0 && (nv & top != 0) != (v & top != 0) {
-                        overflow = true;
-                    }
-                    v = nv;
-                    x = c;
-                }
-                (0, false) => {
-                    c = v & 1 != 0;
-                    v = (v >> 1) | (v & top);
-                    x = c;
-                }
-                (1, false) => {
-                    c = v & 1 != 0;
-                    v >>= 1;
-                    x = c;
-                }
-                (2, true) => {
-                    c = v & top != 0;
-                    v = ((v << 1) | x as u32) & m;
-                    x = c;
-                }
-                (2, false) => {
-                    c = v & 1 != 0;
-                    v = (v >> 1) | if x { top } else { 0 };
-                    x = c;
-                }
-                (3, true) => {
-                    c = v & top != 0;
-                    v = ((v << 1) | c as u32) & m;
-                }
-                _ => {
-                    c = v & 1 != 0;
-                    v = (v >> 1) | if c { top } else { 0 };
-                }
-            }
-        }
         self.cycles += 2 * count + 2;
-        let keep_x = self.sr & X;
-        self.nz(v, size);
-        if count == 0 {
-            // Aucun décalage : C vaut X pour ROXL/ROXR, 0 sinon ; X inchangé.
-            self.sr |= keep_x;
-            if kind == 2 {
-                self.set_flag(C, keep_x != 0);
-            }
-        } else {
-            self.set_flag(C, c);
-            if kind != 3 {
-                self.set_flag(X, x);
-            } else {
-                self.sr |= keep_x;
-            }
-            self.set_flag(V, overflow);
-        }
+        let (v, sr) = shift_op(kind, left, size, count, v, self.sr);
+        self.sr = sr;
         match target {
             Some(ea) => self.write(bus, ea, 2, v),
             None => {

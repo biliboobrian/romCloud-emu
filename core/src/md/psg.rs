@@ -1,5 +1,6 @@
 //! Générateur sonore programmable (SN76489 de la Mega Drive) : trois voies carrées et une voie de bruit.
 
+#[derive(Clone)]
 pub struct Psg {
     /// Périodes (registres 0, 2, 4), bruit (6) et volumes (1, 3, 5, 7 ; 15 : muet).
     regs: [u16; 8],

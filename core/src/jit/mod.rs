@@ -97,8 +97,14 @@ impl Jit {
         self.blocks.len()
     }
 
-    /// Compile la fonction d'un bloc et la rend exécutable.
+    /// Compile la fonction d'un bloc et la rend exécutable ; le bloc est gardé dans le cache du jeu.
     pub fn compile(&mut self, key: u32, func: Function) -> Result<BlockFn, String> {
+        self.compile_with(key, func, true)
+    }
+
+    /// `keep` faux : bloc de code placé en mémoire vive (son contenu peut changer), jamais écrit dans le
+    /// cache du jeu.
+    pub fn compile_with(&mut self, key: u32, func: Function, keep: bool) -> Result<BlockFn, String> {
         let mut ctx = Context::for_function(func);
         let code = ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
         if !code.buffer.relocs().is_empty() {
@@ -106,10 +112,17 @@ impl Jit {
         }
         let bytes = code.code_buffer().to_vec();
         let f = self.install(key, &bytes)?;
-        self.saved.push((key, bytes));
-        self.unsaved += 1;
+        if keep {
+            self.saved.push((key, bytes));
+            self.unsaved += 1;
+        }
         self.compiled += 1;
         Ok(f)
+    }
+
+    /// Oublie un bloc (code modifié) ; il sera retraduit à son prochain passage.
+    pub fn remove(&mut self, key: u32) {
+        self.blocks.remove(&key);
     }
 
     fn install(&mut self, key: u32, bytes: &[u8]) -> Result<BlockFn, String> {

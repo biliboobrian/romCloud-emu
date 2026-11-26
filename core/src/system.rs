@@ -26,6 +26,12 @@ pub trait Machine {
     /// Code traduit et sauvegarde de la cartouche écrits dans le dossier du jeu.
     fn flush(&mut self);
     fn stats(&self) -> String;
+    /// Essais : chaque bloc recompilé refait par l'interpréteur de référence et comparé.
+    fn set_verify(&mut self, _on: bool) {}
+    /// Différences trouvées en mode `set_verify`.
+    fn verify_report(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).

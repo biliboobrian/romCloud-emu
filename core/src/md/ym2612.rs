@@ -79,6 +79,7 @@ struct Channel {
     fb_hist: [i32; 2],
 }
 
+#[derive(Clone)]
 pub struct Ym2612 {
     ch: [Channel; 6],
     addr: [u8; 2],
