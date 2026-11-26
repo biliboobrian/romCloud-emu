@@ -139,7 +139,48 @@ object Systems {
         aspect = 4f / 3f,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES)
+    /** Mega Drive : manette à trois boutons (bits de core/src/md/mod.rs). */
+    val MD = EmuSystem(
+        id = "md",
+        name = "Mega Drive",
+        shortName = "MD",
+        extensions = listOf("md", "gen", "smd", "bin"),
+        buttons = listOf(
+            PadButton("A", "A", 0x01),
+            PadButton("B", "B", 0x02),
+            PadButton("C", "C", 0x04),
+            PadButton("START", "START", 0x08),
+            PadButton("UP", "↑", 0x10),
+            PadButton("DOWN", "↓", 0x20),
+            PadButton("LEFT", "←", 0x40),
+            PadButton("RIGHT", "→", 0x80),
+        ),
+        pad = PadLayout(face = listOf("A", "B", "C"), center = listOf("START")),
+        // Par position : X, A, B de la manette (rangée gauche, bas, droite) pour A, B, C.
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_X to "A",
+            KeyEvent.KEYCODE_BUTTON_A to "B",
+            KeyEvent.KEYCODE_BUTTON_B to "C",
+            KeyEvent.KEYCODE_BUTTON_Y to "A",
+            KeyEvent.KEYCODE_BUTTON_R1 to "C",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_A to "A",
+            KeyEvent.KEYCODE_Z to "A",
+            KeyEvent.KEYCODE_S to "B",
+            KeyEvent.KEYCODE_X to "B",
+            KeyEvent.KEYCODE_D to "C",
+            KeyEvent.KEYCODE_C to "C",
+            KeyEvent.KEYCODE_ENTER to "START",
+        ),
+        // 320 × 224 (ou 256 × 224) montré en 4:3, comme sur un téléviseur.
+        aspect = 4f / 3f,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

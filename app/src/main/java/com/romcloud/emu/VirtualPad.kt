@@ -66,7 +66,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
             dpadRadius = unit * 1.55f
             dpadCenter = (unit * 0.6f + dpadRadius) to (top + areaH * if (portrait) 0.45f else 0.55f)
         }
-        // Boutons d'action : en diagonale (deux), en losange (quatre), en ligne sinon.
+        // Boutons d'action : en diagonale (deux), en ligne montante (trois), en losange (quatre), en ligne sinon.
         val face = system.pad.face
         val r = unit * 0.75f
         val fx = w - unit * 0.6f - dpadRadius
@@ -74,6 +74,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
         val spots: List<Pair<Float, Float>> = when (face.size) {
             1 -> listOf(fx to fy)
             2 -> listOf((fx - unit * 0.95f) to (fy + unit * 0.45f), (fx + unit * 0.95f) to (fy - unit * 0.45f))
+            3 -> (0..2).map { i -> (fx - unit * 0.35f + (i - 1) * unit * 1.6f) to (fy + (1 - i) * unit * 0.4f) }
             4 -> listOf((fx - unit * 1.2f) to fy, fx to (fy + unit * 1.2f), fx to (fy - unit * 1.2f), (fx + unit * 1.2f) to fy)
             else -> face.indices.map { i -> (fx + (i - (face.size - 1) / 2f) * unit * 1.7f) to fy }
         }
