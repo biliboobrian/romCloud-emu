@@ -514,12 +514,13 @@ impl Rdp {
         let i = (y as u32 * self.color_image.width + x as u32) as usize;
         let len = rdram.len() - 1;
         let a = (self.z_addr as usize + i * 2) & len;
-        let old = (((rdram[a] as u32) << 8) | rdram[(a + 1) & len] as u32) >> 2;
-        let zz = (z >> 4).min(0x3FFF);
+        // Profondeur gardée sur 16 bits (z sur 18 bits ÷ 4) ; l'effacement des jeux (0xFFFC) reste le plus loin.
+        let old = ((rdram[a] as u32) << 8) | rdram[(a + 1) & len] as u32;
+        let zz = (z >> 2).min(0xFFFF);
         if compare {
             let mode = (m >> 10) & 3;
             let pass = match mode {
-                3 => zz <= old + 16 && zz + 16 >= old,
+                3 => zz <= old + 64 && zz + 64 >= old,
                 _ => zz <= old,
             };
             if !pass {
@@ -527,7 +528,7 @@ impl Rdp {
             }
         }
         if update {
-            let v = (zz << 2) as u16;
+            let v = zz as u16;
             rdram[a] = (v >> 8) as u8;
             rdram[(a + 1) & len] = v as u8;
         }
