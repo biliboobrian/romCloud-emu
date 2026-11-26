@@ -86,6 +86,8 @@ pub struct N64Bus {
     pub stick: (i8, i8),
     /// Sauvegarde : EEPROM (512 octets ou 2 Ko) et SRAM.
     pub eeprom: Vec<u8>,
+    /// EEPROM de 16 Kbit (2 Ko) ; sinon 4 Kbit (512 octets), le cas le plus courant.
+    pub eeprom_16k: bool,
     pub sram: Vec<u8>,
     pub save_dirty: bool,
     /// Le RSP vient d'être lancé (bit HALT effacé) : la machine le fait tourner.
@@ -134,6 +136,7 @@ impl N64Bus {
             buttons: 0,
             stick: (0, 0),
             eeprom: vec![0xFF; 2048],
+            eeprom_16k: false,
             sram: vec![0xFF; 0x8000],
             save_dirty: false,
             sp_started: false,
@@ -261,7 +264,7 @@ impl N64Bus {
                 }
             }
             0x0430_000C => {
-                if std::env::var("N64_TRACE_MI").is_ok() {
+                if debug_flag("N64_TRACE_MI") {
                     eprintln!("MI_MASK ← {v:08X} (avant {:02X})", self.mi_mask);
                 }
                 for bit in 0..6 {
@@ -392,7 +395,7 @@ impl N64Bus {
         let len = (v & 0x00FF_FFFF) + 1;
         let cart = self.pi[1] & 0xFFFF_FFFE;
         let dram = self.pi[0] & 0x00FF_FFFE;
-        if std::env::var("N64_TRACE_PI").is_ok() {
+        if debug_flag("N64_TRACE_PI") {
             eprintln!("PI : cartouche {cart:08X} → RDRAM {dram:06X}, {len:X} octets");
         }
         for i in 0..len {
@@ -516,13 +519,17 @@ impl N64Bus {
                 _ => None,
             },
             4 => match c {
-                0x00 | 0xFF => Some(vec![0x00, 0xC0, 0x00]),
+                // Type annoncé : 0x0080 (4 Kbit) ou 0x00C0 (16 Kbit) ; un jeu qui attend l'autre type
+                // échoue (et la bibliothèque de la console ne rend alors pas l'accès au bus).
+                0x00 | 0xFF => Some(vec![0x00, if self.eeprom_16k { 0xC0 } else { 0x80 }, 0x00]),
                 0x04 => {
-                    let blk = *cmd.get(1)? as usize * 8;
-                    Some(self.eeprom[blk % 2048..blk % 2048 + 8].to_vec())
+                    let size = if self.eeprom_16k { 2048 } else { 512 };
+                    let blk = *cmd.get(1)? as usize * 8 % size;
+                    Some(self.eeprom[blk..blk + 8].to_vec())
                 }
                 0x05 => {
-                    let blk = *cmd.get(1)? as usize * 8 % 2048;
+                    let size = if self.eeprom_16k { 2048 } else { 512 };
+                    let blk = *cmd.get(1)? as usize * 8 % size;
                     for k in 0..8 {
                         self.eeprom[blk + k] = cmd.get(2 + k).copied().unwrap_or(0);
                     }
@@ -632,4 +639,13 @@ impl Bus for N64Bus {
             _ => self.reg_write(a, v),
         }
     }
+}
+
+/// Indicateur de mise au point (variable d'environnement), lu une fois.
+fn debug_flag(name: &'static str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static FLAGS: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let m = FLAGS.get_or_init(|| Mutex::new(HashMap::new()));
+    *m.lock().unwrap().entry(name).or_insert_with(|| std::env::var(name).is_ok())
 }

@@ -219,7 +219,7 @@ impl Vr4300 {
 
     /// Exception `code` ; `bad` : adresse fautive (exceptions d'adresse et de TLB).
     pub fn exception(&mut self, code: u32, bad: Option<u32>) {
-        if code & 0xFF != EXC_INT && std::env::var("N64_TRACE_EXC").is_ok() {
+        if code & 0xFF != EXC_INT && debug_flag("N64_TRACE_EXC") {
             eprintln!("exception {} à {:08X} (adresse {:08X?}, créneau {})", code & 0xFF, self.pc as u32, bad, self.delay_slot);
         }
         // Bit 8 (interne) : entrée invalide plutôt qu'absente (vecteur général).
@@ -295,6 +295,9 @@ impl Vr4300 {
             C0_COMPARE => {
                 self.cop0[r] = v & 0xFFFF_FFFF;
                 self.set_ip(7, false);
+                if debug_flag("N64_TRACE_TIMER") {
+                    eprintln!("Compare ← {:08X} (Count {:08X})", v as u32, self.cop0[C0_COUNT] as u32);
+                }
             }
             C0_CAUSE => self.cop0[r] = (self.cop0[r] & !0x300) | (v & 0x300),
             C0_RANDOM | C0_PRID | C0_BADVADDR => {}
@@ -1052,4 +1055,13 @@ impl Vr4300 {
             _ => {}
         }
     }
+}
+
+/// Indicateur de mise au point (variable d'environnement), lu une fois.
+fn debug_flag(name: &'static str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static FLAGS: OnceLock<Mutex<HashMap<&'static str, bool>>> = OnceLock::new();
+    let m = FLAGS.get_or_init(|| Mutex::new(HashMap::new()));
+    *m.lock().unwrap().entry(name).or_insert_with(|| std::env::var(name).is_ok())
 }

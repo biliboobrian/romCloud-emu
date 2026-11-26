@@ -4,12 +4,14 @@
 //! commande (le système n'est pas encore proposé dans l'application) ; viendront ensuite le recompilateur
 //! du VR4300 (vérifié contre l'interpréteur), celui du RSP, et le RDP.
 pub mod bus;
+pub mod rsp;
 pub mod vr4300;
 
 use std::path::{Path, PathBuf};
 
 use crate::system::{Machine, SystemInfo};
 use bus::{N64Bus, MI_SP};
+use rsp::Rsp;
 use vr4300::Vr4300;
 
 const CPU_HZ: f64 = 93_750_000.0;
@@ -18,6 +20,9 @@ const CPU_HZ: f64 = 93_750_000.0;
 pub struct N64 {
     pub cpu: Vr4300,
     pub bus: N64Bus,
+    pub rsp: Rsp,
+    pub rsp_instructions: u64,
+    pub rdp_commands: u64,
     pub dir: Option<PathBuf>,
     pub cic: u32,
     pub instructions: u64,
@@ -30,6 +35,13 @@ pub struct N64 {
     ai_pos: f64,
     history: Vec<(u32, u32, u32, u32)>,
     dumped: bool,
+    frames: u64,
+    /// Mise au point (variables d'environnement lues au démarrage) : historique, appel surveillé,
+    /// interruptions, tâches du RSP.
+    dbg_hist: bool,
+    dbg_watch: Option<u32>,
+    dbg_int: bool,
+    dbg_task: bool,
 }
 
 /// Remet la cartouche dans l'ordre des octets de la console (.z64) depuis .v64 (octets échangés) ou .n64
@@ -85,6 +97,9 @@ impl N64 {
         let mut n = Box::new(N64 {
             cpu: Vr4300::new(),
             bus: N64Bus::new(rom, pal),
+            rsp: Rsp::default(),
+            rsp_instructions: 0,
+            rdp_commands: 0,
             dir: dir.map(Path::to_path_buf),
             cic,
             instructions: 0,
@@ -96,6 +111,11 @@ impl N64 {
             ai_pos: 0.0,
             history: Vec::new(),
             dumped: false,
+            frames: 0,
+            dbg_hist: std::env::var("N64_TRACE_HIST").is_ok(),
+            dbg_watch: std::env::var("N64_WATCH").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()),
+            dbg_int: std::env::var("N64_TRACE_INT").is_ok(),
+            dbg_task: std::env::var("N64_TRACE_TASK").is_ok(),
         });
         n.boot();
         if let Some(save) = n.save_path().and_then(|p| std::fs::read(p).ok()) {
@@ -159,31 +179,88 @@ impl N64 {
         self.bus.vi[0] = 0;
     }
 
-    /// Le RSP n'est pas encore là : sa tâche est considérée comme terminée aussitôt.
-    fn run_rsp_stub(&mut self) {
+    /// Le RSP lancé par le processeur tourne jusqu'à son arrêt (BREAK, ou HALT écrit par lui-même).
+    fn run_rsp(&mut self) {
         self.bus.sp_started = false;
         self.rsp_tasks += 1;
-        self.bus.sp_status |= bus::SP_HALT | bus::SP_BROKE;
-        if self.bus.sp_status & bus::SP_INTR_BREAK != 0 {
-            self.bus.raise(MI_SP);
+        if self.dbg_task {
+            let d = |o: usize| u32::from_be_bytes([self.bus.dmem[0xFC0 + o], self.bus.dmem[0xFC1 + o], self.bus.dmem[0xFC2 + o], self.bus.dmem[0xFC3 + o]]);
+            eprintln!("tâche RSP : type {} drapeaux {:X} microcode {:08X} ({:X}) données {:08X} ({:X}) PC RSP {:03X}", d(0), d(4), d(0x10), d(0x14), d(0x30), d(0x34), self.bus.sp_pc);
         }
+        self.rsp.set_pc(self.bus.sp_pc);
+        let mut n = 0u64;
+        while n < 20_000_000 {
+            n += 1;
+            let go = self.rsp.step(&mut self.bus);
+            if self.bus.dp_pending {
+                self.run_rdp();
+            }
+            if !go || self.bus.sp_status & bus::SP_HALT != 0 {
+                break;
+            }
+        }
+        self.rsp_instructions += n;
+        self.bus.sp_pc = self.rsp.pc;
+        let _ = MI_SP;
+    }
+
+    /// RDP (en attendant le dessin) : lit la liste de commandes et signale la fin (« sync full »).
+    fn run_rdp(&mut self) {
+        self.bus.dp_pending = false;
+        let from_dmem = self.bus.dp_status & 1 != 0;
+        let mut cur = self.bus.dp_current;
+        let end = self.bus.dp_end;
+        let read = |b: &N64Bus, a: u32| -> u64 {
+            let mut v = 0u64;
+            for k in 0..8 {
+                let byte = if from_dmem { b.dmem[((a + k) & 0xFFF) as usize] } else { b.rdram[((a + k) as usize) & (bus::RDRAM_SIZE - 1)] };
+                v = (v << 8) | byte as u64;
+            }
+            v
+        };
+        while cur < end {
+            let w = read(&self.bus, cur);
+            let cmd = ((w >> 56) & 0x3F) as u32;
+            let len = match cmd {
+                0x08 => 32,
+                0x09 => 48,
+                0x0A | 0x0C => 96,
+                0x0B | 0x0D => 112,
+                0x0E => 160,
+                0x0F => 176,
+                0x24 | 0x25 => 16,
+                _ => 8,
+            };
+            if cur + len > end {
+                break;
+            }
+            self.rdp_commands += 1;
+            if cmd == 0x29 {
+                self.bus.raise(bus::MI_DP);
+            }
+            cur += len;
+        }
+        self.bus.dp_current = cur;
+        self.bus.dp_start = cur;
     }
 
     fn run_cpu(&mut self, cycles: u64) {
         let end = self.cpu.cycles + cycles;
-        let trace = std::env::var("N64_TRACE_HIST").is_ok();
+        let trace = self.dbg_hist;
         while self.cpu.cycles < end {
             let mi = self.bus.mi_pending();
             self.cpu.set_ip(2, mi);
-            self.cpu.check_interrupts();
-            if trace {
+            if self.cpu.check_interrupts() && self.dbg_int {
+                eprintln!("interruption : MI {:02X} masque {:02X} cause {:08X} status {:08X}", self.bus.mi_intr, self.bus.mi_mask, self.cpu.cop0[13] as u32, self.cpu.cop0[12] as u32);
+            }
+            if trace && !(0x8024_2E40..0x8024_2E80).contains(&(self.cpu.pc as u32)) {
                 let pc = self.cpu.pc as u32;
                 let op = self.cpu.translate_quiet(pc, false).map(|p| vr4300::Bus::read32(&mut self.bus, p)).unwrap_or(0);
-                self.history.push((pc, op, self.cpu.gpr[31] as u32, self.cpu.gpr[26] as u32));
-                if self.history.len() > 60 {
+                self.history.push((pc, op, self.cpu.gpr[31] as u32, self.cpu.gpr[4] as u32));
+                if self.history.len() > 400 {
                     self.history.remove(0);
                 }
-                let zeros = self.history.len() >= 16 && self.history[self.history.len() - 16..].iter().all(|h| h.1 == 0);
+                let zeros = false;
                 if zeros && !self.dumped {
                     self.dumped = true;
                     for (p, o, ra, k0) in &self.history {
@@ -191,11 +268,19 @@ impl N64 {
                     }
                 }
             }
+            if let Some(watch) = self.dbg_watch {
+                if self.cpu.pc as u32 == watch {
+                    eprintln!("[{}] appel {watch:08X} depuis {:08X} a0 {:08X} a1 {:08X} a2 {:08X}", self.frames, self.cpu.gpr[31] as u32, self.cpu.gpr[4] as u32, self.cpu.gpr[5] as u32, self.cpu.gpr[6] as u32);
+                }
+            }
             let c = self.cpu.step(&mut self.bus);
             self.instructions += 1;
             self.cpu.tick(c);
             if self.bus.sp_started {
-                self.run_rsp_stub();
+                self.run_rsp();
+            }
+            if self.bus.dp_pending {
+                self.run_rdp();
             }
         }
     }
@@ -324,6 +409,12 @@ impl Machine for N64 {
             self.run_audio(1.0 / self.fps() / lines as f64);
         }
         self.scan_out();
+        self.frames += 1;
+        if std::env::var("N64_DUMP_FRAME").ok().and_then(|v| v.parse::<u64>().ok()) == Some(self.frames) {
+            for (p, o, ra, k0) in &self.history {
+                eprintln!("{p:08X} {o:08X}  ra {ra:08X} a0 {k0:08X}");
+            }
+        }
     }
 
     fn frame(&self) -> &[u32] {
@@ -365,12 +456,16 @@ impl Machine for N64 {
 
     fn stats(&self) -> String {
         format!(
-            "{} ({}, CIC {}) : {} instructions, {} tâches du RSP ; PC {:08X}, VI origine {:06X} largeur {} ctrl {:X}, MI {:02X}/{:02X}",
+            "VI {:08X?}
+{} ({}, CIC {}) : {} instructions, {} tâches du RSP ({} instructions), {} commandes du RDP ; PC {:08X}, VI origine {:06X} largeur {} ctrl {:X}, MI {:02X}/{:02X}",
+            self.bus.vi,
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
             self.cic,
             self.instructions,
             self.rsp_tasks,
+            self.rsp_instructions,
+            self.rdp_commands,
             self.cpu.pc as u32,
             self.bus.vi[1],
             self.bus.vi[2],
