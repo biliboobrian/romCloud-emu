@@ -141,6 +141,7 @@ object Systems {
         ),
         // Image de 256 × 224 montrée en 4:3, comme sur un téléviseur.
         aspect = 4f / 3f,
+        recompiled = true,
     )
 
     /** Mega Drive : manette à trois boutons (bits de core/src/md/mod.rs). */
@@ -182,6 +183,7 @@ object Systems {
         ),
         // 320 × 224 (ou 256 × 224) montré en 4:3, comme sur un téléviseur.
         aspect = 4f / 3f,
+        recompiled = true,
     )
 
     val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD)

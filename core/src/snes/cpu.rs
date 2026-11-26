@@ -1,4 +1,6 @@
-//! Processeur 65816 (Ricoh 5A22) de la Super Nintendo : registres et interpréteur de référence.
+//! Processeur 65816 (Ricoh 5A22) de la Super Nintendo : registres, routines partagées avec le recompilateur
+//! (ADC, SBC, interruptions) et interpréteur de référence, qui ne sert qu'aux essais : le recompilateur
+//! (recomp.rs) est comparé à lui bloc par bloc.
 //!
 //! Registres de 8 ou 16 bits selon les drapeaux M (accumulateur) et X (index) ; mode émulation 6502 (E) ;
 //! adresses de 24 bits (banque de programme PB, banque de données DB). Chaque accès mémoire coûte au bus
@@ -38,11 +40,42 @@ pub struct Cpu {
     /// WAI : attente d'une interruption ; STP : arrêt.
     pub wai: u8,
     pub stp: u8,
+    /// Fonctions du runtime appelées par le code recompilé.
+    pub helpers: [usize; 16],
+}
+
+pub mod offsets {
+    use super::Cpu;
+    use std::mem::offset_of;
+    pub const A: i32 = offset_of!(Cpu, a) as i32;
+    pub const X: i32 = offset_of!(Cpu, x) as i32;
+    pub const Y: i32 = offset_of!(Cpu, y) as i32;
+    pub const S: i32 = offset_of!(Cpu, s) as i32;
+    pub const D: i32 = offset_of!(Cpu, d) as i32;
+    pub const PC: i32 = offset_of!(Cpu, pc) as i32;
+    pub const DB: i32 = offset_of!(Cpu, db) as i32;
+    pub const PB: i32 = offset_of!(Cpu, pb) as i32;
+    pub const P: i32 = offset_of!(Cpu, p) as i32;
+    pub const E: i32 = offset_of!(Cpu, e) as i32;
+    pub const WAI: i32 = offset_of!(Cpu, wai) as i32;
+    pub const STP: i32 = offset_of!(Cpu, stp) as i32;
+    pub const HELPERS: i32 = offset_of!(Cpu, helpers) as i32;
 }
 
 impl Cpu {
     pub fn new() -> Cpu {
         Cpu { s: 0x01FF, p: M | X | I, e: 1, ..Default::default() }
+    }
+
+    /// ADC (`sbc` faux) ou SBC sur A et P, en binaire ou en décimal selon D, sur 8 ou 16 bits selon M.
+    pub fn adc_sbc(a: u16, p: u8, v: u16, sbc: bool) -> (u16, u8) {
+        let mut c = Cpu { a, p, ..Default::default() };
+        if sbc {
+            c.sbc(v);
+        } else {
+            c.adc(v);
+        }
+        (c.a, c.p)
     }
     #[inline]
     pub fn m8(&self) -> bool {
@@ -68,6 +101,120 @@ impl Cpu {
             self.set_nz16(v)
         }
     }
+    pub fn adc(&mut self, v: u16) {
+        let c = (self.p & C) as u32;
+        if self.m8() {
+            let a = self.a & 0xFF;
+            let v = v & 0xFF;
+            let r = if self.p & D != 0 {
+                let mut lo = (a & 0x0F) + (v & 0x0F) + c as u16;
+                if lo > 9 {
+                    lo += 6;
+                }
+                let mut r = (a & 0xF0) + (v & 0xF0) + if lo > 0x0F { 0x10 } else { 0 } + (lo & 0x0F);
+                self.set_v(!(a ^ v) & (a ^ r) & 0x80 != 0);
+                if r > 0x9F {
+                    r += 0x60;
+                }
+                r
+            } else {
+                let r = a + v + c as u16;
+                self.set_v(!(a ^ v) & (a ^ r) & 0x80 != 0);
+                r
+            };
+            self.set_c(r > 0xFF);
+            self.a = (self.a & 0xFF00) | (r & 0xFF);
+            self.set_nz8(r as u8);
+        } else {
+            let a = self.a as u32;
+            let v = v as u32;
+            let r = if self.p & D != 0 {
+                let mut r = (a & 0x000F) + (v & 0x000F) + c;
+                if r > 0x0009 {
+                    r += 0x0006;
+                }
+                r = (a & 0x00F0) + (v & 0x00F0) + if r > 0x000F { 0x0010 } else { 0 } + (r & 0x000F);
+                if r > 0x009F {
+                    r += 0x0060;
+                }
+                r = (a & 0x0F00) + (v & 0x0F00) + if r > 0x00FF { 0x0100 } else { 0 } + (r & 0x00FF);
+                if r > 0x09FF {
+                    r += 0x0600;
+                }
+                r = (a & 0xF000) + (v & 0xF000) + if r > 0x0FFF { 0x1000 } else { 0 } + (r & 0x0FFF);
+                self.set_v(!(a ^ v) & (a ^ r) & 0x8000 != 0);
+                if r > 0x9FFF {
+                    r += 0x6000;
+                }
+                r
+            } else {
+                let r = a + v + c;
+                self.set_v(!(a ^ v) & (a ^ r) & 0x8000 != 0);
+                r
+            };
+            self.set_c(r > 0xFFFF);
+            self.a = r as u16;
+            self.set_nz16(r as u16);
+        }
+    }
+    pub fn sbc(&mut self, v: u16) {
+        if self.p & D == 0 {
+            // Binaire : A + ~v + C.
+            let inv = if self.m8() { !v & 0xFF } else { !v };
+            self.adc(inv);
+            return;
+        }
+        let c = (self.p & C) as i32;
+        if self.m8() {
+            let a = (self.a & 0xFF) as i32;
+            let v = (v & 0xFF) as i32;
+            let nv = !v & 0xFF;
+            let mut lo = (a & 0x0F) + (nv & 0x0F) + c;
+            if lo <= 0x0F {
+                lo -= 6;
+            }
+            let mut r = (a & 0xF0) + (nv & 0xF0) + if lo > 0x0F { 0x10 } else { 0 } + (lo & 0x0F);
+            self.set_v(!(a ^ nv) & (a ^ r) & 0x80 != 0);
+            if r <= 0xFF {
+                r -= 0x60;
+            }
+            self.set_c(r > 0xFF);
+            self.a = (self.a & 0xFF00) | (r as u16 & 0xFF);
+            self.set_nz8(r as u8);
+        } else {
+            let a = self.a as i32;
+            let nv = !(v as i32) & 0xFFFF;
+            let mut r = (a & 0x000F) + (nv & 0x000F) + c;
+            if r <= 0x000F {
+                r -= 0x0006;
+            }
+            r = (a & 0x00F0) + (nv & 0x00F0) + if r > 0x000F { 0x0010 } else { 0 } + (r & 0x000F);
+            if r <= 0x00FF {
+                r -= 0x0060;
+            }
+            r = (a & 0x0F00) + (nv & 0x0F00) + if r > 0x00FF { 0x0100 } else { 0 } + (r & 0x00FF);
+            if r <= 0x0FFF {
+                r -= 0x0600;
+            }
+            r = (a & 0xF000) + (nv & 0xF000) + if r > 0x0FFF { 0x1000 } else { 0 } + (r & 0x0FFF);
+            self.set_v(!(a ^ nv) & (a ^ r) & 0x8000 != 0);
+            if r <= 0xFFFF {
+                r -= 0x6000;
+            }
+            self.set_c(r > 0xFFFF);
+            self.a = r as u16;
+            self.set_nz16(r as u16);
+        }
+    }
+    #[inline]
+    fn set_c(&mut self, c: bool) {
+        self.p = (self.p & !C) | c as u8;
+    }
+    #[inline]
+    fn set_v(&mut self, v: bool) {
+        self.p = (self.p & !V) | if v { V } else { 0 };
+    }
+
     /// P écrit (PLP, RTI, REP, SEP) : en mode émulation M et X restent à 1 ; X à 1 vide le haut des index.
     pub fn set_p(&mut self, v: u8) {
         self.p = v;
@@ -254,118 +401,8 @@ impl<B: Bus65> Exec<'_, B> {
     }
 
     // --- Opérations de l'accumulateur ---
-    fn adc(&mut self, v: u16) {
-        let c = (self.cpu.p & C) as u32;
-        if self.cpu.m8() {
-            let a = self.cpu.a & 0xFF;
-            let v = v & 0xFF;
-            let r = if self.cpu.p & D != 0 {
-                let mut lo = (a & 0x0F) + (v & 0x0F) + c as u16;
-                if lo > 9 {
-                    lo += 6;
-                }
-                let mut r = (a & 0xF0) + (v & 0xF0) + if lo > 0x0F { 0x10 } else { 0 } + (lo & 0x0F);
-                self.set_v(!(a ^ v) & (a ^ r) & 0x80 != 0);
-                if r > 0x9F {
-                    r += 0x60;
-                }
-                r
-            } else {
-                let r = a + v + c as u16;
-                self.set_v(!(a ^ v) & (a ^ r) & 0x80 != 0);
-                r
-            };
-            self.set_c(r > 0xFF);
-            self.cpu.a = (self.cpu.a & 0xFF00) | (r & 0xFF);
-            self.cpu.set_nz8(r as u8);
-        } else {
-            let a = self.cpu.a as u32;
-            let v = v as u32;
-            let r = if self.cpu.p & D != 0 {
-                let mut r = (a & 0x000F) + (v & 0x000F) + c;
-                if r > 0x0009 {
-                    r += 0x0006;
-                }
-                r = (a & 0x00F0) + (v & 0x00F0) + if r > 0x000F { 0x0010 } else { 0 } + (r & 0x000F);
-                if r > 0x009F {
-                    r += 0x0060;
-                }
-                r = (a & 0x0F00) + (v & 0x0F00) + if r > 0x00FF { 0x0100 } else { 0 } + (r & 0x00FF);
-                if r > 0x09FF {
-                    r += 0x0600;
-                }
-                r = (a & 0xF000) + (v & 0xF000) + if r > 0x0FFF { 0x1000 } else { 0 } + (r & 0x0FFF);
-                self.set_v(!(a ^ v) & (a ^ r) & 0x8000 != 0);
-                if r > 0x9FFF {
-                    r += 0x6000;
-                }
-                r
-            } else {
-                let r = a + v + c;
-                self.set_v(!(a ^ v) & (a ^ r) & 0x8000 != 0);
-                r
-            };
-            self.set_c(r > 0xFFFF);
-            self.cpu.a = r as u16;
-            self.cpu.set_nz16(r as u16);
-        }
-    }
-    fn sbc(&mut self, v: u16) {
-        if self.cpu.p & D == 0 {
-            // Binaire : A + ~v + C.
-            let inv = if self.cpu.m8() { !v & 0xFF } else { !v };
-            self.adc(inv);
-            return;
-        }
-        let c = (self.cpu.p & C) as i32;
-        if self.cpu.m8() {
-            let a = (self.cpu.a & 0xFF) as i32;
-            let v = (v & 0xFF) as i32;
-            let nv = !v & 0xFF;
-            let mut lo = (a & 0x0F) + (nv & 0x0F) + c;
-            if lo <= 0x0F {
-                lo -= 6;
-            }
-            let mut r = (a & 0xF0) + (nv & 0xF0) + if lo > 0x0F { 0x10 } else { 0 } + (lo & 0x0F);
-            self.set_v(!(a ^ nv) & (a ^ r) & 0x80 != 0);
-            if r <= 0xFF {
-                r -= 0x60;
-            }
-            self.set_c(r > 0xFF);
-            self.cpu.a = (self.cpu.a & 0xFF00) | (r as u16 & 0xFF);
-            self.cpu.set_nz8(r as u8);
-        } else {
-            let a = self.cpu.a as i32;
-            let nv = !(v as i32) & 0xFFFF;
-            let mut r = (a & 0x000F) + (nv & 0x000F) + c;
-            if r <= 0x000F {
-                r -= 0x0006;
-            }
-            r = (a & 0x00F0) + (nv & 0x00F0) + if r > 0x000F { 0x0010 } else { 0 } + (r & 0x000F);
-            if r <= 0x00FF {
-                r -= 0x0060;
-            }
-            r = (a & 0x0F00) + (nv & 0x0F00) + if r > 0x00FF { 0x0100 } else { 0 } + (r & 0x00FF);
-            if r <= 0x0FFF {
-                r -= 0x0600;
-            }
-            r = (a & 0xF000) + (nv & 0xF000) + if r > 0x0FFF { 0x1000 } else { 0 } + (r & 0x0FFF);
-            self.set_v(!(a ^ nv) & (a ^ r) & 0x8000 != 0);
-            if r <= 0xFFFF {
-                r -= 0x6000;
-            }
-            self.set_c(r > 0xFFFF);
-            self.cpu.a = r as u16;
-            self.cpu.set_nz16(r as u16);
-        }
-    }
-    #[inline]
     fn set_c(&mut self, c: bool) {
-        self.cpu.p = (self.cpu.p & !C) | c as u8;
-    }
-    #[inline]
-    fn set_v(&mut self, v: bool) {
-        self.cpu.p = (self.cpu.p & !V) | if v { V } else { 0 };
+        self.cpu.set_c(c);
     }
     fn cmp(&mut self, reg: u16, v: u16, eight: bool) {
         let (r, mask) = if eight { ((reg & 0xFF).wrapping_sub(v & 0xFF), 0xFF) } else { (reg.wrapping_sub(v), 0xFFFF) };
@@ -393,12 +430,12 @@ impl<B: Bus65> Exec<'_, B> {
                 let a = self.cpu.a;
                 self.cpu.set_nz(a, m8);
             }
-            3 => self.adc(v),
+            3 => self.cpu.adc(v),
             6 => {
                 let a = self.cpu.a;
                 self.cmp(a, v, m8)
             }
-            _ => self.sbc(v),
+            _ => self.cpu.sbc(v),
         }
     }
 

@@ -6,6 +6,7 @@ pub mod recomp;
 pub mod vdp;
 pub mod ym2612;
 pub mod z80;
+pub mod z80_recomp;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -62,6 +63,9 @@ pub struct MdBus {
     /// Octets de la mémoire vive qui portent du code traduit ; une écriture dessus l'invalide.
     pub code_map: Vec<u8>,
     pub code_dirty: bool,
+    /// Même chose pour la mémoire du Z80 (son code y est chargé par le 68000).
+    pub zcode_map: Vec<u8>,
+    pub zcode_dirty: bool,
 }
 
 impl MdBus {
@@ -153,6 +157,31 @@ impl MdBus {
         self.z80_reset = on;
     }
 
+    fn zram_write(&mut self, a: u16, v: u8) {
+        let i = (a & 0x1FFF) as usize;
+        self.zram[i] = v;
+        if self.zcode_map[i] != 0 {
+            self.zcode_dirty = true;
+        }
+    }
+
+    /// Octet de code du Z80 lu pour la traduction (sans effet sur le matériel).
+    fn z80_code(&self, a: u16) -> u8 {
+        match a {
+            0x0000..=0x3FFF => self.zram[(a & 0x1FFF) as usize],
+            0x8000..=0xFFFF => {
+                let addr = (self.z80_bank << 15) | (a as u32 & 0x7FFF);
+                let w = self.rom_word(addr & !1);
+                if addr & 1 == 0 {
+                    (w >> 8) as u8
+                } else {
+                    w as u8
+                }
+            }
+            _ => 0xFF,
+        }
+    }
+
     fn bank_write(&mut self, v: u8) {
         self.z80_bank = ((self.z80_bank >> 1) | (((v & 1) as u32) << 8)) & 0x1FF;
     }
@@ -196,7 +225,7 @@ impl BusZ80 for ZBus<'_> {
     fn write(&mut self, a: u16, v: u8) {
         let b = &mut *self.0;
         match a {
-            0x0000..=0x3FFF => b.zram[(a & 0x1FFF) as usize] = v,
+            0x0000..=0x3FFF => b.zram_write(a, v),
             0x4000..=0x5FFF => b.ym.write((a & 3) as u8, v),
             0x6000..=0x60FF => b.bank_write(v),
             0x7F00..=0x7FFF => b.write8(0xC00000 | (a as u32 & 0xFF), v),
@@ -281,7 +310,7 @@ impl Bus68k for MdBus {
                 }
             }
             0xA00000..=0xA0FFFF => match a & 0xFFFF {
-                0x0000..=0x3FFF => self.zram[(a & 0x1FFF) as usize] = v,
+                0x0000..=0x3FFF => self.zram_write(a as u16, v),
                 0x4000..=0x5FFF => self.ym.write((a & 3) as u8, v),
                 0x6000..=0x60FF => self.bank_write(v),
                 0x7F11 | 0x7F13 | 0x7F15 | 0x7F17 => self.psg.write(v),
@@ -355,6 +384,9 @@ pub struct MegaDrive {
     pub jit: Jit,
     /// Blocs traduits depuis la mémoire vive (oubliés quand ce code est réécrit).
     ram_blocks: Vec<u32>,
+    /// Blocs du Z80 (clé : `Z80_KEY | pc`), tous dans sa mémoire.
+    z80_blocks: Vec<u32>,
+    pub z80_blocks_run: u64,
     vint_pending: bool,
     hint_pending: bool,
     /// Essais : chaque bloc est refait par l'interpréteur de référence et comparé.
@@ -419,6 +451,8 @@ impl MegaDrive {
             sync: false,
             code_map: vec![0; 0x10000],
             code_dirty: false,
+            zcode_map: vec![0; 0x2000],
+            zcode_dirty: false,
         };
         let jit = Jit::new(dir, crate::jit::hash(&bus.rom))?;
         let mut md = Box::new(MegaDrive {
@@ -426,6 +460,8 @@ impl MegaDrive {
             bus,
             jit,
             ram_blocks: Vec::new(),
+            z80_blocks: Vec::new(),
+            z80_blocks_run: 0,
             vint_pending: false,
             hint_pending: false,
             verify: false,
@@ -452,6 +488,12 @@ impl MegaDrive {
         h[recomp::H_SET_SR] = h_set_sr as *const () as usize;
         h[recomp::H_STOP] = h_stop as *const () as usize;
         h[recomp::H_RTE] = h_rte as *const () as usize;
+        let h = &mut md.z80.helpers;
+        h[z80_recomp::H_READ] = hz_read as *const () as usize;
+        h[z80_recomp::H_WRITE] = hz_write as *const () as usize;
+        h[z80_recomp::H_IN] = hz_in as *const () as usize;
+        h[z80_recomp::H_OUT] = hz_out as *const () as usize;
+        h[z80_recomp::H_DAA] = hz_daa as *const () as usize;
         md.z80.reset();
         md.cpu.reset(&mut md.bus);
         if let Some(save) = md.save_path().and_then(|p| std::fs::read(p).ok()) {
@@ -683,17 +725,130 @@ impl MegaDrive {
         }
         self.z80_budget += master;
         while self.z80_budget > 0 {
-            let mut bus = ZBus(&mut self.bus);
-            if bus.0.z80_irq {
-                let c = self.z80.irq(&mut bus);
+            if self.bus.z80_irq {
+                let c = self.z80.irq(&mut ZBus(&mut self.bus));
                 if c > 0 {
-                    bus.0.z80_irq = false;
+                    self.bus.z80_irq = false;
                     self.z80_budget -= c as i32 * 15;
                 }
             }
-            let c = self.z80.step(&mut bus);
+            let c = if self.z80.halted {
+                self.z80.ei_delay = false;
+                4
+            } else {
+                self.exec_z80()
+            };
             self.z80_budget -= c as i32 * 15;
         }
+    }
+
+    /// Un bloc du Z80 (traduit maintenant s'il ne l'est pas encore) ; rend ses cycles.
+    fn exec_z80(&mut self) -> u32 {
+        // Code réécrit par le 68000 pendant que le Z80 attendait.
+        self.forget_z80_code();
+        let pc = self.z80.pc;
+        let key = Z80_KEY | pc as u32;
+        let f = match self.jit.get(key) {
+            Some(f) => f,
+            None => {
+                let built = {
+                    let bus = &self.bus;
+                    let code = |a: u16| bus.z80_code(a);
+                    z80_recomp::build(&*self.jit.isa, &code, pc, z80_recomp::MAX_INSTRUCTIONS)
+                };
+                let mut a = pc as u32;
+                while a < built.end.max(pc as u32 + 1) {
+                    if a < 0x4000 {
+                        self.bus.zcode_map[(a & 0x1FFF) as usize] = 1;
+                    }
+                    a += 1;
+                }
+                self.z80_blocks.push(key);
+                match self.jit.compile_with(key, built.func, false) {
+                    Ok(f) => f,
+                    Err(e) => panic!("Z80 : bloc {pc:04X} non traduit : {e}"),
+                }
+            }
+        };
+        self.z80_blocks_run += 1;
+        let ctx = &mut self.z80 as *mut Z80 as *mut u8;
+        let c = if self.verify {
+            self.run_verified_z80(f)
+        } else {
+            // SAFETY : bloc traduit pour ce Z80 ; le runtime retrouve la machine depuis son adresse.
+            unsafe { f(ctx) }
+        };
+        self.forget_z80_code();
+        c
+    }
+
+    /// Blocs du Z80 oubliés si leur code a été réécrit.
+    fn forget_z80_code(&mut self) {
+        if self.bus.zcode_dirty {
+            self.bus.zcode_dirty = false;
+            for key in self.z80_blocks.drain(..) {
+                self.jit.remove(key);
+            }
+            self.bus.zcode_map.fill(0);
+        }
+    }
+
+    fn run_verified_z80(&mut self, f: BlockFn) -> u32 {
+        let (z0, bus0) = (self.z80.clone(), self.bus.clone());
+        let start = self.z80.pc;
+        let cycles = unsafe { f(&mut self.z80 as *mut Z80 as *mut u8) };
+        let (zj, bus_j) = (self.z80.clone(), self.bus.clone());
+        self.z80 = z0;
+        self.bus = bus0;
+        let mut done = 0;
+        let mut steps = 0;
+        while done < cycles && steps < 200 {
+            done += self.z80.step(&mut ZBus(&mut self.bus));
+            steps += 1;
+            if self.z80.halted || (self.z80.ei_delay && steps > 0) {
+                break;
+            }
+        }
+        let (r, j) = (&self.z80, &zj);
+        let mut diff = Vec::new();
+        for (name, x, y) in [
+            ("A", r.a, j.a),
+            ("F", r.f, j.f),
+            ("B", r.b, j.b),
+            ("C", r.c, j.c),
+            ("D", r.d, j.d),
+            ("E", r.e, j.e),
+            ("H", r.h, j.h),
+            ("L", r.l, j.l),
+            ("R", r.r, j.r),
+            ("I", r.i, j.i),
+            ("IM", r.im, j.im),
+        ] {
+            if x != y {
+                diff.push(format!("{name} {x:02X}≠{y:02X}"));
+            }
+        }
+        for (name, x, y) in [("IX", r.ix, j.ix), ("IY", r.iy, j.iy), ("SP", r.sp, j.sp), ("PC", r.pc, j.pc)] {
+            if x != y {
+                diff.push(format!("{name} {x:04X}≠{y:04X}"));
+            }
+        }
+        if r.alt != j.alt || r.iff1 != j.iff1 || r.iff2 != j.iff2 || r.halted != j.halted || r.ei_delay != j.ei_delay {
+            diff.push("AF'/BC'/IFF/HALT/EI".into());
+        }
+        if done != cycles {
+            diff.push(format!("cycles {done}≠{cycles}"));
+        }
+        if let Some(i) = self.bus.zram.iter().zip(&bus_j.zram).position(|(x, y)| x != y) {
+            diff.push(format!("ZRAM[{i:04X}] {:02X}≠{:02X}", self.bus.zram[i], bus_j.zram[i]));
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("Z80 bloc {start:04X} ({steps} instructions) : {}", diff.join(", ")));
+            }
+        }
+        done
     }
 
     /// Z80, YM2612 et PSG avancés de `master` horloges maîtresses.
@@ -805,10 +960,11 @@ impl Machine for MegaDrive {
 
     fn stats(&self) -> String {
         format!(
-            "{} ({}) : {} blocs exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; PC {:06X}, SR {:04X}, VDP reg1 {:02X} ; Z80 PC {:04X}{}{}, A01000={:02X}",
+            "{} ({}) : {} blocs du 68000 et {} du Z80 exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; PC {:06X}, SR {:04X}, VDP reg1 {:02X} ; Z80 PC {:04X}{}{}, A01000={:02X}",
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
             self.blocks_run,
+            self.z80_blocks_run,
             self.jit.len(),
             self.jit.loaded,
             self.jit.compiled,
@@ -824,7 +980,35 @@ impl Machine for MegaDrive {
     }
 }
 
+/// Clés des blocs du Z80 dans le moteur commun (celles du 68000 tiennent sur 24 bits).
+const Z80_KEY: u32 = 0x8000_0000;
+
 // --- Runtime du code recompilé (reçoit l'adresse de la machine) ---
+
+/// Machine qui contient le Z80 `z` (le code du Z80 reçoit l'adresse de son état).
+fn md_of_z80<'a>(z: *mut Z80) -> &'a mut MegaDrive {
+    // SAFETY : `z` est le champ `z80` d'une MegaDrive (repr(C)).
+    unsafe { &mut *((z as *mut u8).sub(std::mem::offset_of!(MegaDrive, z80)) as *mut MegaDrive) }
+}
+extern "C" fn hz_read(z: *mut Z80, a: u32) -> u32 {
+    ZBus(&mut md_of_z80(z).bus).read(a as u16) as u32
+}
+extern "C" fn hz_write(z: *mut Z80, a: u32, v: u32) -> u32 {
+    let m = md_of_z80(z);
+    ZBus(&mut m.bus).write(a as u16, v as u8);
+    m.bus.zcode_dirty as u32
+}
+extern "C" fn hz_in(z: *mut Z80, p: u32) -> u32 {
+    ZBus(&mut md_of_z80(z).bus).port_in(p as u16) as u32
+}
+extern "C" fn hz_out(z: *mut Z80, p: u32, v: u32) -> u32 {
+    ZBus(&mut md_of_z80(z).bus).port_out(p as u16, v as u8);
+    0
+}
+extern "C" fn hz_daa(a: u32, f: u32) -> u32 {
+    let (a, f) = z80::daa(a as u8, f as u8);
+    a as u32 | (f as u32) << 8
+}
 
 fn md<'a>(p: *mut MegaDrive) -> &'a mut MegaDrive {
     // SAFETY : appelé par le code recompilé avec l'adresse de la machine qui l'exécute.

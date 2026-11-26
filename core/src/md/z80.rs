@@ -1,5 +1,6 @@
-//! Processeur Z80 (le son de la Mega Drive) : interpréteur complet (préfixes CB, DD, FD, ED), interruptions
-//! IM 0 / 1 / 2. Le bus est fourni par la machine.
+//! Processeur Z80 (le son de la Mega Drive) : état, interruptions IM 0 / 1 / 2, et interpréteur de référence
+//! (préfixes CB, DD, FD, ED) qui ne sert qu'aux essais : le recompilateur (z80_recomp.rs) est comparé à lui
+//! bloc par bloc. Le bus est fourni par la machine.
 
 pub trait BusZ80 {
     fn read(&mut self, a: u16) -> u8;
@@ -19,6 +20,8 @@ const YF: u8 = 0x20;
 const ZF: u8 = 0x40;
 const SF: u8 = 0x80;
 
+/// État lu et écrit par le code recompilé (positions dans `offsets`).
+#[repr(C)]
 #[derive(Clone, Default)]
 pub struct Z80 {
     pub a: u8,
@@ -40,7 +43,52 @@ pub struct Z80 {
     pub iff2: bool,
     pub im: u8,
     pub halted: bool,
-    ei_delay: bool,
+    /// EI vient d'être exécuté : l'instruction suivante passe avant toute interruption.
+    pub ei_delay: bool,
+    /// Fonctions du runtime appelées par le code recompilé.
+    pub helpers: [usize; 8],
+}
+
+pub mod offsets {
+    use super::Z80;
+    use std::mem::offset_of;
+    pub const A: i32 = offset_of!(Z80, a) as i32;
+    pub const F: i32 = offset_of!(Z80, f) as i32;
+    pub const B: i32 = offset_of!(Z80, b) as i32;
+    pub const C: i32 = offset_of!(Z80, c) as i32;
+    pub const D: i32 = offset_of!(Z80, d) as i32;
+    pub const E: i32 = offset_of!(Z80, e) as i32;
+    pub const H: i32 = offset_of!(Z80, h) as i32;
+    pub const L: i32 = offset_of!(Z80, l) as i32;
+    pub const ALT: i32 = offset_of!(Z80, alt) as i32;
+    pub const IX: i32 = offset_of!(Z80, ix) as i32;
+    pub const IY: i32 = offset_of!(Z80, iy) as i32;
+    pub const SP: i32 = offset_of!(Z80, sp) as i32;
+    pub const PC: i32 = offset_of!(Z80, pc) as i32;
+    pub const I: i32 = offset_of!(Z80, i) as i32;
+    pub const R: i32 = offset_of!(Z80, r) as i32;
+    pub const IFF1: i32 = offset_of!(Z80, iff1) as i32;
+    pub const IFF2: i32 = offset_of!(Z80, iff2) as i32;
+    pub const IM: i32 = offset_of!(Z80, im) as i32;
+    pub const HALTED: i32 = offset_of!(Z80, halted) as i32;
+    pub const EI_DELAY: i32 = offset_of!(Z80, ei_delay) as i32;
+    pub const HELPERS: i32 = offset_of!(Z80, helpers) as i32;
+}
+
+/// DAA : (A, F) corrigés.
+pub fn daa(a: u8, f: u8) -> (u8, u8) {
+    let mut corr = 0u8;
+    let mut carry = f & CF != 0;
+    if f & HF != 0 || a & 0xF > 9 {
+        corr |= 0x06;
+    }
+    if carry || a > 0x99 {
+        corr |= 0x60;
+        carry = true;
+    }
+    let r = if f & NF != 0 { a.wrapping_sub(corr) } else { a.wrapping_add(corr) };
+    let h = if f & NF != 0 { f & HF != 0 && a & 0xF < 6 } else { a & 0xF > 9 };
+    (r, szp(r) | (f & NF) | if carry { CF } else { 0 } | if h { HF } else { 0 })
 }
 
 fn parity(v: u8) -> bool {
@@ -60,7 +108,8 @@ enum Idx {
 
 impl Z80 {
     pub fn reset(&mut self) {
-        *self = Z80 { sp: 0xFFFF, a: 0xFF, f: 0xFF, ..Default::default() };
+        let helpers = self.helpers;
+        *self = Z80 { sp: 0xFFFF, a: 0xFF, f: 0xFF, helpers, ..Default::default() };
     }
 
     fn bc(&self) -> u16 {
@@ -514,20 +563,7 @@ impl Z80 {
                 4
             }
             0x27 => {
-                let mut corr = 0u8;
-                let mut carry = self.f & CF != 0;
-                if self.f & HF != 0 || self.a & 0xF > 9 {
-                    corr |= 0x06;
-                }
-                if carry || self.a > 0x99 {
-                    corr |= 0x60;
-                    carry = true;
-                }
-                let a = self.a;
-                let r = if self.f & NF != 0 { a.wrapping_sub(corr) } else { a.wrapping_add(corr) };
-                let h = if self.f & NF != 0 { self.f & HF != 0 && a & 0xF < 6 } else { a & 0xF > 9 };
-                self.a = r;
-                self.f = szp(r) | (self.f & NF) | if carry { CF } else { 0 } | if h { HF } else { 0 };
+                (self.a, self.f) = daa(self.a, self.f);
                 4
             }
             0x2F => {

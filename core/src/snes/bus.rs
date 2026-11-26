@@ -71,6 +71,11 @@ pub struct Bus {
     pub joy_auto: [u16; 4],
     pub joy_latch: bool,
     pub joy_serial: [u16; 2],
+    /// Le code recompilé doit rendre la main (interruption devenue possible, code réécrit).
+    pub sync: bool,
+    /// Octets de la mémoire de travail qui portent du code traduit ; une écriture dessus l'invalide.
+    pub code_map: Vec<u8>,
+    pub code_dirty: bool,
 }
 
 /// Boutons, dans l'ordre de lecture de la manette : B, Y, Select, Start, haut, bas, gauche, droite, A, X, L, R.
@@ -132,6 +137,9 @@ impl Bus {
             joy_auto: [0; 4],
             joy_latch: false,
             joy_serial: [0; 2],
+            sync: false,
+            code_map: vec![0; 0x20000],
+            code_dirty: false,
         })
     }
 
@@ -224,6 +232,46 @@ impl Bus {
         }
     }
 
+    /// Écriture dans la mémoire de travail (repère le code traduit qui y est réécrit).
+    #[inline]
+    fn wram_set(&mut self, i: usize, v: u8) {
+        self.wram[i] = v;
+        if self.code_map[i] != 0 {
+            self.code_dirty = true;
+            self.sync = true;
+        }
+    }
+
+    /// Octet de code pour le recompilateur : mémoire morte, mémoire de travail ou de sauvegarde, sans
+    /// aucun effet.
+    pub fn code_byte(&self, addr: u32) -> u8 {
+        let bank = (addr >> 16) as u8;
+        let a = addr as u16;
+        if bank == 0x7E || bank == 0x7F {
+            return self.wram[(addr & 0x1FFFF) as usize];
+        }
+        if bank & 0x40 == 0 && a < 0x2000 {
+            return self.wram[a as usize];
+        }
+        if let Some(o) = self.sram_offset(bank, a) {
+            return self.sram[o];
+        }
+        self.rom_offset(bank, a).map(|o| self.rom[o]).unwrap_or(0xFF)
+    }
+
+    /// Position dans la mémoire de travail d'une adresse du processeur, s'il y en a une.
+    pub fn wram_index(addr: u32) -> Option<usize> {
+        let bank = (addr >> 16) as u8;
+        let a = addr as u16;
+        if bank == 0x7E || bank == 0x7F {
+            Some((addr & 0x1FFFF) as usize)
+        } else if bank & 0x40 == 0 && a < 0x2000 {
+            Some(a as usize)
+        } else {
+            None
+        }
+    }
+
     /// Lecture sans effet sur le temps (DMA, recompilateur).
     pub fn peek(&mut self, addr: u32) -> u8 {
         let bank = (addr >> 16) as u8;
@@ -252,13 +300,13 @@ impl Bus {
         let bank = (addr >> 16) as u8;
         let a = addr as u16;
         if bank == 0x7E || bank == 0x7F {
-            self.wram[(addr & 0x1FFFF) as usize] = v;
+            self.wram_set((addr & 0x1FFFF) as usize, v);
             return;
         }
         if bank & 0x40 == 0 {
             match a {
                 0x0000..=0x1FFF => {
-                    self.wram[a as usize] = v;
+                    self.wram_set(a as usize, v);
                     return;
                 }
                 0x2100..=0x21FF => {
@@ -307,7 +355,7 @@ impl Bus {
             0x00..=0x33 => self.ppu.write(r, v),
             0x40..=0x7F => self.apu.cpu_write(r & 3, v),
             0x80 => {
-                self.wram[self.wram_addr as usize] = v;
+                self.wram_set(self.wram_addr as usize, v);
                 self.wram_addr = (self.wram_addr + 1) & 0x1FFFF;
             }
             0x81 => self.wram_addr = (self.wram_addr & 0x1FF00) | v as u32,
@@ -399,6 +447,7 @@ impl Bus {
                 if v & 0x30 == 0 {
                     self.irq_flag = false;
                 }
+                self.sync = true;
             }
             0x4201 => self.wrio = v,
             0x4202 => self.wrmpya = v,
@@ -578,6 +627,7 @@ impl Bus {
             let v_ok = self.nmitimen & 0x20 == 0 || self.vpos == self.vtime as u32;
             if v_ok && old <= target && target < self.hpos {
                 self.irq_flag = true;
+                self.sync = true;
             }
         }
         if old < HBLANK_START && self.hpos >= HBLANK_START {
@@ -596,6 +646,7 @@ impl Bus {
             // Minuterie V seule : IRQ au début de la ligne VTIME.
             if self.nmitimen & 0x30 == 0x20 && self.vpos == self.vtime as u32 {
                 self.irq_flag = true;
+                self.sync = true;
             }
             let vis = if self.ppu.overscan { 240 } else { 225 };
             if self.vpos == vis {
@@ -603,7 +654,9 @@ impl Bus {
                 self.nmi_flag = true;
                 if self.nmitimen & 0x80 != 0 {
                     self.nmi_pending = true;
+                    self.sync = true;
                 }
+                self.sync = true;
                 if self.nmitimen & 1 != 0 {
                     self.joy_auto[0] = joypad_word(self.buttons[0]);
                     self.joy_auto[1] = joypad_word(self.buttons[1]);

@@ -1,28 +1,136 @@
-//! Super Nintendo : processeur 65816, bus (cartouche, DMA, HDMA), vidéo, son (SPC700 et DSP).
-//! Première étape : interpréteur de référence ; le recompilateur du 65816 viendra ensuite.
+//! Super Nintendo : processeur 65816 recompilé (recomp.rs), bus (cartouche, DMA, HDMA), vidéo, son
+//! (SPC700 recompilé (spc_recomp.rs) et DSP). Les interpréteurs (cpu.rs, spc.rs) ne servent qu'aux essais
+//! (`verify`).
 pub mod bus;
 pub mod cpu;
 pub mod dsp;
 pub mod ppu;
+pub mod recomp;
 pub mod spc;
+pub mod spc_recomp;
 
 use std::path::{Path, PathBuf};
 
+use crate::jit::{BlockFn, Jit};
 use crate::system::{Machine, SystemInfo};
 use bus::Bus;
 use cpu::{Bus65, Cpu, Exec};
+use recomp::Flags;
+use spc::Apu;
 
+/// Clés des blocs du SPC700 dans le moteur commun (celles du 65816 tiennent sur 27 bits).
+const SPC_KEY: u32 = 0x8000_0000;
+
+/// En tête : le processeur, dont le code recompilé reçoit l'adresse (celle de la machine).
+#[repr(C)]
 pub struct Snes {
     pub cpu: Cpu,
     pub bus: Bus,
+    pub jit: Jit,
     pub dir: Option<PathBuf>,
-    pub instructions: u64,
+    /// Blocs traduits depuis la mémoire de travail (oubliés quand ce code est réécrit).
+    ram_blocks: Vec<u32>,
+    /// Blocs du SPC700 (tous dans sa mémoire).
+    spc_blocks: Vec<u32>,
+    pub blocks_run: u64,
+    pub spc_blocks_run: u64,
+    /// Essais : chaque bloc est refait par l'interpréteur de référence et comparé.
+    pub verify: bool,
+    pub mismatches: u64,
+    verify_log: Vec<String>,
+}
+
+fn apu<'a>(p: *mut Apu) -> &'a mut Apu {
+    // SAFETY : appelé par le code du SPC700 avec l'adresse de son état.
+    unsafe { &mut *p }
+}
+extern "C" fn hs_read(p: *mut Apu, a: u32) -> u32 {
+    apu(p).read(a as u16) as u32
+}
+extern "C" fn hs_write(p: *mut Apu, a: u32, v: u32) -> u32 {
+    let s = apu(p);
+    s.write(a as u16, v as u8);
+    s.code_dirty as u32
+}
+extern "C" fn hs_peek(p: *mut Apu, a: u32) -> u32 {
+    apu(p).ram[(a & 0xFFFF) as usize] as u32
+}
+extern "C" fn hs_div(a: u32, x: u32, y: u32, psw: u32) -> u32 {
+    let (a, y, p) = spc::div_op(a as u8, x as u8, y as u8, psw as u8);
+    a as u32 | (y as u32) << 8 | (p as u32) << 16
+}
+extern "C" fn hs_daa(a: u32, psw: u32, das: u32) -> u32 {
+    let (a, p) = spc::daa_op(a as u8, psw as u8, das != 0);
+    a as u32 | (p as u32) << 8
+}
+
+fn snes<'a>(p: *mut Snes) -> &'a mut Snes {
+    // SAFETY : appelé par le code recompilé avec l'adresse de la machine qui l'exécute.
+    unsafe { &mut *p }
+}
+extern "C" fn h_read(s: *mut Snes, a: u32) -> u32 {
+    snes(s).bus.read(a) as u32
+}
+extern "C" fn h_write(s: *mut Snes, a: u32, v: u32) -> u32 {
+    snes(s).bus.write(a, v as u8);
+    0
+}
+extern "C" fn h_idle(s: *mut Snes) -> u32 {
+    snes(s).bus.idle();
+    0
+}
+extern "C" fn h_fetch(s: *mut Snes, first: u32, n: u32) -> u32 {
+    let bus = &mut snes(s).bus;
+    for i in 0..n {
+        bus.read((first & 0xFF_0000) | (first.wrapping_add(i) & 0xFFFF));
+    }
+    0
+}
+extern "C" fn h_adc_sbc(a: u32, p: u32, v: u32, sbc: u32) -> u32 {
+    let (a, p) = Cpu::adc_sbc(a as u16, p as u8, v as u16, sbc != 0);
+    a as u32 | (p as u32) << 16
+}
+extern "C" fn h_soft_int(s: *mut Snes, which: u32) -> u32 {
+    let m = snes(s);
+    let mut ex = Exec { cpu: &mut m.cpu, bus: &mut m.bus };
+    if which == 0 {
+        ex.interrupt(0xFFE6, 0xFFFE, true);
+    } else {
+        ex.interrupt(0xFFE4, 0xFFF4, true);
+    }
+    0
 }
 
 impl Snes {
     pub fn new(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<Snes>, String> {
         let bus = Bus::new(rom)?;
-        let mut s = Box::new(Snes { cpu: Cpu::new(), bus, dir: dir.map(Path::to_path_buf), instructions: 0 });
+        let jit = Jit::new(dir, crate::jit::hash(&bus.rom))?;
+        let mut s = Box::new(Snes {
+            cpu: Cpu::new(),
+            bus,
+            jit,
+            dir: dir.map(Path::to_path_buf),
+            ram_blocks: Vec::new(),
+            spc_blocks: Vec::new(),
+            blocks_run: 0,
+            spc_blocks_run: 0,
+            verify: false,
+            mismatches: 0,
+            verify_log: Vec::new(),
+        });
+        let h = &mut s.cpu.helpers;
+        h[recomp::H_READ] = h_read as *const () as usize;
+        h[recomp::H_WRITE] = h_write as *const () as usize;
+        h[recomp::H_IDLE] = h_idle as *const () as usize;
+        h[recomp::H_FETCH] = h_fetch as *const () as usize;
+        h[recomp::H_ADC_SBC] = h_adc_sbc as *const () as usize;
+        h[recomp::H_SOFT_INT] = h_soft_int as *const () as usize;
+        let h = &mut s.bus.apu.helpers;
+        h[spc_recomp::H_READ] = hs_read as *const () as usize;
+        h[spc_recomp::H_WRITE] = hs_write as *const () as usize;
+        h[spc_recomp::H_PEEK] = hs_peek as *const () as usize;
+        h[spc_recomp::H_DIV] = hs_div as *const () as usize;
+        h[spc_recomp::H_DAA] = hs_daa as *const () as usize;
         let lo = s.bus.peek(0xFFFC) as u16;
         let hi = s.bus.peek(0xFFFD) as u16;
         s.cpu.pc = lo | (hi << 8);
@@ -43,7 +151,44 @@ impl Snes {
         self.dir.as_ref().map(|d| d.join("cartouche.srm"))
     }
 
-    /// Une instruction, ou une interruption, ou une attente (WAI).
+    fn flags(&self) -> Flags {
+        Flags { m8: self.cpu.m8(), x8: self.cpu.x8(), e: self.cpu.e != 0 }
+    }
+
+    fn build(&self, pb: u8, pc: u16, flags: Flags) -> recomp::Built {
+        let bus = &self.bus;
+        let code = |a: u32| bus.code_byte(a);
+        let sync = (std::mem::offset_of!(Snes, bus) + std::mem::offset_of!(Bus, sync)) as i32;
+        recomp::build(&*self.jit.isa, &code, pb, pc, flags, sync, recomp::MAX_INSTRUCTIONS)
+    }
+
+    /// Bloc traduit qui commence au PC dans le mode courant (traduit maintenant s'il ne l'est pas).
+    fn block(&mut self) -> BlockFn {
+        let flags = self.flags();
+        let addr = ((self.cpu.pb as u32) << 16) | self.cpu.pc as u32;
+        let key = flags.key(addr);
+        if let Some(f) = self.jit.get(key) {
+            return f;
+        }
+        let built = self.build(self.cpu.pb, self.cpu.pc, flags);
+        let in_ram = Bus::wram_index(addr).is_some();
+        if in_ram {
+            let mut a = addr;
+            while a < built.end.max(addr + 1) {
+                if let Some(i) = Bus::wram_index(a) {
+                    self.bus.code_map[i] = 1;
+                }
+                a += 1;
+            }
+            self.ram_blocks.push(key);
+        }
+        match self.jit.compile_with(key, built.func, !in_ram) {
+            Ok(f) => f,
+            Err(e) => panic!("65816 : bloc {addr:06X} non traduit : {e}"),
+        }
+    }
+
+    /// Une interruption, une attente (WAI, STP) ou un bloc du programme.
     fn exec(&mut self) {
         if self.bus.nmi_pending {
             self.bus.nmi_pending = false;
@@ -57,10 +202,198 @@ impl Snes {
         } else if self.cpu.wai != 0 || self.cpu.stp != 0 {
             self.bus.idle();
         } else {
-            Exec { cpu: &mut self.cpu, bus: &mut self.bus }.step();
-            self.instructions += 1;
+            let f = self.block();
+            self.blocks_run += 1;
+            self.bus.sync = false;
+            if self.verify {
+                self.run_verified(f);
+            } else {
+                // SAFETY : bloc traduit pour cette machine (processeur en tête, runtime dans `helpers`).
+                unsafe { f(self as *mut Snes as *mut u8) };
+            }
+            self.bus.sync = false;
+            if self.bus.code_dirty {
+                self.bus.code_dirty = false;
+                for key in self.ram_blocks.drain(..) {
+                    self.jit.remove(key);
+                }
+                self.bus.code_map.fill(0);
+            }
         }
-        self.bus.apu.run();
+        self.run_apu();
+    }
+
+    /// Le programme son rattrape le temps du processeur principal.
+    fn run_apu(&mut self) {
+        self.bus.apu.catch_up();
+        while self.bus.apu.budget > 0 {
+            let c = match self.bus.apu.system_step() {
+                Some(c) => c,
+                None => self.exec_spc(),
+            };
+            self.bus.apu.advance(c);
+        }
+    }
+
+    /// Un bloc du SPC700 (traduit maintenant s'il ne l'est pas encore) ; rend ses cycles.
+    fn exec_spc(&mut self) -> u32 {
+        self.forget_spc_code();
+        let pc = self.bus.apu.pc;
+        let key = SPC_KEY | pc as u32;
+        let f = match self.jit.get(key) {
+            Some(f) => f,
+            None => {
+                let built = {
+                    let ram = &self.bus.apu.ram;
+                    let code = |a: u16| ram[a as usize];
+                    spc_recomp::build(&*self.jit.isa, &code, pc, spc_recomp::MAX_INSTRUCTIONS)
+                };
+                let mut a = pc as u32;
+                while a < built.end.max(pc as u32 + 1) {
+                    self.bus.apu.code_map[(a & 0xFFFF) as usize] = 1;
+                    a += 1;
+                }
+                self.spc_blocks.push(key);
+                match self.jit.compile_with(key, built.func, false) {
+                    Ok(f) => f,
+                    Err(e) => panic!("SPC700 : bloc {pc:04X} non traduit : {e}"),
+                }
+            }
+        };
+        self.spc_blocks_run += 1;
+        let c = if self.verify {
+            self.run_verified_spc(f)
+        } else {
+            // SAFETY : bloc traduit pour ce SPC700 (état en tête, runtime dans `helpers`).
+            unsafe { f(&mut self.bus.apu as *mut Apu as *mut u8) }
+        };
+        self.forget_spc_code();
+        c
+    }
+
+    /// Blocs du SPC700 oubliés si leur code a été réécrit.
+    fn forget_spc_code(&mut self) {
+        if self.bus.apu.code_dirty {
+            self.bus.apu.code_dirty = false;
+            for key in self.spc_blocks.drain(..) {
+                self.jit.remove(key);
+            }
+            self.bus.apu.code_map.fill(0);
+        }
+    }
+
+    fn run_verified_spc(&mut self, f: BlockFn) -> u32 {
+        let before = self.bus.apu.clone();
+        let start = self.bus.apu.pc;
+        let cycles = unsafe { f(&mut self.bus.apu as *mut Apu as *mut u8) };
+        let after = self.bus.apu.clone();
+        self.bus.apu = before;
+        let (mut done, mut steps) = (0, 0);
+        while done < cycles && steps < 200 {
+            done += self.bus.apu.step_reference();
+            steps += 1;
+            if self.bus.apu.system_step_needed() {
+                break;
+            }
+        }
+        let (r, j) = (&self.bus.apu, &after);
+        let mut diff = Vec::new();
+        for (name, x, y) in [("A", r.a, j.a), ("X", r.x, j.x), ("Y", r.y, j.y), ("SP", r.sp, j.sp), ("PSW", r.psw, j.psw)] {
+            if x != y {
+                diff.push(format!("{name} {x:02X}≠{y:02X}"));
+            }
+        }
+        if r.pc != j.pc {
+            diff.push(format!("PC {:04X}≠{:04X}", r.pc, j.pc));
+        }
+        if done != cycles {
+            diff.push(format!("cycles {done}≠{cycles}"));
+        }
+        if let Some(i) = r.ram.iter().zip(&j.ram).position(|(x, y)| x != y) {
+            diff.push(format!("RAM[{i:04X}] {:02X}≠{:02X}", r.ram[i], j.ram[i]));
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("SPC700 bloc {start:04X} ({steps} instructions) : {}", diff.join(", ")));
+            }
+        }
+        done
+    }
+
+    /// Essais : le bloc, puis l'interpréteur depuis le même état jusqu'à la même heure ; différences notées.
+    /// La suite part du résultat de l'interpréteur (la référence).
+    fn run_verified(&mut self, f: BlockFn) {
+        let (cpu0, bus0) = (self.cpu.clone(), self.bus.clone());
+        let start = ((self.cpu.pb as u32) << 16) | self.cpu.pc as u32;
+        unsafe { f(self as *mut Snes as *mut u8) };
+        let (cj, bj) = (self.cpu.clone(), self.bus.clone());
+        self.cpu = cpu0;
+        self.bus = bus0;
+        let mut steps = 0;
+        while self.bus.clock < bj.clock && steps < 200 {
+            Exec { cpu: &mut self.cpu, bus: &mut self.bus }.step();
+            steps += 1;
+            if self.cpu.wai != 0 || self.cpu.stp != 0 {
+                break;
+            }
+        }
+        let (r, j) = (&self.cpu, &cj);
+        let mut diff = Vec::new();
+        for (name, x, y) in [("A", r.a, j.a), ("X", r.x, j.x), ("Y", r.y, j.y), ("S", r.s, j.s), ("D", r.d, j.d), ("PC", r.pc, j.pc)] {
+            if x != y {
+                diff.push(format!("{name} {x:04X}≠{y:04X}"));
+            }
+        }
+        for (name, x, y) in [("DB", r.db, j.db), ("PB", r.pb, j.pb), ("P", r.p, j.p), ("E", r.e, j.e), ("WAI", r.wai, j.wai), ("STP", r.stp, j.stp)] {
+            if x != y {
+                diff.push(format!("{name} {x:02X}≠{y:02X}"));
+            }
+        }
+        if self.bus.clock != bj.clock {
+            diff.push(format!("horloge {}≠{}", self.bus.clock, bj.clock));
+        }
+        if let Some(i) = self.bus.wram.iter().zip(&bj.wram).position(|(x, y)| x != y) {
+            diff.push(format!("WRAM[{i:05X}] {:02X}≠{:02X}", self.bus.wram[i], bj.wram[i]));
+        }
+        if self.bus.ppu.vram != bj.ppu.vram || self.bus.ppu.cgram != bj.ppu.cgram || self.bus.ppu.oam != bj.ppu.oam {
+            diff.push("VRAM/CGRAM/OAM".into());
+        }
+        if self.bus.sram != bj.sram {
+            diff.push("SRAM".into());
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("bloc {start:06X} ({steps} instructions, interpréteur ≠ recompilé) : {}", diff.join(", ")));
+            }
+        }
+    }
+
+    /// Traduction à l'import : le code atteignable depuis le démarrage, en suivant sauts et appels avec le
+    /// mode connu à chaque point.
+    pub fn precompile_reachable(&mut self, limit: usize) -> usize {
+        let reset = self.bus.code_byte(0xFFFC) as u32 | (self.bus.code_byte(0xFFFD) as u32) << 8;
+        let mut work = vec![(reset, Flags { m8: true, x8: true, e: true })];
+        let mut seen = std::collections::HashSet::new();
+        let mut compiled = 0;
+        while let Some((addr, flags)) = work.pop() {
+            if compiled >= limit {
+                break;
+            }
+            let key = flags.key(addr);
+            if Bus::wram_index(addr).is_some() || !seen.insert(key) || self.jit.get(key).is_some() {
+                continue;
+            }
+            let built = self.build((addr >> 16) as u8, addr as u16, flags);
+            let next = built.successors.clone();
+            if self.jit.compile(key, built.func).is_ok() {
+                compiled += 1;
+                work.extend(next);
+            }
+        }
+        self.jit.save_cache();
+        compiled
     }
 }
 
@@ -106,10 +439,11 @@ impl Machine for Snes {
     }
 
     fn precompile(&mut self) -> usize {
-        0
+        self.precompile_reachable(20_000)
     }
 
     fn flush(&mut self) {
+        self.jit.save_cache();
         if self.bus.sram_dirty {
             if let (Some(path), Some(data)) = (self.save_path(), self.save_ram()) {
                 let tmp = path.with_extension("tmp");
@@ -120,12 +454,25 @@ impl Machine for Snes {
         }
     }
 
+    fn set_verify(&mut self, on: bool) {
+        self.verify = on;
+    }
+
+    fn verify_report(&self) -> Vec<String> {
+        self.verify_log.clone()
+    }
+
     fn stats(&self) -> String {
         format!(
-            "{} ({}) : {} instructions interprétées ; horloge {} cycles, SPC700 {} cycles",
+            "{} ({}) : {} blocs du 65816 et {} du SPC700 exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; horloge {} cycles, SPC700 {} cycles",
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
-            self.instructions,
+            self.blocks_run,
+            self.spc_blocks_run,
+            self.jit.len(),
+            self.jit.loaded,
+            self.jit.compiled,
+            if self.verify { format!(", {} différences avec l'interpréteur", self.mismatches) } else { String::new() },
             self.bus.clock,
             self.bus.apu.total
         )

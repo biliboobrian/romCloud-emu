@@ -1,5 +1,6 @@
 //! Son de la Super Nintendo : processeur SPC700 (1,024 MHz, 64 Ko de mémoire, 3 minuteries) qui exécute
-//! le programme son du jeu, et DSP (8 voix d'échantillons compressés, voir dsp.rs).
+//! le programme son du jeu, et DSP (8 voix d'échantillons compressés, voir dsp.rs). Le programme son est
+//! recompilé (spc_recomp.rs) ; l'interpréteur ci-dessous ne sert qu'aux essais (comparaison bloc par bloc).
 //!
 //! Démarrage : la ROM de démarrage du SPC700 n'est pas reprise ; son protocole (poignée de main par les
 //! ports, envoi de blocs, saut au programme envoyé) est refait ici, en Rust.
@@ -14,8 +15,53 @@ const II: u8 = 0x04;
 const ZZ: u8 = 0x02;
 const CC: u8 = 0x01;
 
+/// DIV YA, X : (A, Y, PSW).
+pub fn div_op(a: u8, x: u8, y: u8, psw: u8) -> (u8, u8, u8) {
+    let ya = ((y as u16) << 8) | a as u16;
+    let xx = x as u16;
+    let mut psw = psw;
+    psw = if y >= x { psw | VV } else { psw & !VV };
+    psw = if (y & 0x0F) >= (x & 0x0F) { psw | HH } else { psw & !HH };
+    let (na, ny) = if (y as u16) < (xx << 1) {
+        let na = if xx == 0 { 0xFF } else { (ya / xx) as u8 };
+        let ny = if xx == 0 { na } else { (ya % xx) as u8 };
+        (na, ny)
+    } else {
+        let na = 255 - (ya - (xx << 9)) / (256 - xx).max(1);
+        let ny = xx + (ya - (xx << 9)) % (256 - xx).max(1);
+        (na as u8, ny as u8)
+    };
+    psw = (psw & !(NN | ZZ)) | (na & NN) | if na == 0 { ZZ } else { 0 };
+    (na, ny, psw)
+}
+
+/// DAA (`das` faux) ou DAS : (A, PSW).
+pub fn daa_op(a: u8, psw: u8, das: bool) -> (u8, u8) {
+    let mut a = a;
+    let mut psw = psw;
+    if !das {
+        if psw & CC != 0 || a > 0x99 {
+            a = a.wrapping_add(0x60);
+            psw |= CC;
+        }
+        if psw & HH != 0 || (a & 0x0F) > 9 {
+            a = a.wrapping_add(6);
+        }
+    } else {
+        if psw & CC == 0 || a > 0x99 {
+            a = a.wrapping_sub(0x60);
+            psw &= !CC;
+        }
+        if psw & HH == 0 || (a & 0x0F) > 9 {
+            a = a.wrapping_sub(6);
+        }
+    }
+    psw = (psw & !(NN | ZZ)) | (a & NN) | if a == 0 { ZZ } else { 0 };
+    (a, psw)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Boot {
+pub(crate) enum Boot {
     /// Programme du jeu en cours.
     Off,
     /// Attente de 0xCC sur le port 0.
@@ -33,36 +79,56 @@ struct Timer {
     divider: u32,
 }
 
+/// État du SPC700 en tête (lu et écrit par le code recompilé, positions dans `offsets`).
+#[repr(C)]
 #[derive(Clone)]
 pub struct Apu {
+    pub a: u8,
+    pub x: u8,
+    pub y: u8,
+    pub sp: u8,
+    pub pc: u16,
+    pub psw: u8,
+    pub(crate) halted: bool,
+    /// Fonctions du runtime appelées par le code recompilé.
+    pub helpers: [usize; 8],
     pub ram: Vec<u8>,
-    a: u8,
-    x: u8,
-    y: u8,
-    sp: u8,
-    pc: u16,
-    psw: u8,
+    /// Octets de la mémoire qui portent du code traduit ; une écriture dessus l'invalide.
+    pub code_map: Vec<u8>,
+    pub code_dirty: bool,
     /// Ports écrits par le processeur principal (lus par le SPC700) et l'inverse.
     pub port_in: [u8; 4],
     pub port_out: [u8; 4],
-    control: u8,
+    pub(crate) control: u8,
     dsp_addr: u8,
     pub dsp: Dsp,
     timers: [Timer; 3],
-    boot: Boot,
+    pub(crate) boot: Boot,
     boot_addr: u16,
     boot_last: u8,
-    halted: bool,
     /// Cycles de l'horloge maîtresse pas encore rattrapés.
     pub pending: u64,
     frac: u64,
     /// Cycles du SPC700 exécutés (mise au point).
     pub total: u64,
     /// Cycles du SPC700 disponibles (négatif : instruction en avance sur le temps).
-    budget: i64,
+    pub(crate) budget: i64,
 }
 
-const SPC_CYCLES: [u8; 256] = [
+pub mod offsets {
+    use super::Apu;
+    use std::mem::offset_of;
+    pub const A: i32 = offset_of!(Apu, a) as i32;
+    pub const X: i32 = offset_of!(Apu, x) as i32;
+    pub const Y: i32 = offset_of!(Apu, y) as i32;
+    pub const SP: i32 = offset_of!(Apu, sp) as i32;
+    pub const PC: i32 = offset_of!(Apu, pc) as i32;
+    pub const PSW: i32 = offset_of!(Apu, psw) as i32;
+    pub const HALTED: i32 = offset_of!(Apu, halted) as i32;
+    pub const HELPERS: i32 = offset_of!(Apu, helpers) as i32;
+}
+
+pub(crate) const SPC_CYCLES: [u8; 256] = [
     2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 5, 4, 5, 4, 6, 8, //
     2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 6, 5, 2, 2, 4, 6, //
     2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 5, 4, 5, 4, 5, 4, //
@@ -84,7 +150,10 @@ const SPC_CYCLES: [u8; 256] = [
 impl Apu {
     pub fn new() -> Apu {
         Apu {
+            helpers: [0; 8],
             ram: vec![0; 0x10000],
+            code_map: vec![0; 0x10000],
+            code_dirty: false,
             a: 0,
             x: 0,
             y: 0,
@@ -115,8 +184,9 @@ impl Apu {
         self.port_in[port as usize] = v;
     }
 
-    /// Rattrape le temps : `pending` cycles de l'horloge maîtresse (21,477 MHz) → 1,024 MHz.
-    pub fn run(&mut self) {
+    /// Temps à rattraper : `pending` cycles de l'horloge maîtresse (21,477 MHz) → 1,024 MHz, ajoutés à
+    /// `budget` (la machine fait ensuite tourner le programme son, voir `Snes::run_apu`).
+    pub fn catch_up(&mut self) {
         // 1 024 000 / 21 477 272 ≈ 1 / 20,97.
         let total = self.pending * 1_024_000 + self.frac;
         let cycles = total / 21_477_272;
@@ -124,19 +194,43 @@ impl Apu {
         self.pending = 0;
         self.total += cycles;
         self.budget += cycles as i64;
-        while self.budget > 0 {
-            let c = if self.boot != Boot::Off {
-                self.boot_step();
-                self.budget as u32
-            } else if self.halted {
-                self.budget as u32
-            } else {
-                self.step()
-            };
-            self.timers_tick(c);
-            self.dsp.tick(c, &mut self.ram);
-            self.budget -= c as i64;
+    }
+
+    /// Ce qui n'est pas du programme son : protocole de démarrage, arrêt (SLEEP, STOP), retour à la ROM
+    /// de démarrage. Rend les cycles consommés, ou None si une instruction du programme est à exécuter.
+    pub(crate) fn system_step(&mut self) -> Option<u32> {
+        if self.boot != Boot::Off {
+            self.boot_step();
+            return Some(self.budget.max(1) as u32);
         }
+        if self.halted {
+            return Some(self.budget.max(1) as u32);
+        }
+        if self.pc >= 0xFFC0 && self.control & 0x80 != 0 {
+            // Retour à la ROM de démarrage : nouveau protocole d'envoi.
+            self.boot = Boot::Wait;
+            self.port_out[0] = 0xAA;
+            self.port_out[1] = 0xBB;
+            return Some(2);
+        }
+        None
+    }
+
+    /// Essais : vrai si l'état n'est plus celui d'un programme en cours (arrêt, retour à la ROM).
+    pub(crate) fn system_step_needed(&self) -> bool {
+        self.halted || self.boot != Boot::Off || (self.pc >= 0xFFC0 && self.control & 0x80 != 0)
+    }
+
+    /// Le temps avance de `c` cycles pour les minuteries et le DSP.
+    pub(crate) fn advance(&mut self, c: u32) {
+        self.timers_tick(c);
+        self.dsp.tick(c, &mut self.ram);
+        self.budget -= c as i64;
+    }
+
+    /// Interpréteur de référence (essais) : une instruction ; rend ses cycles.
+    pub(crate) fn step_reference(&mut self) -> u32 {
+        self.step()
     }
 
     /// Protocole de démarrage (refait) : réagit au port 0 écrit par le processeur principal.
@@ -201,7 +295,7 @@ impl Apu {
 
     // --- Mémoire ---
 
-    fn read(&mut self, a: u16) -> u8 {
+    pub(crate) fn read(&mut self, a: u16) -> u8 {
         match a {
             0x00F0..=0x00FF => match a {
                 0xF2 => self.dsp_addr,
@@ -219,7 +313,7 @@ impl Apu {
         }
     }
 
-    fn write(&mut self, a: u16, v: u8) {
+    pub(crate) fn write(&mut self, a: u16, v: u8) {
         match a {
             0x00F1 => {
                 for i in 0..3 {
@@ -252,6 +346,9 @@ impl Apu {
             _ => {}
         }
         self.ram[a as usize] = v;
+        if self.code_map[a as usize] != 0 {
+            self.code_dirty = true;
+        }
     }
 
     #[inline]
@@ -428,13 +525,6 @@ impl Apu {
 
     /// Une instruction ; rend ses cycles.
     fn step(&mut self) -> u32 {
-        if self.pc >= 0xFFC0 && self.control & 0x80 != 0 {
-            // Retour à la ROM de démarrage : nouveau protocole d'envoi.
-            self.boot = Boot::Wait;
-            self.port_out[0] = 0xAA;
-            self.port_out[1] = 0xBB;
-            return 2;
-        }
         let op = self.fetch();
         let mut extra = 0;
         let hi = op >> 4;
@@ -756,44 +846,11 @@ impl Apu {
                 self.nz(y);
             }
             0x9E => {
-                let ya = ((self.y as u16) << 8) | self.a as u16;
-                let x = self.x as u16;
-                self.set(VV, self.y >= self.x);
-                self.set(HH, (self.y & 0x0F) >= (self.x & 0x0F));
-                if (self.y as u16) < (x << 1) {
-                    self.a = if x == 0 { 0xFF } else { (ya / x) as u8 };
-                    self.y = if x == 0 { self.a } else { (ya % x) as u8 };
-                } else {
-                    let a = 255 - (ya - (x << 9)) / (256 - x).max(1);
-                    let y = x + (ya - (x << 9)) % (256 - x).max(1);
-                    self.a = a as u8;
-                    self.y = y as u8;
-                }
-                let a = self.a;
-                self.nz(a);
+                (self.a, self.y, self.psw) = div_op(self.a, self.x, self.y, self.psw);
             }
             0xDF | 0xBE => {
                 // DAA, DAS
-                let mut a = self.a;
-                if op == 0xDF {
-                    if self.psw & CC != 0 || a > 0x99 {
-                        a = a.wrapping_add(0x60);
-                        self.psw |= CC;
-                    }
-                    if self.psw & HH != 0 || (a & 0x0F) > 9 {
-                        a = a.wrapping_add(6);
-                    }
-                } else {
-                    if self.psw & CC == 0 || a > 0x99 {
-                        a = a.wrapping_sub(0x60);
-                        self.psw &= !CC;
-                    }
-                    if self.psw & HH == 0 || (a & 0x0F) > 9 {
-                        a = a.wrapping_sub(6);
-                    }
-                }
-                self.a = a;
-                self.nz(a);
+                (self.a, self.psw) = daa_op(self.a, self.psw, op == 0xBE);
             }
             0x9F => {
                 self.a = self.a.rotate_left(4);
