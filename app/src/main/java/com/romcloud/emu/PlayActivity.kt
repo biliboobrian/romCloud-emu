@@ -172,7 +172,7 @@ class PlayActivity : Activity() {
             .show()
     }
 
-    /** Agrandissement de l'image (Scale2x, Scale3x, Scale4x), gardé par système. */
+    /** Agrandissement de l'image (Scale2x à Scale4x, xBRZ ×2 à ×6), gardé par système. */
     private fun showFilters() {
         val current = prefs().getInt("filter_${system.id}", 0)
         AlertDialog.Builder(this)
@@ -304,7 +304,7 @@ class PlayActivity : Activity() {
 
     companion object {
         const val EXTRA_GAME = "game"
-        val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x")
+        val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6")
     }
 }
 

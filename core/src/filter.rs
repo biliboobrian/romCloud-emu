@@ -1,6 +1,7 @@
 //! Agrandissement des images de jeux en pixels (tous systèmes) : chaque pixel devient 2 × 2, 3 × 3 ou
 //! 4 × 4 pixels dont la couleur est choisie d'après ses voisins (algorithmes Scale2x et Scale3x d'AdvanceMAME) :
 //! les diagonales en escalier et les courbes sont adoucies sans flou, les couleurs restent celles du jeu.
+//! xBRZ (xbrz.rs, ×2 à ×6) fond en plus les contours le long de lignes à 45°, plates ou raides.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Filter {
@@ -10,6 +11,8 @@ pub enum Filter {
     Scale3x,
     /// Scale2x appliqué deux fois.
     Scale4x,
+    /// Méthode de xBRZ (contours lissés), facteur 2 à 6 (voir xbrz.rs).
+    Xbrz(u8),
 }
 
 impl Filter {
@@ -18,6 +21,7 @@ impl Filter {
             1 => Filter::Scale2x,
             2 => Filter::Scale3x,
             3 => Filter::Scale4x,
+            4..=8 => Filter::Xbrz((i - 2) as u8),
             _ => Filter::None,
         }
     }
@@ -27,6 +31,7 @@ impl Filter {
             Filter::Scale2x => 2,
             Filter::Scale3x => 3,
             Filter::Scale4x => 4,
+            Filter::Xbrz(n) => n as usize,
         }
     }
 }
@@ -51,6 +56,11 @@ pub fn apply(filter: Filter, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>
             scale2x(src, w, h, tmp);
             scale2x(tmp, w * 2, h * 2, out);
             (w * 4, h * 4)
+        }
+        Filter::Xbrz(n) => {
+            let n = (n as usize).clamp(2, 6);
+            crate::xbrz::scale(n, &src[..w * h], w, h, out);
+            (w * n, h * n)
         }
     }
 }

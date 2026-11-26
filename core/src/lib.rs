@@ -5,6 +5,7 @@
 //! - un module par système (`gb`, `snes`, `md`) ;
 //! - `jni` : interface de l'application Android.
 pub mod filter;
+pub mod xbrz;
 pub mod gb;
 pub mod jit;
 pub mod md;
