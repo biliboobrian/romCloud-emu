@@ -33,6 +33,8 @@ data class EmuSystem(
     val defaultKeys: Map<Int, String>,
     /** Rapport largeur / hauteur de l'image. */
     val aspect: Float,
+    /** Code traduit en natif ; sinon le jeu tourne sur l'interpréteur (recompilateur à venir). */
+    val recompiled: Boolean = false,
 ) {
     fun button(id: String) = buttons.firstOrNull { it.id == id }
 }
@@ -78,6 +80,7 @@ object Systems {
         pad = gameBoyPad,
         defaultKeys = gameBoyKeys,
         aspect = 160f / 144f,
+        recompiled = true,
     )
     val GBC = EmuSystem(
         id = "gbc",
@@ -88,6 +91,7 @@ object Systems {
         pad = gameBoyPad,
         defaultKeys = gameBoyKeys,
         aspect = 160f / 144f,
+        recompiled = true,
     )
 
     /** Super Nintendo : bits dans l'ordre de lecture de la manette (B, Y, Select, Start, haut, bas, gauche, droite, A, X, L, R). */

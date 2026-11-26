@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
 /** Traduction d'avance d'un jeu (à l'import, ou après un changement de système). */
 private suspend fun precompile(game: Game): String = withContext(Dispatchers.Default) {
     val system = game.system ?: return@withContext "système inconnu"
+    if (!system.recompiled) return@withContext "${system.name} : interprété (recompilateur à venir)"
     val h = Native.open(system.id, game.rom.absolutePath, game.dir.absolutePath, true)
     if (h == 0L) return@withContext "erreur : ${Native.lastError()}"
     val n = Native.precompile(h)
