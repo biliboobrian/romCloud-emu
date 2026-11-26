@@ -101,6 +101,9 @@ pub struct Bus {
     pub eram_dirty: bool,
     pub wram: Vec<u8>,
     pub wram_bank: usize,
+    /// Adresses 0x8000-0xFFFF qui portent du code traduit ; une écriture dessus l'invalide.
+    pub code_map: Vec<u8>,
+    pub code_dirty: bool,
     pub hram: [u8; 127],
     pub ie: u8,
     pub iflag: u8,
@@ -117,6 +120,12 @@ pub struct Bus {
     /// Octets envoyés par le port série (sortie des programmes de test).
     pub serial_out: Vec<u8>,
     pub hdma: Hdma,
+}
+
+/// Case du repère de code d'une adresse de 0x8000-0xFFFF (la copie 0xE000-0xFDFF ramenée à 0xC000).
+pub fn code_index(addr: u16) -> usize {
+    let a = if (0xE000..=0xFDFF).contains(&addr) { addr - 0x2000 } else { addr };
+    a as usize - 0x8000
 }
 
 impl Bus {
@@ -148,6 +157,8 @@ impl Bus {
             eram_dirty: false,
             wram: vec![0; 0x8000],
             wram_bank: 1,
+            code_map: vec![0; 0x8000],
+            code_dirty: false,
             hram: [0; 127],
             ie: 0,
             iflag: 0xE1,
@@ -258,8 +269,26 @@ impl Bus {
         }
     }
 
-    /// Écriture ; vrai si la banque de mémoire morte visible a pu changer (le code traduit s'arrête).
+    /// Écriture ; vrai si le code traduit doit s'arrêter : banque de mémoire morte changée, ou code
+    /// traduit depuis la mémoire vive réécrit.
     pub fn write(&mut self, addr: u16, v: u8) -> bool {
+        let stop = self.write_inner(addr, v);
+        if addr >= 0x8000 && self.code_map[code_index(addr)] != 0 {
+            self.code_dirty = true;
+            return true;
+        }
+        stop
+    }
+
+    /// Octet de code pour le recompilateur (mémoire vive, cartouche), sans effet ; 0xFF sur les registres.
+    pub fn code_byte(&mut self, addr: u16) -> u8 {
+        match addr {
+            0xFF00..=0xFF7F | 0xFFFF => 0xFF,
+            _ => self.read(addr),
+        }
+    }
+
+    fn write_inner(&mut self, addr: u16, v: u8) -> bool {
         match addr {
             0x0000..=0x7FFF => {
                 self.write_mbc(addr, v);
@@ -279,7 +308,7 @@ impl Bus {
             }
             0xC000..=0xCFFF => self.wram[addr as usize - 0xC000] = v,
             0xD000..=0xDFFF => self.wram[self.wram_bank * 0x1000 + addr as usize - 0xD000] = v,
-            0xE000..=0xFDFF => return self.write(addr - 0x2000, v),
+            0xE000..=0xFDFF => return self.write_inner(addr - 0x2000, v),
             0xFE00..=0xFE9F => self.ppu.oam[addr as usize - 0xFE00] = v,
             0xFEA0..=0xFEFF => {}
             0xFF00..=0xFF7F => self.write_io(addr, v),

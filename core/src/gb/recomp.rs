@@ -29,11 +29,13 @@ pub struct Built {
     pub func: Function,
     pub successors: Vec<u16>,
     pub instructions: usize,
+    /// Fin du code lu (adresse qui suit la dernière instruction).
+    pub end: u32,
 }
 
-/// Traduit le bloc qui commence en `start`. `code` lit les octets de la cartouche (banque du bloc) ;
-/// `end` : fin de la zone (0x4000 ou 0x8000), jamais franchie par un bloc.
-pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, end: u16) -> Option<Built> {
+/// Traduit le bloc qui commence en `start`. `code` lit les octets du programme (banque du bloc) ;
+/// `end` : fin de la zone, jamais franchie par un bloc ; `limit` : instructions au plus.
+pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, end: u16, limit: usize) -> Option<Built> {
     let call_conv = isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(I64));
@@ -66,17 +68,18 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, end: u16
     e.load_state();
 
     let mut pc = start;
+    let mut code_end = start as u32;
     let mut count = 0;
     let mut open = true;
     while open {
-        if count >= MAX_INSTRUCTIONS || pc >= end {
+        if count >= limit || pc >= end {
             e.successors.push(pc);
             e.exit_const(pc, e.cycles);
             break;
         }
         let op = code(pc);
         let len = decode::len(op);
-        if pc as u32 + len as u32 > end as u32 {
+        if count > 0 && pc as u32 + len as u32 > end as u32 {
             e.successors.push(pc);
             e.exit_const(pc, e.cycles);
             break;
@@ -84,6 +87,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, end: u16
         let imm8 = if len >= 2 { code(pc.wrapping_add(1)) } else { 0 };
         let imm16 = if len == 3 { imm8 as u16 | ((code(pc.wrapping_add(2)) as u16) << 8) } else { 0 };
         let next = pc.wrapping_add(len);
+        code_end = code_end.max(pc as u32 + len as u32);
         let (base, taken) = decode::cycles(op, imm8);
         count += 1;
         match decode::kind(op) {
@@ -192,7 +196,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, end: u16
     let Emitter { mut b, successors, .. } = e;
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
-    Some(Built { func, successors, instructions: count })
+    Some(Built { func, successors, instructions: count, end: code_end })
 }
 
 struct Emitter<'a> {

@@ -1,5 +1,6 @@
-//! Game Boy et Game Boy Color. Le code de la cartouche est recompilé par blocs (recomp.rs) ; le code placé
-//! en mémoire vive, et les instructions qui suivent EI, passent par l'interpréteur (cpu.rs).
+//! Game Boy et Game Boy Color. Tout le code est recompilé par blocs (recomp.rs) : celui de la cartouche
+//! (gardé dans le cache du jeu) comme celui placé en mémoire vive (oublié dès qu'il est réécrit).
+//! L'interpréteur (cpu.rs) ne sert qu'aux essais (`verify`, `--interp` de l'outil en ligne de commande).
 pub mod apu;
 pub mod bus;
 pub mod cpu;
@@ -31,7 +32,13 @@ pub struct Gb {
     pub blocks_run: u64,
     pub interpreted: u64,
     verify_log: Vec<String>,
+    /// Blocs traduits depuis la mémoire vive.
+    ram_blocks: Vec<u32>,
 }
+
+/// Clés : blocs de la mémoire vive, et instruction seule qui suit EI.
+const RAM_KEY: u32 = 0x8000_0000;
+const AFTER_EI_KEY: u32 = 0x4000_0000;
 
 extern "C" fn h_read(gb: *mut Gb, addr: u32) -> u32 {
     // SAFETY : appelé par le code recompilé avec l'adresse de la machine qui l'exécute.
@@ -69,6 +76,7 @@ impl Gb {
             blocks_run: 0,
             interpreted: 0,
             verify_log: Vec::new(),
+            ram_blocks: Vec::new(),
         });
         gb.cpu.helpers[recomp::HELPER_READ] = h_read as *const () as usize;
         gb.cpu.helpers[recomp::HELPER_WRITE] = h_write as *const () as usize;
@@ -116,29 +124,86 @@ impl Gb {
             self.cpu.pc = 0x40 + 8 * bit;
             return 20;
         }
+        if self.jit.is_none() {
+            // Essais seulement (`--interp`) : l'interpréteur de référence.
+            return self.step_reference();
+        }
         if self.cpu.ime_pending == 1 {
-            // EI : l'instruction suivante, puis les interruptions permises (sauf si c'est DI).
+            // EI : l'instruction suivante (bloc d'une instruction), puis les interruptions permises (sauf
+            // si c'est DI).
+            self.cpu.ime_pending = 0;
+            let di = self.bus.code_byte(self.cpu.pc) == 0xF3;
+            let c = self.run_block(true);
+            if !di {
+                self.cpu.ime = 1;
+            }
+            return c;
+        }
+        self.run_block(false)
+    }
+
+    /// Interpréteur de référence, pour les essais (avec la règle d'EI).
+    fn step_reference(&mut self) -> u32 {
+        self.interpreted += 1;
+        if self.cpu.ime_pending == 1 {
             self.cpu.ime_pending = 0;
             let di = self.bus.read(self.cpu.pc) == 0xF3;
-            self.interpreted += 1;
             let c = self.step();
             if !di {
                 self.cpu.ime = 1;
             }
             return c;
         }
-        if self.jit.is_some() && self.cpu.pc < 0x8000 {
-            if let Some(c) = self.run_block() {
-                return c;
-            }
-        }
-        self.interpreted += 1;
         self.step()
     }
 
+    /// Banque et clé du bloc en `pc` (banque de la cartouche, ou de la mémoire vive commutée).
     fn block_key(&self, pc: u16) -> (usize, u32) {
+        if pc >= 0x8000 {
+            let bank = match pc {
+                0xA000..=0xBFFF => self.bus.mbc.ram_bank as usize,
+                0xD000..=0xDFFF => self.bus.wram_bank,
+                _ => 0,
+            };
+            return (bank, RAM_KEY | ((bank as u32) << 16) | pc as u32);
+        }
         let bank = if pc < 0x4000 { self.bus.rom_bank_low() } else { self.bus.rom_bank_high() };
         (bank, ((bank as u32) << 16) | pc as u32)
+    }
+
+    /// Traduit le bloc de la mémoire vive en `pc` (code lu tel qu'il est maintenant).
+    fn compile_ram_block(&mut self, pc: u16, key: u32, limit: usize) -> crate::jit::BlockFn {
+        let mut bytes = Vec::with_capacity(256);
+        let mut a = pc;
+        for _ in 0..(limit * 3).min(0x10000 - pc as usize) {
+            bytes.push(self.bus.code_byte(a));
+            a = a.wrapping_add(1);
+        }
+        let code = move |x: u16| bytes.get(x.wrapping_sub(pc) as usize).copied().unwrap_or(0xFF);
+        let end = if pc >= 0xFF80 { 0xFFFF } else { pc.saturating_add((limit * 3) as u16).max(pc) };
+        let jit = self.jit.as_mut().unwrap();
+        let built = recomp::build(&*jit.isa, &code, pc, end, limit).expect("bloc de la mémoire vive");
+        for x in pc as u32..built.end.max(pc as u32 + 1).min(0x10000) {
+            self.bus.code_map[bus::code_index(x as u16)] = 1;
+        }
+        self.ram_blocks.push(key);
+        match jit.compile_with(key, built.func, false) {
+            Ok(f) => f,
+            Err(e) => panic!("SM83 : bloc {pc:04X} non traduit : {e}"),
+        }
+    }
+
+    /// Blocs de la mémoire vive oubliés si leur code a été réécrit.
+    fn forget_ram_code(&mut self) {
+        if self.bus.code_dirty {
+            self.bus.code_dirty = false;
+            if let Some(jit) = self.jit.as_mut() {
+                for key in self.ram_blocks.drain(..) {
+                    jit.remove(key);
+                }
+            }
+            self.bus.code_map.fill(0);
+        }
     }
 
     /// Traduit le bloc `pc` de la banque `bank` ; rend aussi ses successeurs.
@@ -148,7 +213,7 @@ impl Gb {
         let code = move |a: u16| rom.get((base + (a as usize & 0x3FFF)) % rom.len()).copied().unwrap_or(0xFF);
         let end = if pc < 0x4000 { 0x4000 } else { 0x8000 };
         let jit = self.jit.as_mut()?;
-        let built = recomp::build(&*jit.isa, &code, pc, end)?;
+        let built = recomp::build(&*jit.isa, &code, pc, end, recomp::MAX_INSTRUCTIONS)?;
         match jit.compile(key, built.func) {
             Ok(f) => Some((f, built.successors)),
             Err(e) => {
@@ -159,25 +224,43 @@ impl Gb {
         }
     }
 
-    fn run_block(&mut self) -> Option<u32> {
+    /// Un bloc traduit (`single` : une seule instruction, celle qui suit EI) ; rend ses cycles.
+    fn run_block(&mut self, single: bool) -> u32 {
+        self.forget_ram_code();
         let pc = self.cpu.pc;
         let (bank, key) = self.block_key(pc);
-        let jit = self.jit.as_ref()?;
+        let key = if single { key | AFTER_EI_KEY } else { key };
+        let limit = if single { 1 } else { recomp::MAX_INSTRUCTIONS };
+        let jit = self.jit.as_ref().unwrap();
         let f = match jit.get(key) {
             Some(f) => f,
-            None => {
-                if jit.refused.contains_key(&key) {
-                    return None;
+            None if pc >= 0x8000 => self.compile_ram_block(pc, key, limit),
+            None if single => {
+                let rom = self.bus.rom.clone();
+                let base = bank * 0x4000;
+                let code = move |a: u16| rom.get((base + (a as usize & 0x3FFF)) % rom.len()).copied().unwrap_or(0xFF);
+                let end = if pc < 0x4000 { 0x4000 } else { 0x8000 };
+                let jit = self.jit.as_mut().unwrap();
+                let built = recomp::build(&*jit.isa, &code, pc, end, 1).expect("bloc d'une instruction");
+                match jit.compile(key, built.func) {
+                    Ok(f) => f,
+                    Err(e) => panic!("SM83 : bloc {pc:04X} non traduit : {e}"),
                 }
-                self.compile_block(bank, pc, key)?.0
             }
+            None => match self.compile_block(bank, pc, key) {
+                Some((f, _)) => f,
+                None => panic!("SM83 : bloc {key:08X} non traduit"),
+            },
         };
         self.blocks_run += 1;
-        if self.verify {
-            return Some(self.run_verified(f));
-        }
-        // SAFETY : bloc traduit pour cette machine ; il ne touche qu'au processeur et au bus.
-        Some(unsafe { f(self as *mut Gb as *mut u8) })
+        let c = if self.verify {
+            self.run_verified(f)
+        } else {
+            // SAFETY : bloc traduit pour cette machine ; il ne touche qu'au processeur et au bus.
+            unsafe { f(self as *mut Gb as *mut u8) }
+        };
+        self.forget_ram_code();
+        c
     }
 
     /// Essais : le bloc, puis l'interpréteur depuis le même état ; différences notées.
