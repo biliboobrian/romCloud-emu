@@ -642,7 +642,7 @@ impl GpuRdp {
             self.st_maxlist = self.st_maxlist.max(*counts.iter().max().unwrap_or(&0) as u64);
             // Paramètres de la suite, alignés sur 256 octets (décalage dynamique).
             let mut v = [0u32; 64];
-            v[..16].copy_from_slice(&[coff, width * k, (bpp == 4) as u32, zoff, k, width, ROWS, rw, 0, 0, 0, 0, 0, rx0, ry0, base as u32]);
+            v[..16].copy_from_slice(&[coff, width * k, (bpp == 4) as u32, zoff, k, width, ROWS, rw, rh, 0, 0, 0, 0, rx0, ry0, base as u32]);
             params.extend_from_slice(&v);
             dispatch.push((rw, rh, *key));
         }
@@ -680,7 +680,7 @@ impl GpuRdp {
                 for (i, (rw, rh, _)) in dispatch.iter().enumerate() {
                     pass.set_pipeline(&pipes[i]);
                     pass.set_bind_group(0, &bg, &[(i * 256) as u32]);
-                    pass.dispatch_workgroups(*rw * k, *rh * k, 1);
+                    pass.dispatch_workgroups(*rw * k, (*rh * k * 8).div_ceil(16), 1);
                 }
             }
             self.queue.submit([enc.finish()]);

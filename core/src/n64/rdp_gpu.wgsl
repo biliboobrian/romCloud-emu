@@ -73,8 +73,8 @@ struct Params {
 @group(0) @binding(7) var<storage, read_write> io: array<u32>;
 
 // Paramètres : 0 couleur (début), 1 pixels par ligne (fins), 2 couleur sur 32 bits, 3 profondeur (début
-// ou NONE), 4 facteur k, 5 largeur native, 6 lignes natives, 7 tuiles par ligne, 8-9 taille de sortie,
-// 10-11 ligne et colonne de départ (affichage).
+// ou NONE), 4 facteur k, 5 largeur native, 6 lignes natives, 7 tuiles par ligne, 8 lignes de tuiles
+// (dessin) ou 8-9 taille de sortie (affichage), 10-11 ligne et colonne de départ (affichage).
 fn par(i: u32) -> u32 {
     return P.v[i / 4u][i % 4u];
 }
@@ -653,18 +653,23 @@ fn mark(i: u32) {
 
 // Une suite de primitives du même programme : groupes sur le rectangle de tuiles de la suite (origine
 // en tuiles : paramètres 13 et 14, largeur : 7) ; listes des tuiles à partir du mot 15 de `bins`.
-@compute @workgroup_size(8, 8)
+@compute @workgroup_size(8, 16)
 fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
-    // Un fil par pixel fin : une tuile de 8 × 8 pixels natifs fait k × k groupes de 8 × 8 pixels fins
-    // (des fils voisins touchent des pixels voisins : accès groupés à la mémoire).
+    // Un fil par pixel fin, groupes de 8 × 16 pixels fins (des fils voisins touchent des pixels voisins :
+    // accès groupés à la mémoire ; plus rapide que 8 × 8 sur l'Adreno 650, 16 de large bien plus lent).
+    // Tuile (8 × 8 pixels natifs) de chaque fil : un groupe en couvre deux en hauteur quand k = 1.
     let k = par(4u);
     let x = (wg.x + par(13u) * k) * 8u + l.x;
-    let y = (wg.y + par(14u) * k) * 8u + l.y;
+    let y = wg.y * 16u + l.y + par(14u) * k * 8u;
     let stride = par(1u);
     if x >= par(5u) * k || y >= par(6u) * k {
         return;
     }
-    let tile = par(15u) + (wg.y / k) * par(7u) + wg.x / k;
+    let tr = y / (8u * k) - par(14u);
+    if tr >= par(8u) {
+        return;
+    }
+    let tile = par(15u) + tr * par(7u) + wg.x / k;
     let start = bins[tile];
     let end = bins[tile + 1u];
     if start == end {
