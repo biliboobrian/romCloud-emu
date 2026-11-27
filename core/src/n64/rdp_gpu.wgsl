@@ -571,7 +571,13 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         let ym = pf(p, 5u);
         let yl = pf(p, 6u);
         let y_top = pf(p, 7u);
-        let yc = (f32(y) + 0.5) / kf;
+        // k puissance de deux : multiplier par 1/k donne exactement la division (bien plus rapide).
+        let pow2 = (k & (k - 1)) == 0;
+        let ik = 1.0 / kf;
+        var yc = (f32(y) + 0.5) * ik;
+        if !pow2 {
+            yc = (f32(y) + 0.5) / kf;
+        }
         if yc < yh || yc >= yl {
             return;
         }
@@ -595,8 +601,14 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
             return;
         }
         ld();
-        let dy = f32(y) / kf - y_top;
-        let dx = f32(x) / kf - (xh + dxhdy * dy);
+        var fy = f32(y) * ik;
+        var fx = f32(x) * ik;
+        if !pow2 {
+            fy = f32(y) / kf;
+            fx = f32(x) / kf;
+        }
+        let dy = fy - y_top;
+        let dx = fx - (xh + dxhdy * dy);
         var z = 0u;
         if (flags & 4u) != 0u {
             z = min(u32(max(attr(p, 7u, dx, dy) * 8.0, 0.0)), 0x3FFFFu);
