@@ -10,6 +10,54 @@ const PW: u32 = 48u;
 const SW: u32 = 180u;
 const TILE_BASE: u32 = 44u;
 const NONE: u32 = 0xFFFFFFFFu;
+// Programme spécialisé : réglages fixés à sa création (le pilote retire tout le code qui ne les concerne
+// pas ; un programme qui sait tout faire occupait trop de registres sur les processeurs graphiques
+// mobiles). Sélecteurs du combineur (deux cycles), modes (bits 0-31 et 32-55), genres de texels des
+// tuiles t et t + 1, genre de primitive (0 triangle, 1 rectangle texturé, 2 remplissage) et ses drapeaux
+// (1 couleur, 2 texture, 4 profondeur).
+override CC0: u32 = 0u;
+override CC1: u32 = 0u;
+override CC2: u32 = 0u;
+override CC3: u32 = 0u;
+override CC4: u32 = 0u;
+override CC5: u32 = 0u;
+override CC6: u32 = 0u;
+override CC7: u32 = 0u;
+override CC8: u32 = 0u;
+override CC9: u32 = 0u;
+override CC10: u32 = 0u;
+override CC11: u32 = 0u;
+override CC12: u32 = 0u;
+override CC13: u32 = 0u;
+override CC14: u32 = 0u;
+override CC15: u32 = 0u;
+override MLO: u32 = 0u;
+override MHI: u32 = 0u;
+override KIND0: u32 = 0u;
+override KIND1: u32 = 0u;
+override PKIND: u32 = 0u;
+override PFLAGS: u32 = 0u;
+
+fn cc(i: u32) -> u32 {
+    switch i {
+        case 0u: { return CC0; }
+        case 1u: { return CC1; }
+        case 2u: { return CC2; }
+        case 3u: { return CC3; }
+        case 4u: { return CC4; }
+        case 5u: { return CC5; }
+        case 6u: { return CC6; }
+        case 7u: { return CC7; }
+        case 8u: { return CC8; }
+        case 9u: { return CC9; }
+        case 10u: { return CC10; }
+        case 11u: { return CC11; }
+        case 12u: { return CC12; }
+        case 13u: { return CC13; }
+        case 14u: { return CC14; }
+        default: { return CC15; }
+    }
+}
 
 struct Params {
     v: array<vec4<u32>, 4>,
@@ -39,8 +87,8 @@ fn si(s: u32, i: u32) -> i32 { return bitcast<i32>(states[s * SW + i]); }
 fn tf(s: u32, tile: u32, f: u32) -> u32 { return states[s * SW + TILE_BASE + tile * 17u + f]; }
 
 // Modes : bas (bits 0-31) et haut (bits 32-55).
-fn mlo(s: u32) -> u32 { return su(s, 16u); }
-fn mhi(s: u32) -> u32 { return su(s, 17u); }
+fn mlo(s: u32) -> u32 { return MLO; }
+fn mhi(s: u32) -> u32 { return MHI; }
 fn cycle_type(s: u32) -> u32 { return (mhi(s) >> 20u) & 3u; }
 
 // --- TMEM ---
@@ -84,26 +132,6 @@ const K_IA8: u32 = 5u;
 const K_IA16: u32 = 6u;
 const K_I4: u32 = 7u;
 const K_I8: u32 = 8u;
-
-fn texel_kind(s: u32, tile: u32) -> u32 {
-    let format = tf(s, tile, 0u);
-    let size = tf(s, tile, 1u);
-    let tlut_on = ((mhi(s) >> 15u) & 1u) != 0u;
-    if format == 0u && size == 2u { return K_RGBA16; }
-    if format == 0u && size == 3u { return K_RGBA32; }
-    if format == 2u && size == 0u { return K_CI4; }
-    if size == 0u && tlut_on { return K_CI4; }
-    if format == 2u && size == 1u { return K_CI8; }
-    if format == 3u && size == 0u { return K_IA4; }
-    if format == 3u && size == 1u { return K_IA8; }
-    if format == 3u && size == 2u { return K_IA16; }
-    if format == 4u && size == 0u { return K_I4; }
-    if (format == 4u && size == 1u) || format == 2u {
-        return select(K_I8, K_CI8, tlut_on);
-    }
-    if size == 1u { return K_I8; }
-    return K_RGBA16;
-}
 
 fn texel(s: u32, kind: u32, base: u32, line: u32, pal: u32, x: u32, t: u32) -> vec4<i32> {
     // Lignes impaires rangées avec leurs mots de 32 bits échangés.
@@ -176,8 +204,7 @@ fn tshift(v: i32, sh: u32) -> i32 {
     return v << (16u - sh);
 }
 
-fn tex_sample(s: u32, tile: u32, s_in: i32, t_in: i32) -> vec4<i32> {
-    let kind = texel_kind(s, tile);
+fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
     let ss = tshift(s_in, tf(s, tile, 12u)) - (i32(tf(s, tile, 13u)) << 3u);
     let tt = tshift(t_in, tf(s, tile, 8u)) - (i32(tf(s, tile, 14u)) << 3u);
     let si_ = ss >> 5u;
@@ -246,14 +273,14 @@ fn alpha_in(s: u32, i: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i32>
 
 fn combine(s: u32, cycle: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>) -> vec4<i32> {
     let o = cycle * 8u;
-    let sa_r = su(s, o);
-    let sb_r = su(s, o + 1u);
-    let mul_r = su(s, o + 2u);
-    let add_r = su(s, o + 3u);
-    let sa_a = su(s, o + 4u);
-    let sb_a = su(s, o + 5u);
-    let mul_a = su(s, o + 6u);
-    let add_a = su(s, o + 7u);
+    let sa_r = cc(o);
+    let sb_r = cc(o + 1u);
+    let mul_r = cc(o + 2u);
+    let add_r = cc(o + 3u);
+    let sa_a = cc(o + 4u);
+    let sb_a = cc(o + 5u);
+    let mul_a = cc(o + 6u);
+    let add_a = cc(o + 7u);
     var a = vec4<i32>(0);
     if sa_r == 6u {
         a = vec4<i32>(255);
@@ -460,12 +487,12 @@ fn tex_use(s: u32) -> vec2<bool> {
     var t1 = false;
     for (var c = 0u; c < n; c++) {
         for (var k = 0u; k < 4u; k++) {
-            let v = su(s, c * 8u + k);
+            let v = cc(c * 8u + k);
             t0 = t0 || v == 1u || (k == 2u && v == 8u);
             t1 = t1 || v == 2u || (k == 2u && v == 9u);
         }
         for (var k = 4u; k < 8u; k++) {
-            let v = su(s, c * 8u + k);
+            let v = cc(c * 8u + k);
             t0 = t0 || v == 1u;
             t1 = t1 || v == 2u;
         }
@@ -496,8 +523,9 @@ fn step_tex(d: i32, n: i32, k: i32) -> i32 {
 
 // Une primitive appliquée au pixel (x, y) de la surface.
 fn prim(p: u32, x: i32, y: i32, k: i32) {
-    let kind = pu(p, 0u);
-    let flags = pu(p, 1u);
+    let kind = PKIND;
+    // Drapeaux du programme (couleur, texture, profondeur) ; côté gauche et tuile de la primitive.
+    let flags = (pu(p, 1u) & ~7u) | PFLAGS;
     let s = pu(p, 2u);
     snap = pu(p, 3u);
     if !in_scissor(s, x, y, k) {
@@ -552,10 +580,10 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
             let tile = (flags >> 8u) & 7u;
             let use_t = tex_use(s);
             if use_t.x {
-                t0 = tex_sample(s, tile, i32(ts), i32(tt));
+                t0 = tex_sample(s, tile, KIND0, i32(ts), i32(tt));
             }
             if use_t.y {
-                t1 = tex_sample(s, (tile + 1u) & 7u, i32(ts), i32(tt));
+                t1 = tex_sample(s, (tile + 1u) & 7u, KIND1, i32(ts), i32(tt));
             }
         }
         var z = 0u;
@@ -604,7 +632,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         tt = t0_ + step_tex(dtdy, dx, k);
     }
     let tile = (flags >> 8u) & 7u;
-    let tex0 = tex_sample(s, tile, ts, tt);
+    let tex0 = tex_sample(s, tile, KIND0, ts, tt);
     if cycle_type(s) == 2u {
         if (mlo(s) & 1u) != 0u && tex0.w == 0 {
             return;
@@ -614,7 +642,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     }
     var tex1 = vec4<i32>(0);
     if tex_use(s).y {
-        tex1 = tex_sample(s, (tile + 1u) & 7u, ts, tt);
+        tex1 = tex_sample(s, (tile + 1u) & 7u, KIND1, ts, tt);
     }
     shade_pixel(s, vec4<i32>(0), tex0, tex1, su(s, 18u) << 3u);
 }
@@ -623,14 +651,17 @@ fn mark(i: u32) {
     atomicOr(&touched[i >> 5u], 1u << (i & 31u));
 }
 
+// Une suite de primitives du même programme : groupes sur le rectangle de tuiles de la suite (origine
+// en tuiles : paramètres 13 et 14, largeur : 7) ; listes des tuiles à partir du mot 15 de `bins`.
 @compute @workgroup_size(8, 8)
-fn raster(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
+    let g = vec2<u32>((wg.x + par(13u)) * 8u + l.x, (wg.y + par(14u)) * 8u + l.y);
     let w = par(5u);
     let rows = par(6u);
     if g.x >= w || g.y >= rows {
         return;
     }
-    let tile = wg.y * par(7u) + wg.x;
+    let tile = par(15u) + wg.y * par(7u) + wg.x;
     let start = bins[tile];
     let end = bins[tile + 1u];
     if start == end {
@@ -669,8 +700,9 @@ fn raster(@builtin(global_invocation_id) g: vec3<u32>, @builtin(workgroup_id) wg
     }
 }
 
-// Image native tirée de la haute résolution : pour chaque pixel natif dont un des k × k pixels a été
-// dessiné, la valeur du premier et un drapeau ; les bits « dessiné » sont effacés.
+// Image native tirée de la haute résolution, lignes [paramètre 10, + paramètre 6) : pour chaque pixel
+// natif dont un des k × k pixels a été dessiné, la valeur du premier et un drapeau (16 bits : valeur et
+// drapeau (bit 16) dans un mot ; 32 bits : deux mots) ; les bits « dessiné » sont effacés.
 @compute @workgroup_size(64)
 fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     let w = par(5u);
@@ -679,7 +711,7 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
         return;
     }
     let nx = i % w;
-    let ny = i / w;
+    let ny = par(10u) + i / w;
     let k = par(4u);
     let stride = par(1u);
     let off = par(0u);
@@ -694,8 +726,13 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
             }
         }
     }
-    io[2u * i] = arena[off + ny * k * stride + nx * k];
-    io[2u * i + 1u] = select(0u, 1u, hit);
+    let v = arena[off + ny * k * stride + nx * k];
+    if bpp32() {
+        io[2u * i] = v;
+        io[2u * i + 1u] = select(0u, 1u, hit);
+    } else {
+        io[i] = (v & 0xFFFFu) | select(0u, 0x10000u, hit);
+    }
 }
 
 // Pixels natifs changés par le processeur reportés en haute résolution (blocs k × k).

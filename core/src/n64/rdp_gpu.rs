@@ -17,6 +17,22 @@ const NONE: u32 = 0xFFFF_FFFF;
 /// Lignes natives couvertes par une image.
 const ROWS: u32 = 480;
 
+/// Image relue : adresse, premier pixel natif, nombre, octets par pixel, début dans les données lues.
+struct Resolved {
+    addr: u32,
+    first: usize,
+    n: usize,
+    bpp: u32,
+    at: usize,
+}
+
+/// Recopie lancée sans attendre : tampon de lecture et images, prête quand le processeur graphique a fini.
+struct Pending {
+    buf: wgpu::Buffer,
+    items: Vec<Resolved>,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 struct GImg {
     /// Début dans l'arène (en pixels), largeur native, octets par pixel.
     off: u32,
@@ -26,13 +42,18 @@ struct GImg {
     shadow: Vec<u8>,
     /// Dessinée depuis la dernière recopie en RDRAM.
     dirty: bool,
+    /// Lignes natives dessinées depuis [début, fin) : seules relues.
+    rows: (u32, u32),
 }
 
 pub struct GpuRdp {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
-    raster: wgpu::ComputePipeline,
+    module: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    /// Programmes de dessin spécialisés, par réglages (voir `variant_key`).
+    variants: HashMap<[u32; 22], wgpu::ComputePipeline>,
     resolve: wgpu::ComputePipeline,
     upload: wgpu::ComputePipeline,
     present: wgpu::ComputePipeline,
@@ -60,7 +81,38 @@ pub struct GpuRdp {
     st_entries: u64,
     st_tiles: u64,
     st_maxlist: u64,
+    st_runs: u64,
+    /// Tampons gardés : primitives, états, TMEM, listes, paramètres ; et leur groupe de liaisons.
+    pool: [Option<(wgpu::Buffer, u64)>; 5],
+    pool_bg: Option<wgpu::BindGroup>,
+    /// Cache des programmes compilés, son fichier, et s'il a des programmes nouveaux à écrire.
+    pcache: Option<wgpu::PipelineCache>,
+    cache_path: Option<std::path::PathBuf>,
+    cache_new: bool,
+    readback: std::cell::RefCell<(wgpu::Buffer, u64)>,
+    pending: std::collections::VecDeque<Pending>,
+    /// Image demandée à la trame précédente (tampon de lecture, envoi, taille).
+    shown: Option<(wgpu::Buffer, wgpu::SubmissionIndex, u32, u32)>,
+    t_compile: std::time::Duration,
     t_copy: std::cell::Cell<std::time::Duration>,
+}
+
+/// Ligne de mesure : journal d'Android (étiquette romcloud-emu), sortie d'erreur ailleurs.
+fn log_line(s: &str) {
+    #[cfg(target_os = "android")]
+    {
+        #[link(name = "log")]
+        extern "C" {
+            fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+        }
+        let tag = std::ffi::CString::new("romcloud-emu").unwrap();
+        if let Ok(text) = std::ffi::CString::new(s) {
+            // SAFETY : chaînes terminées par un zéro, valables pendant l'appel.
+            unsafe { __android_log_write(4, tag.as_ptr(), text.as_ptr()) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{s}");
 }
 
 fn u32s(b: &[u8]) -> u32 {
@@ -72,7 +124,8 @@ fn u32s(b: &[u8]) -> u32 {
 
 impl GpuRdp {
     /// Processeur graphique et nuanceurs ; None (avec la raison) si l'appareil n'en a pas d'utilisable.
-    pub fn new(k: u32) -> Result<GpuRdp, String> {
+    /// `dir` : dossier du jeu, où les programmes compilés sont gardés d'une partie à l'autre.
+    pub fn new(k: u32, dir: Option<&std::path::Path>) -> Result<GpuRdp, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
         let instance = wgpu::Instance::new(desc);
@@ -85,12 +138,26 @@ impl GpuRdp {
         .map_err(|e| format!("aucun processeur graphique : {e}"))?;
         let info = adapter.get_info();
         let limits = adapter.limits();
+        // Programmes compilés gardés sur disque (Vulkan) : leur création coûte ~130 ms chacun sur le
+        // téléphone la première fois.
+        let cache_ok = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rdp"),
             required_limits: limits.clone(),
+            required_features: if cache_ok { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() },
             ..Default::default()
         }))
         .map_err(|e| format!("processeur graphique refusé : {e}"))?;
+        let cache_path = match (cache_ok, dir, wgpu::util::pipeline_cache_key(&info)) {
+            (true, Some(d), Some(key)) => Some(d.join(key)),
+            _ => None,
+        };
+        let pcache = cache_path.as_ref().map(|p| {
+            let data = std::fs::read(p).ok();
+            // SAFETY : données écrites par `get_data` d'un cache précédent (ou rien) ; repli sur un cache
+            // vide si elles ne conviennent pas.
+            unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("rdp"), data: data.as_deref(), fallback: true }) }
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rdp"),
             source: wgpu::ShaderSource::Wgsl(include_str!("rdp_gpu.wgsl").into()),
@@ -98,7 +165,8 @@ impl GpuRdp {
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            // Paramètres (binding 6) : un tampon pour toutes les suites, lu à un décalage pour chacune.
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: binding == 6, min_binding_size: if binding == 6 { wgpu::BufferSize::new(64) } else { None } },
             count: None,
         };
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
@@ -118,17 +186,21 @@ impl GpuRdp {
                 cache: None,
             })
         };
-        let (raster, resolve, upload, present) = (pipe("raster"), pipe("resolve"), pipe("upload"), pipe("present"));
+        let (resolve, upload, present) = (pipe("resolve"), pipe("upload"), pipe("present"));
         // Arène des images : autant que le processeur graphique le permet (256 Mo au plus).
         let max = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size).min(256 << 20);
         let arena_px = (max / 4) as u32 & !31;
         let arena = device.create_buffer(&wgpu::BufferDescriptor { label: Some("arène"), size: arena_px as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        // Lecture : créée en premier, 8 Mo (agrandie au besoin).
+        let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: 8 << 20, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let touched = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dessinés"), size: (arena_px as u64 / 32) * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Ok(GpuRdp {
             device,
             queue,
             layout,
-            raster,
+            module,
+            pipeline_layout: pl,
+            variants: HashMap::new(),
             resolve,
             upload,
             present,
@@ -153,8 +225,31 @@ impl GpuRdp {
             st_entries: 0,
             st_tiles: 0,
             st_maxlist: 0,
+            st_runs: 0,
+            pool: Default::default(),
+            pool_bg: None,
+            pcache,
+            cache_path,
+            cache_new: false,
+            readback: std::cell::RefCell::new((readback, 8 << 20)),
+            pending: std::collections::VecDeque::new(),
+            shown: None,
+            t_compile: Default::default(),
             t_copy: Default::default(),
         })
+    }
+
+    /// Programmes compilés nouveaux écrits dans le dossier du jeu.
+    pub fn save_cache(&mut self) {
+        if !self.cache_new {
+            return;
+        }
+        if let (Some(c), Some(p)) = (&self.pcache, &self.cache_path) {
+            if let Some(data) = c.get_data() {
+                let _ = std::fs::write(p, data);
+            }
+        }
+        self.cache_new = false;
     }
 
     /// Résolution interne changée : les images sont refaites (reprises de la RDRAM).
@@ -179,12 +274,103 @@ impl GpuRdp {
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.layout,
-            entries: &[e(0, bufs[0]), e(1, bufs[1]), e(2, bufs[2]), e(3, bufs[3]), e(4, &self.arena), e(5, &self.touched), e(6, params), e(7, io)],
+            entries: &[
+                e(0, bufs[0]),
+                e(1, bufs[1]),
+                e(2, bufs[2]),
+                e(3, bufs[3]),
+                e(4, &self.arena),
+                e(5, &self.touched),
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: wgpu::BufferSize::new(64) }) },
+                e(7, io),
+            ],
         })
     }
 
+    /// Réglages qui choisissent le programme de dessin d'une primitive : sélecteurs du combineur, modes,
+    /// genres de texels des tuiles t et t + 1 (si texturée), genre et drapeaux de la primitive.
+    fn variant_key(prim: &[u32], state: &[u32]) -> [u32; 22] {
+        let mut k = [0u32; 22];
+        k[..16].copy_from_slice(&state[..16]);
+        k[16] = state[16];
+        k[17] = state[17];
+        let pkind = prim[0];
+        let flags = prim[1] & 7;
+        let textured = pkind == 1 || (pkind == 0 && flags & 2 != 0);
+        if textured {
+            let tile = ((prim[1] >> 8) & 7) as usize;
+            let tlut_on = (state[17] >> 15) & 1 != 0;
+            let kind = |t: usize| -> u32 {
+                let f = &state[44 + t * 17..];
+                match (f[0], f[1]) {
+                    (0, 2) => 0,
+                    (0, 3) => 1,
+                    (2, 0) => 2,
+                    (_, 0) if tlut_on => 2,
+                    (2, 1) => 3,
+                    (3, 0) => 4,
+                    (3, 1) => 5,
+                    (3, 2) => 6,
+                    (4, 0) => 7,
+                    (4, 1) | (2, _) => {
+                        if tlut_on {
+                            3
+                        } else {
+                            8
+                        }
+                    }
+                    (_, 1) => 8,
+                    _ => 0,
+                }
+            };
+            k[18] = kind(tile);
+            k[19] = kind((tile + 1) & 7);
+        }
+        k[20] = pkind;
+        k[21] = flags;
+        k
+    }
+
+    /// Données écrites dans le tampon gardé `i` (recréé plus grand s'il le faut : vrai alors).
+    fn pool_write(&mut self, i: usize, data: &[u32], usage: wgpu::BufferUsages) -> bool {
+        let bytes = (data.len().max(1) * 4) as u64;
+        let mut grown = false;
+        if self.pool[i].as_ref().is_none_or(|(_, cap)| *cap < bytes) {
+            let cap = bytes.next_power_of_two().max(4096);
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: cap, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            self.pool[i] = Some((b, cap));
+            grown = true;
+        }
+        if !data.is_empty() {
+            self.queue.write_buffer(&self.pool[i].as_ref().unwrap().0, 0, bytemuck::cast_slice(data));
+        }
+        grown
+    }
+
+    /// Programme de dessin pour ces réglages (créé à la première fois).
+    fn variant(&mut self, key: &[u32; 22]) -> wgpu::ComputePipeline {
+        if let Some(p) = self.variants.get(key) {
+            return p.clone();
+        }
+        let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
+        let consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
+        let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("raster"),
+            layout: Some(&self.pipeline_layout),
+            module: &self.module,
+            entry_point: Some("raster"),
+            compilation_options: wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() },
+            cache: self.pcache.as_ref(),
+        });
+        self.cache_new = true;
+        self.variants.insert(*key, p.clone());
+        p
+    }
+
     fn params(&self, v: [u32; 16]) -> wgpu::Buffer {
-        self.buf(&v, wgpu::BufferUsages::UNIFORM)
+        let mut w = [0u32; 64];
+        w[..16].copy_from_slice(&v);
+        self.buf(&w, wgpu::BufferUsages::UNIFORM)
     }
 
     /// Groupes de 64 fils pour `n` éléments, en deux dimensions (65535 groupes au plus par dimension) ;
@@ -211,7 +397,7 @@ impl GpuRdp {
         }
         let off = self.next_off;
         self.next_off += size;
-        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false });
+        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0) });
         off
     }
 
@@ -262,7 +448,7 @@ impl GpuRdp {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.upload);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
         self.queue.submit([enc.finish()]);
@@ -324,6 +510,15 @@ impl GpuRdp {
         }
         self.prims.extend_from_slice(words);
         self.boxes.push(bbox);
+        // Lignes dessinées des images du segment.
+        if let Some((c, z)) = self.seg {
+            let (y0, y1) = (bbox.1.max(0) as u32, (bbox.3.max(0) as u32).min(ROWS));
+            for a in [Some(c), z].into_iter().flatten() {
+                if let Some(i) = self.images.get_mut(&a) {
+                    i.rows = (i.rows.0.min(y0), i.rows.1.max(y1));
+                }
+            }
+        }
     }
 
     /// Segment en cours envoyé au processeur graphique.
@@ -347,10 +542,8 @@ impl GpuRdp {
         let img = &self.images[&caddr];
         let (coff, width, bpp) = (img.off, img.width, img.bpp);
         let zoff = z.and_then(|za| self.images.get(&za)).map(|i| i.off).unwrap_or(NONE);
-        // Listes des tuiles (16 × 16 pixels natifs), primitives dans l'ordre.
         let tw = width.div_ceil(TILE);
         let th = ROWS.div_ceil(TILE);
-        let mut counts = vec![0u32; (tw * th) as usize];
         let clampb = |b: &(i32, i32, i32, i32)| {
             let x0 = (b.0.max(0) as u32) / TILE;
             let y0 = (b.1.max(0) as u32) / TILE;
@@ -358,52 +551,116 @@ impl GpuRdp {
             let y1 = ((b.3.max(0) as u32).min(ROWS) + TILE - 1) / TILE;
             (x0, y0, x1.min(tw), y1.min(th))
         };
-        for b in &self.boxes {
-            let (x0, y0, x1, y1) = clampb(b);
-            for ty in y0..y1 {
-                for tx in x0..x1 {
-                    counts[(ty * tw + tx) as usize] += 1;
-                }
-            }
-        }
-        let n = (tw * th) as usize;
-        let mut bins = vec![0u32; n + 1];
-        let mut acc = (n + 1) as u32;
+        // Suites de primitives consécutives d'un même programme : (début, fin, clé).
+        let n = self.boxes.len();
+        let mut runs: Vec<(usize, usize, [u32; 22])> = Vec::new();
         for i in 0..n {
-            bins[i] = acc;
-            acc += counts[i];
-        }
-        bins[n] = acc;
-        bins.resize(acc as usize, 0);
-        self.st_prims += self.boxes.len() as u64;
-        self.st_entries += (acc as usize - (n + 1)) as u64;
-        self.st_tiles += counts.iter().filter(|&&c| c > 0).count() as u64;
-        self.st_maxlist = self.st_maxlist.max(*counts.iter().max().unwrap_or(&0) as u64);
-        let mut fill: Vec<u32> = bins[..n].to_vec();
-        for (pi, b) in self.boxes.iter().enumerate() {
-            let (x0, y0, x1, y1) = clampb(b);
-            for ty in y0..y1 {
-                for tx in x0..x1 {
-                    let t = (ty * tw + tx) as usize;
-                    bins[fill[t] as usize] = pi as u32;
-                    fill[t] += 1;
-                }
+            let pw = &self.prims[i * PW..(i + 1) * PW];
+            let si = pw[2] as usize;
+            let key = Self::variant_key(pw, &self.states[si * SW..(si + 1) * SW]);
+            match runs.last_mut() {
+                Some(r) if r.2 == key => r.1 = i + 1,
+                _ => runs.push((i, i + 1, key)),
             }
         }
+        // Pour chaque suite : rectangle de tuiles, listes des tuiles (dans un seul tampon), paramètres.
         let k = self.k;
-        let params = self.params([coff, width * k, (bpp == 4) as u32, zoff, k, width, ROWS, tw, 0, 0, 0, 0, 0, 0, 0, 0]);
-        let st = wgpu::BufferUsages::STORAGE;
-        let (pb, sb, tb, bb) = (self.buf(&self.prims, st), self.buf(&self.states, st), self.buf(&self.tmems, st), self.buf(&bins, st));
-        let iob = self.buf(&[], st);
-        let bg = self.bind([&pb, &sb, &tb, &bb, &iob], &params, &iob);
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.raster);
-            pass.set_bind_group(0, &bg, &[]);
-            pass.dispatch_workgroups(tw, th, 1);
+        let mut bins: Vec<u32> = Vec::new();
+        let mut params: Vec<u32> = Vec::new();
+        let mut dispatch: Vec<(u32, u32, [u32; 22])> = Vec::new();
+        for (a, b, key) in &runs {
+            let (mut rx0, mut ry0, mut rx1, mut ry1) = (u32::MAX, u32::MAX, 0, 0);
+            for bx in &self.boxes[*a..*b] {
+                let (x0, y0, x1, y1) = clampb(bx);
+                if x0 < x1 && y0 < y1 {
+                    rx0 = rx0.min(x0);
+                    ry0 = ry0.min(y0);
+                    rx1 = rx1.max(x1);
+                    ry1 = ry1.max(y1);
+                }
+            }
+            if rx0 >= rx1 || ry0 >= ry1 {
+                continue;
+            }
+            let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+            let nt = (rw * rh) as usize;
+            let mut counts = vec![0u32; nt];
+            for bx in &self.boxes[*a..*b] {
+                let (x0, y0, x1, y1) = clampb(bx);
+                for ty in y0..y1 {
+                    for tx in x0..x1 {
+                        counts[((ty - ry0) * rw + tx - rx0) as usize] += 1;
+                    }
+                }
+            }
+            let base = bins.len();
+            let mut acc = (base + nt + 1) as u32;
+            bins.resize(base + nt + 1, 0);
+            for (t, c) in counts.iter().enumerate() {
+                bins[base + t] = acc;
+                acc += c;
+            }
+            bins[base + nt] = acc;
+            let mut fill: Vec<u32> = bins[base..base + nt].to_vec();
+            bins.resize(acc as usize, 0);
+            for pi in *a..*b {
+                let (x0, y0, x1, y1) = clampb(&self.boxes[pi]);
+                for ty in y0..y1 {
+                    for tx in x0..x1 {
+                        let t = ((ty - ry0) * rw + tx - rx0) as usize;
+                        bins[fill[t] as usize] = pi as u32;
+                        fill[t] += 1;
+                    }
+                }
+            }
+            self.st_entries += (acc as usize - (base + nt + 1)) as u64;
+            self.st_tiles += counts.iter().filter(|&&c| c > 0).count() as u64;
+            self.st_maxlist = self.st_maxlist.max(*counts.iter().max().unwrap_or(&0) as u64);
+            // Paramètres de la suite, alignés sur 256 octets (décalage dynamique).
+            let mut v = [0u32; 64];
+            v[..16].copy_from_slice(&[coff, width * k, (bpp == 4) as u32, zoff, k, width, ROWS, rw, 0, 0, 0, 0, 0, rx0, ry0, base as u32]);
+            params.extend_from_slice(&v);
+            dispatch.push((rw, rh, *key));
         }
-        self.queue.submit([enc.finish()]);
+        self.st_prims += n as u64;
+        self.st_runs += dispatch.len() as u64;
+        if !dispatch.is_empty() {
+            let tc = std::time::Instant::now();
+            let pipes: Vec<wgpu::ComputePipeline> = dispatch.iter().map(|d| self.variant(&d.2)).collect();
+            self.t_compile += tc.elapsed();
+            // Tampons gardés d'un envoi à l'autre (agrandis au besoin) : en créer à chaque envoi coûtait
+            // cher sur le téléphone.
+            let prims = std::mem::take(&mut self.prims);
+            let states = std::mem::take(&mut self.states);
+            let tmems = std::mem::take(&mut self.tmems);
+            let mut grown = false;
+            grown |= self.pool_write(0, &prims, wgpu::BufferUsages::STORAGE);
+            grown |= self.pool_write(1, &states, wgpu::BufferUsages::STORAGE);
+            grown |= self.pool_write(2, &tmems, wgpu::BufferUsages::STORAGE);
+            grown |= self.pool_write(3, &bins, wgpu::BufferUsages::STORAGE);
+            grown |= self.pool_write(4, &params, wgpu::BufferUsages::UNIFORM);
+            self.prims = prims;
+            self.states = states;
+            self.tmems = tmems;
+            if grown || self.pool_bg.is_none() {
+                let b = |i: usize| self.pool[i].as_ref().unwrap().0.clone();
+                let (pb, sb, tb, bb, parb) = (b(0), b(1), b(2), b(3), b(4));
+                let iob = self.buf(&[], wgpu::BufferUsages::STORAGE);
+                self.pool_bg = Some(self.bind([&pb, &sb, &tb, &bb, &iob], &parb, &iob));
+            }
+            let bg = self.pool_bg.clone().unwrap();
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                pass.set_bind_group(0, &bg, &[0]);
+                for (i, (rw, rh, _)) in dispatch.iter().enumerate() {
+                    pass.set_pipeline(&pipes[i]);
+                    pass.set_bind_group(0, &bg, &[(i * 256) as u32]);
+                    pass.dispatch_workgroups(*rw, *rh, 1);
+                }
+            }
+            self.queue.submit([enc.finish()]);
+        }
         self.prims.clear();
         self.states.clear();
         self.tmems.clear();
@@ -413,10 +670,19 @@ impl GpuRdp {
     /// Lecture d'un tampon du processeur graphique (attend la fin du travail en cours).
     fn read(&self, src: &wgpu::Buffer, bytes: u64, enc: wgpu::CommandEncoder) -> Vec<u32> {
         let mut enc = enc;
-        let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        // Tampon de lecture gardé (créé au démarrage, agrandi au besoin) : en créer un à chaque lecture le
+        // plaçait, sur le téléphone, dans une mémoire que le processeur ne met pas en cache (lecture lente).
+        {
+            let mut rb = self.readback.borrow_mut();
+            if rb.1 < bytes {
+                let cap = bytes.next_power_of_two();
+                *rb = (self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: cap, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), cap);
+            }
+        }
+        let dst = self.readback.borrow().0.clone();
         enc.copy_buffer_to_buffer(src, 0, &dst, 0, bytes);
         self.queue.submit([enc.finish()]);
-        let slice = dst.slice(..);
+        let slice = dst.slice(..bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let t0 = std::time::Instant::now();
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
@@ -433,59 +699,154 @@ impl GpuRdp {
 
     /// Images dessinées recopiées en RDRAM : seuls leurs pixels dessinés (un pixel fin sur k × k).
     pub fn resolve(&mut self, rdram: &mut [u8]) {
+        self.resolve_mode(rdram, true);
+    }
+
+    /// Comme `resolve`, sans attendre : les pixels arrivent en RDRAM dès que le processeur graphique a fini
+    /// (au plus tard à la recopie suivante ou à l'image suivante du VI). Fin de liste : la console continue
+    /// pendant que le processeur graphique dessine (attendre coûtait ~4 ms par liste sur le téléphone).
+    pub fn resolve_async(&mut self, rdram: &mut [u8]) {
+        self.resolve_mode(rdram, false);
+    }
+
+    fn resolve_mode(&mut self, rdram: &mut [u8], sync: bool) {
         self.flush();
         let t0 = std::time::Instant::now();
         self.prof_n[2] += 1;
-        self.resolve_inner(rdram);
+        // Les recopies en attente passent d'abord (dans l'ordre) ; toutes si celle-ci doit être immédiate.
+        self.apply_ready(rdram, sync);
+        self.resolve_inner(rdram, sync);
         self.prof[2] += t0.elapsed();
-        if self.prof_n[2] % 500 == 0 && std::env::var_os("N64_PROF_GPU").is_some() {
-            eprintln!(
-                "primitives {} ; entrées {} ; tuiles non vides {} (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} en {:.2} s, affichages {} en {:.2} s",
-                self.st_prims, self.st_entries, self.st_tiles, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
+        if self.prof_n[2] % 500 == 0 && (cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some()) {
+            log_line(&format!(
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} en {:.2} s, affichages {} en {:.2} s",
+                self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
                 self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64()
-            );
+            ));
         }
     }
 
-    fn resolve_inner(&mut self, rdram: &mut [u8]) {
+    fn resolve_inner(&mut self, rdram: &mut [u8], sync: bool) {
         let dirty: Vec<u32> = self.images.iter().filter(|(_, i)| i.dirty).map(|(a, _)| *a).collect();
-        let mask = rdram.len() - 1;
         let k = self.k;
+        // Toutes les images dans un tampon (régions alignées sur 256 octets), puis une seule lecture.
+        let mut items: Vec<Resolved> = Vec::new();
+        let mut total = 0u64;
+        let mut work: Vec<(u32, u32, u32, u32, u32, u64, u64)> = Vec::new();
         for addr in dirty {
-            let (off, width, bpp) = {
+            let (off, width, bpp, (r0, r1)) = {
                 let i = self.images.get_mut(&addr).unwrap();
                 i.dirty = false;
-                (i.off, i.width, i.bpp)
+                let r = i.rows;
+                i.rows = (u32::MAX, 0);
+                (i.off, i.width, i.bpp, r)
             };
-            let n = (width * ROWS) as u64;
-            let (gx, gy, line) = Self::groups(n as u32);
-            let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, ROWS, 0, 0, 0, 0, 0, line, 0, 0, 0]);
-            let iob = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: n * 8, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
-            let empty = self.buf(&[], wgpu::BufferUsages::STORAGE);
-            let bg = self.bind([&empty, &empty, &empty, &empty, &empty], &params, &iob);
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            {
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                pass.set_pipeline(&self.resolve);
-                pass.set_bind_group(0, &bg, &[]);
-                pass.dispatch_workgroups(gx, gy, 1);
+            if r0 >= r1 {
+                continue;
             }
-            let out = self.read(&iob, n * 8, enc);
-            let img = self.images.get_mut(&addr).unwrap();
-            let b = bpp as usize;
-            for i in 0..n as usize {
-                if out[2 * i + 1] == 0 {
+            let n = (width * (r1 - r0)) as u64;
+            let bytes = n * 4 * if bpp == 4 { 2 } else { 1 };
+            work.push((off, width, bpp, r0, r1, total, bytes));
+            items.push(Resolved { addr, first: (r0 * width) as usize, n: n as usize, bpp, at: total as usize });
+            total += bytes.div_ceil(256) * 256;
+        }
+        if items.is_empty() {
+            return;
+        }
+        let iob = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        let empty = self.buf(&[], wgpu::BufferUsages::STORAGE);
+        for (off, width, bpp, r0, r1, at, bytes) in work {
+            let n = width * (r1 - r0);
+            let (gx, gy, line) = Self::groups(n);
+            let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, r1 - r0, 0, 0, 0, r0, 0, line, 0, 0, 0]);
+            fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+                wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+            }
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.layout,
+                entries: &[
+                    e(0, &empty),
+                    e(1, &empty),
+                    e(2, &empty),
+                    e(3, &empty),
+                    e(4, &self.arena),
+                    e(5, &self.touched),
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &params, offset: 0, size: wgpu::BufferSize::new(64) }) },
+                    wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &iob, offset: at, size: wgpu::BufferSize::new(bytes) }) },
+                ],
+            });
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.resolve);
+            pass.set_bind_group(0, &bg, &[0]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        if sync {
+            let out = self.read(&iob, total, enc);
+            self.apply(&items, bytemuck::cast_slice(&out), rdram);
+        } else {
+            let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            enc.copy_buffer_to_buffer(&iob, 0, &dst, 0, total);
+            self.queue.submit([enc.finish()]);
+            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let r2 = ready.clone();
+            dst.slice(..).map_async(wgpu::MapMode::Read, move |_| r2.store(true, std::sync::atomic::Ordering::Release));
+            self.pending.push_back(Pending { buf: dst, items, ready });
+        }
+    }
+
+    /// Pixels relus (valeur et drapeau, voir le nuanceur) écrits en RDRAM et dans les copies natives.
+    fn apply(&mut self, items: &[Resolved], data: &[u8], rdram: &mut [u8]) {
+        let mask = rdram.len() - 1;
+        let word = |i: usize| u32::from_ne_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        for it in items {
+            let Some(img) = self.images.get_mut(&it.addr) else { continue };
+            if img.bpp != it.bpp {
+                continue;
+            }
+            let b = it.bpp as usize;
+            for i in 0..it.n {
+                let (hit, v) = if b == 4 { (word(it.at + 8 * i + 4) != 0, word(it.at + 8 * i)) } else {
+                    let w = word(it.at + 4 * i);
+                    (w & 0x10000 != 0, w & 0xFFFF)
+                };
+                if !hit {
                     continue;
                 }
-                let v = out[2 * i];
                 let bytes = v.to_be_bytes();
                 let px = if b == 4 { &bytes[..] } else { &bytes[2..] };
-                let a = addr as usize + i * b;
+                let p = it.first + i;
+                let a = it.addr as usize + p * b;
                 for j in 0..b {
                     rdram[(a + j) & mask] = px[j];
-                    img.shadow[i * b + j] = px[j];
+                    img.shadow[p * b + j] = px[j];
                 }
             }
+        }
+    }
+
+    /// Recopies terminées écrites en RDRAM (dans l'ordre) ; `wait` : toutes, en attendant.
+    pub fn apply_ready(&mut self, rdram: &mut [u8], wait: bool) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let t0 = std::time::Instant::now();
+        let _ = self.device.poll(if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
+        self.t_wait.set(self.t_wait.get() + t0.elapsed());
+        while let Some(p) = self.pending.front() {
+            if !p.ready.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let p = self.pending.pop_front().unwrap();
+            let t1 = std::time::Instant::now();
+            if let Ok(view) = p.buf.slice(..).get_mapped_range() {
+                let data = view.to_vec();
+                drop(view);
+                self.apply(&p.items, &data, rdram);
+            }
+            p.buf.unmap();
+            self.t_copy.set(self.t_copy.get() + t1.elapsed());
         }
     }
 
@@ -517,9 +878,29 @@ impl GpuRdp {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.present);
-            pass.set_bind_group(0, &bg, &[]);
+            pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
-        Some((self.read(&iob, n * 4, enc), ow, oh))
+        // Sans attendre : l'image de la trame précédente (prête, en général) est rendue, celle-ci le sera à
+        // la suivante (une trame de décalage ; le processeur graphique dessine pendant que la console
+        // continue).
+        let mut enc = enc;
+        let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: n * 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        enc.copy_buffer_to_buffer(&iob, 0, &dst, 0, n * 4);
+        let idx = self.queue.submit([enc.finish()]);
+        dst.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let prev = self.shown.replace((dst, idx, ow, oh));
+        let (buf, pidx, pw, ph) = prev?;
+        let t0 = std::time::Instant::now();
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(pidx), timeout: None });
+        self.t_wait.set(self.t_wait.get() + t0.elapsed());
+        let t1 = std::time::Instant::now();
+        let out = match buf.slice(..).get_mapped_range() {
+            Ok(v) => bytemuck::cast_slice::<u8, u32>(&v).to_vec(),
+            Err(_) => return None,
+        };
+        buf.unmap();
+        self.t_copy.set(self.t_copy.get() + t1.elapsed());
+        Some((out, pw, ph))
     }
 }

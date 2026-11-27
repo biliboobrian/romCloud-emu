@@ -734,6 +734,7 @@ dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-native",
+ "libc",
  "pollster",
  "wgpu",
 ]

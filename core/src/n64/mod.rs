@@ -263,6 +263,13 @@ impl RdpWorker {
         let p2 = pending.clone();
         let mem = RdramPtr(rdram.as_mut_ptr(), rdram.len());
         std::thread::spawn(move || {
+            // Android : priorité de l'affichage (comme le fil de l'émulation), sinon le fil peut tomber sur
+            // un cœur lent, où relire ce que le processeur graphique a dessiné est trois fois plus lent.
+            #[cfg(target_os = "android")]
+            // SAFETY : appel système sur le fil courant.
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8);
+            }
             let mem = mem;
             // SAFETY : voir RdramPtr.
             let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
@@ -432,7 +439,7 @@ impl N64 {
         if let Some(save) = n.save_path().and_then(|p| std::fs::read(p).ok()) {
             n.load_ram(&save);
         }
-        n.start_gpu();
+        n.start_gpu(dir);
         Ok(n)
     }
 
@@ -1102,8 +1109,10 @@ impl N64 {
             return;
         }
         let bpp32 = ctrl & 3 == 3;
-        // Processeur graphique : image (en résolution interne) qu'il a dessinée.
+        // Processeur graphique : recopies terminées appliquées, puis image (en résolution interne) qu'il a
+        // dessinée.
         if let Some(g) = &self.gpu {
+            g.lock().unwrap().apply_ready(&mut self.bus.rdram, false);
             if let Some((px, ow, oh)) = g.lock().unwrap().present(origin, if bpp32 { 4 } else { 2 }, fb_w, w, h) {
                 self.width = ow;
                 self.height = oh;
@@ -1189,8 +1198,8 @@ impl N64 {
     }
 
     /// Processeur graphique créé au démarrage (le dessin du RDP s'y fait toujours).
-    fn start_gpu(&mut self) {
-        match rdp_gpu::GpuRdp::new(1) {
+    fn start_gpu(&mut self, dir: Option<&Path>) {
+        match rdp_gpu::GpuRdp::new(1, dir) {
             Ok(g) => {
                 let g = std::sync::Arc::new(std::sync::Mutex::new(g));
                 self.rdp.gpu = Some(g.clone());
@@ -1259,6 +1268,13 @@ impl Machine for N64 {
                     self.bus.save_dirty = false;
                 }
             }
+        }
+        // Programmes du processeur graphique compilés pendant la partie : gardés pour la suivante.
+        if let Some(g) = &self.gpu {
+            if let Some(w) = &self.rdp_worker {
+                w.wait_idle();
+            }
+            g.lock().unwrap().save_cache();
         }
     }
 

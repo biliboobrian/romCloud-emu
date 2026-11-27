@@ -113,7 +113,7 @@ impl Rdp {
             0x24 | 0x25 => self.tex_rect(w0, w[1], cmd == 0x25, rdram),
             0x29 => {
                 if let Some(g) = &self.gpu {
-                    g.lock().unwrap().resolve(rdram);
+                    g.lock().unwrap().resolve_async(rdram);
                 }
                 return true;
             }

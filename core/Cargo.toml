@@ -30,3 +30,7 @@ opt-level = 3
 [features]
 # Essais : compte des opérations vectorielles du RSP (profil).
 vu_count = []
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Priorité des fils (RDP).
+libc = "0.2"
