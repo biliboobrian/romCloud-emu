@@ -1,0 +1,947 @@
+//! RomCloud Emu pour PC : fenêtre Windows autour du moteur de romcloud-emu. Le code des jeux est
+//! recompilé en x86-64 (Cranelift) ; le code traduit est gardé dans le dossier de chaque jeu.
+//!
+//! Une seule boucle (fil principal) : messages de la fenêtre, manettes, puis une image du jeu à l'heure
+//! prévue. La cadence suit l'horloge de l'ordinateur et se règle doucement sur le son encore à jouer.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod archive;
+mod audio;
+mod input;
+mod settings;
+mod systems;
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use romcloud_emu::filter::{self, Filter};
+use romcloud_emu::Machine;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Media::timeBeginPeriod;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use audio::Audio;
+use input::Input;
+use settings::Settings;
+use systems::System;
+
+const APP: &str = "RomCloud Emu";
+/// Son d'avance visé (secondes).
+const AUDIO_LATENCY: f64 = 0.06;
+
+// Commandes des menus.
+const ID_OPEN: usize = 100;
+const ID_CLOSE: usize = 101;
+const ID_QUIT: usize = 102;
+const ID_RECENT: usize = 110; // 110..120
+const ID_PAUSE: usize = 200;
+const ID_RESET: usize = 201;
+const ID_INFO: usize = 202;
+const ID_SYSTEM: usize = 210; // 210..220 : rouvrir le jeu comme ce système
+const ID_FILTER: usize = 300; // 300..314
+const ID_FULLSCREEN: usize = 320;
+const ID_SIZE: usize = 330; // 331..335 : ×1..×5
+const ID_KEYS: usize = 400;
+const ID_KEYS_RESET: usize = 401;
+const ID_HELP: usize = 500;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn message(hwnd: HWND, text: &str, error: bool) {
+    let flags = if error { MB_ICONERROR } else { MB_ICONINFORMATION };
+    unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), wide(APP).as_ptr(), MB_OK | flags) };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Événements reçus par la fenêtre, traités par la boucle (la procédure de fenêtre ne touche pas à l'appli).
+
+enum Event {
+    Key { code: u32, vk: u32, down: bool, repeat: bool },
+    Command(usize),
+    Drop(String),
+    FocusLost,
+    Close,
+}
+
+/// Ce qui est montré dans la fenêtre : dernière image (BGRX), et textes par-dessus.
+#[derive(Default)]
+struct View {
+    pixels: Vec<u32>,
+    w: usize,
+    h: usize,
+    aspect: f32,
+    smooth: bool,
+    /// Texte au centre (pas de jeu, traduction en cours).
+    center: String,
+    /// Bandeau en haut (pause, réglage des touches).
+    banner: String,
+    font: HFONT,
+}
+
+thread_local! {
+    static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    static VIEW: RefCell<View> = RefCell::new(View::default());
+}
+
+fn push(e: Event) {
+    EVENTS.with(|q| q.borrow_mut().push_back(e));
+}
+
+unsafe fn paint(hwnd: HWND, hdc: HDC) {
+    VIEW.with(|v| {
+        let v = v.borrow();
+        let mut rc: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut rc);
+        let (cw, ch) = (rc.right, rc.bottom);
+        let black = GetStockObject(BLACK_BRUSH) as HBRUSH;
+        if v.w == 0 || !v.center.is_empty() {
+            FillRect(hdc, &rc, black);
+        } else {
+            // Image la plus grande possible au rapport du système, bandes noires autour.
+            let (mut dw, mut dh) = (cw, (cw as f32 / v.aspect) as i32);
+            if dh > ch {
+                dh = ch;
+                dw = (ch as f32 * v.aspect) as i32;
+            }
+            let (x, y) = ((cw - dw) / 2, (ch - dh) / 2);
+            for r in [
+                RECT { left: 0, top: 0, right: cw, bottom: y },
+                RECT { left: 0, top: y + dh, right: cw, bottom: ch },
+                RECT { left: 0, top: y, right: x, bottom: y + dh },
+                RECT { left: x + dw, top: y, right: cw, bottom: y + dh },
+            ] {
+                if r.right > r.left && r.bottom > r.top {
+                    FillRect(hdc, &r, black);
+                }
+            }
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = v.w as i32;
+            bmi.bmiHeader.biHeight = -(v.h as i32);
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(hdc, if v.smooth { HALFTONE } else { COLORONCOLOR });
+            SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
+            StretchDIBits(hdc, x, y, dw, dh, 0, 0, v.w as i32, v.h as i32, v.pixels.as_ptr() as *const _, &bmi, DIB_RGB_COLORS, SRCCOPY);
+        }
+        let old = SelectObject(hdc, v.font as HGDIOBJ);
+        SetTextColor(hdc, 0x00FF_FFFF);
+        SetBkColor(hdc, 0);
+        if !v.center.is_empty() {
+            let t: Vec<u16> = v.center.encode_utf16().collect();
+            let mut r = RECT { left: 20, top: 0, right: cw - 20, bottom: ch };
+            let mut m = r;
+            let h = DrawTextW(hdc, t.as_ptr(), t.len() as i32, &mut m, DT_CENTER | DT_WORDBREAK | DT_CALCRECT);
+            r.top = (ch - h) / 2;
+            DrawTextW(hdc, t.as_ptr(), t.len() as i32, &mut r, DT_CENTER | DT_WORDBREAK);
+        }
+        if !v.banner.is_empty() {
+            let t: Vec<u16> = v.banner.encode_utf16().collect();
+            let mut r = RECT { left: 0, top: 8, right: cw, bottom: ch };
+            DrawTextW(hdc, t.as_ptr(), t.len() as i32, &mut r, DT_CENTER | DT_WORDBREAK);
+        }
+        SelectObject(hdc, old);
+    });
+}
+
+unsafe fn repaint(hwnd: HWND) {
+    let hdc = GetDC(hwnd);
+    paint(hwnd, hdc);
+    ReleaseDC(hwnd, hdc);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_KEYDOWN | WM_KEYUP => {
+            push(Event::Key { code: input::key_code(lp), vk: wp as u32, down: msg == WM_KEYDOWN, repeat: lp & (1 << 30) != 0 && msg == WM_KEYDOWN });
+            0
+        }
+        WM_SYSKEYDOWN if wp as u16 == VK_RETURN => {
+            push(Event::Command(ID_FULLSCREEN));
+            0
+        }
+        WM_SYSKEYDOWN | WM_SYSKEYUP if wp as u16 == VK_F10 => 0,
+        WM_COMMAND => {
+            push(Event::Command(wp & 0xFFFF));
+            0
+        }
+        WM_DROPFILES => {
+            let h = wp as HDROP;
+            let mut buf = [0u16; 1024];
+            let n = DragQueryFileW(h, 0, buf.as_mut_ptr(), buf.len() as u32);
+            DragFinish(h);
+            if n > 0 {
+                push(Event::Drop(String::from_utf16_lossy(&buf[..n as usize])));
+            }
+            0
+        }
+        WM_KILLFOCUS => {
+            push(Event::FocusLost);
+            0
+        }
+        WM_SIZE => {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            0
+        }
+        WM_CLOSE => {
+            push(Event::Close);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------
+
+struct Game {
+    sys: &'static System,
+    machine: Box<dyn Machine>,
+    name: String,
+    path: String,
+    dir: PathBuf,
+}
+
+struct App {
+    hwnd: HWND,
+    menu: HMENU,
+    settings: Settings,
+    input: Input,
+    audio: Option<Audio>,
+    game: Option<Game>,
+    /// Dernier fichier ouvert (ou dont l'ouverture a échoué) : rouvert par le menu Système.
+    last_path: Option<String>,
+    paused: bool,
+    fast: bool,
+    /// Plein écran : style et position de la fenêtre à rétablir.
+    fullscreen: Option<(isize, RECT)>,
+    keys: Vec<(u32, String)>,
+    /// Réglage des touches : bouton en attente.
+    capture: Option<usize>,
+    filter: Filter,
+    scaled: Vec<u32>,
+    tmp: Vec<u32>,
+    sound: Vec<i16>,
+    deadline: Instant,
+    fps_count: u32,
+    fps_since: Instant,
+    fps: f64,
+    quit: bool,
+}
+
+impl App {
+    fn running(&self) -> bool {
+        self.game.is_some() && !self.paused && self.capture.is_none()
+    }
+
+    fn set_center(&self, text: &str) {
+        VIEW.with(|v| v.borrow_mut().center = text.to_string());
+        unsafe { repaint(self.hwnd) };
+    }
+
+    fn update_banner(&self) {
+        let text = if let (Some(i), Some(g)) = (self.capture, &self.game) {
+            let b = &g.sys.buttons[i];
+            let now: Vec<String> = self.keys.iter().filter(|(_, id)| id == b.id).map(|(c, _)| input::name(*c)).collect();
+            let now = if now.is_empty() { "aucune".to_string() } else { now.join(", ") };
+            format!(
+                "Touches de la {} ({}/{}) : appuyez sur la touche ou le bouton pour « {} »\nactuelles : {now}\nÉchap : garder  ·  Retour arrière : effacer",
+                g.sys.name,
+                i + 1,
+                g.sys.buttons.len(),
+                b.label
+            )
+        } else if self.paused && self.game.is_some() {
+            "Pause — Échap pour reprendre".to_string()
+        } else {
+            String::new()
+        };
+        VIEW.with(|v| v.borrow_mut().banner = text);
+        unsafe { repaint(self.hwnd) };
+    }
+
+    fn update_title(&self) {
+        let t = match &self.game {
+            Some(g) => {
+                let state = if self.paused { " — pause".to_string() } else if self.fast { format!(" — accéléré {:.0} i/s", self.fps) } else { format!(" — {:.0} i/s", self.fps) };
+                format!("{} ({}){} — {APP}", g.name, g.sys.short, state)
+            }
+            None => APP.to_string(),
+        };
+        unsafe { SetWindowTextW(self.hwnd, wide(&t).as_ptr()) };
+    }
+
+    // --- menus -------------------------------------------------------------------------------------
+
+    unsafe fn build_menu(&mut self) {
+        let bar = CreateMenu();
+        let add = |m: HMENU, id: usize, text: &str, flags: u32| {
+            AppendMenuW(m, MF_STRING | flags, id, wide(text).as_ptr());
+        };
+        let sep = |m: HMENU| {
+            AppendMenuW(m, MF_SEPARATOR, 0, std::ptr::null());
+        };
+        let sub = |bar: HMENU, m: HMENU, text: &str| {
+            AppendMenuW(bar, MF_POPUP, m as usize, wide(text).as_ptr());
+        };
+        let check = |on: bool| if on { MF_CHECKED } else { 0 };
+        let gray = |on: bool| if on { 0 } else { MF_GRAYED };
+        let has_game = self.game.is_some();
+
+        let file = CreatePopupMenu();
+        add(file, ID_OPEN, "&Ouvrir un jeu…\tCtrl+O", 0);
+        let recent = self.settings.recent();
+        if !recent.is_empty() {
+            let r = CreatePopupMenu();
+            for (i, p) in recent.iter().enumerate().take(10) {
+                add(r, ID_RECENT + i, &format!("&{} {}", (i + 1) % 10, p.replace('&', "&&")), 0);
+            }
+            sub(file, r, "Jeux &récents");
+        }
+        add(file, ID_CLOSE, "&Fermer le jeu", gray(has_game));
+        sep(file);
+        add(file, ID_QUIT, "&Quitter\tAlt+F4", 0);
+        sub(bar, file, "&Fichier");
+
+        let game = CreatePopupMenu();
+        add(game, ID_PAUSE, "&Pause\tÉchap", gray(has_game) | check(self.paused));
+        add(game, ID_RESET, "&Redémarrer\tF5", gray(has_game));
+        add(game, ID_INFO, "&Informations sur la traduction\tF2", gray(has_game));
+        sep(game);
+        let sys = CreatePopupMenu();
+        for (i, s) in systems::ALL.iter().enumerate() {
+            let current = self.game.as_ref().is_some_and(|g| g.sys.id == s.id);
+            add(sys, ID_SYSTEM + i, s.name, check(current) | gray(self.last_path.is_some()));
+        }
+        sub(game, sys, "Ouvrir comme &système");
+        sub(bar, game, "&Jeu");
+
+        let view = CreatePopupMenu();
+        let filters = CreatePopupMenu();
+        let layers = self.game.as_ref().is_some_and(|g| g.sys.layers);
+        let current = self.game.as_ref().map(|g| self.settings.int(&format!("filtre.{}", g.sys.id), 0)).unwrap_or(-1);
+        for (i, f) in systems::FILTERS.iter().enumerate() {
+            add(filters, ID_FILTER + i, f, gray(has_game) | check(current == i as i32));
+        }
+        if layers {
+            for (i, f) in systems::LAYER_FILTERS.iter().enumerate() {
+                let idx = systems::FILTERS.len() + i;
+                add(filters, ID_FILTER + idx, f, check(current == idx as i32));
+            }
+        }
+        sub(view, filters, "&Lissage des pixels");
+        add(view, ID_FULLSCREEN, "&Plein écran\tF11", check(self.fullscreen.is_some()));
+        let size = CreatePopupMenu();
+        for k in 1..=5 {
+            add(size, ID_SIZE + k, &format!("×{k}"), 0);
+        }
+        sub(view, size, "&Taille de la fenêtre");
+        sub(bar, view, "&Affichage");
+
+        let pad = CreatePopupMenu();
+        let name = self.game.as_ref().map(|g| g.sys.name).unwrap_or("console");
+        add(pad, ID_KEYS, &format!("&Configurer les touches ({name})…"), gray(has_game));
+        add(pad, ID_KEYS_RESET, "Touches par &défaut", gray(has_game));
+        sub(bar, pad, "&Manette");
+
+        let help = CreatePopupMenu();
+        add(help, ID_HELP, "&Touches et raccourcis…\tF1", 0);
+        sub(bar, help, "&Aide");
+
+        let old = self.menu;
+        self.menu = bar;
+        if self.fullscreen.is_none() {
+            SetMenu(self.hwnd, bar);
+            DrawMenuBar(self.hwnd);
+        }
+        if !old.is_null() {
+            DestroyMenu(old);
+        }
+    }
+
+    // --- jeux --------------------------------------------------------------------------------------
+
+    fn close_game(&mut self) {
+        if let Some(mut g) = self.game.take() {
+            let _ = catch_unwind(AssertUnwindSafe(|| g.machine.flush()));
+        }
+        if let Some(a) = &mut self.audio {
+            a.reset();
+        }
+        self.capture = None;
+        self.paused = false;
+        VIEW.with(|v| v.borrow_mut().w = 0);
+        self.set_center("Fichier ▸ Ouvrir un jeu (Ctrl+O), ou glissez un jeu dans la fenêtre");
+        self.update_banner();
+        self.update_title();
+    }
+
+    fn open(&mut self, path: &str, forced: Option<&'static System>) {
+        self.close_game();
+        self.last_path = Some(path.to_string());
+        if let Err(e) = self.try_open(path, forced) {
+            self.set_center("Fichier ▸ Ouvrir un jeu (Ctrl+O), ou glissez un jeu dans la fenêtre");
+            message(self.hwnd, &format!("{path}\n\n{e}"), true);
+        }
+        unsafe { self.build_menu() };
+        self.update_title();
+    }
+
+    fn try_open(&mut self, path: &str, forced: Option<&'static System>) -> Result<(), String> {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let (name, rom) = if archive::extension(path) == "zip" {
+            archive::zip_find(&data, |n| forced.is_some() || systems::for_extension(&archive::extension(n)).is_some())?
+        } else {
+            (std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), data)
+        };
+        let sys = forced
+            .or_else(|| systems::for_extension(&archive::extension(&name)))
+            .ok_or("extension inconnue : choisissez le système dans Jeu ▸ Ouvrir comme système.")?;
+        let stem = archive::stem(&name);
+        let safe: String = stem.chars().map(|c| if c.is_alphanumeric() || " -_.()[]".contains(c) { c } else { '_' }).take(60).collect();
+        let dir = settings::root().join("jeux").join(format!("{}-{}-{:016x}", safe.trim(), sys.id, archive::hash(&rom)));
+        let first = !dir.exists();
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+        self.set_center(&format!("{stem}\n\nPréparation du jeu…"));
+        let mut machine = catch_unwind(AssertUnwindSafe(|| romcloud_emu::open(sys.id, rom, Some(&dir), true)))
+            .map_err(|_| "erreur interne du moteur".to_string())??;
+        if first {
+            // Comme à l'import sur Android : le code que l'on peut atteindre est traduit d'avance.
+            self.set_center(&format!("{stem}\n\nTraduction du code du jeu…"));
+            let _ = catch_unwind(AssertUnwindSafe(|| machine.precompile()));
+        }
+        let info = machine.info();
+        if self.audio.as_ref().is_none_or(|a| a.rate != info.sample_rate) {
+            self.audio = None;
+            self.audio = Audio::open(info.sample_rate);
+        }
+        if let Some(a) = &mut self.audio {
+            a.push(&vec![0i16; (info.sample_rate as f64 * AUDIO_LATENCY) as usize * 2]);
+        }
+        self.keys = self.settings.keys(sys);
+        self.game = Some(Game { sys, machine, name: stem, path: path.to_string(), dir });
+        self.apply_filter();
+        self.settings.add_recent(path);
+        self.set_center("");
+        self.deadline = Instant::now();
+        self.fps_since = Instant::now();
+        self.fps_count = 0;
+        Ok(())
+    }
+
+    fn apply_filter(&mut self) {
+        let Some(g) = &mut self.game else { return };
+        let i = self.settings.int(&format!("filtre.{}", g.sys.id), 0);
+        let i = if !g.sys.layers && i >= systems::FILTERS.len() as i32 { 0 } else { i };
+        self.filter = Filter::from_index(i);
+        g.machine.set_layer_capture(matches!(self.filter, Filter::XbrzLayers(_)));
+        let aspect = g.sys.aspect;
+        VIEW.with(|v| {
+            let mut v = v.borrow_mut();
+            v.smooth = i != 0;
+            v.aspect = aspect;
+        });
+    }
+
+    // --- une image ---------------------------------------------------------------------------------
+
+    fn buttons(&self) -> u32 {
+        let Some(g) = &self.game else { return 0 };
+        self.keys
+            .iter()
+            .filter(|(c, _)| self.input.held(*c))
+            .filter_map(|(_, b)| g.sys.button(b))
+            .fold(0, |m, b| m | b.bit)
+    }
+
+    /// Une image si c'est l'heure ; sinon attend (en restant à l'écoute des messages).
+    fn step(&mut self) {
+        let now = Instant::now();
+        if !self.fast && now < self.deadline {
+            let ms = (self.deadline - now).as_millis() as u32;
+            if ms > 0 {
+                unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, ms, QS_ALLINPUT) };
+            }
+            return;
+        }
+        let buttons = self.buttons();
+        let g = self.game.as_mut().unwrap();
+        let ok = catch_unwind(AssertUnwindSafe(|| g.machine.run_frame(buttons))).is_ok();
+        if !ok {
+            let name = g.name.clone();
+            self.close_game();
+            message(self.hwnd, &format!("{name} : erreur interne du moteur, jeu arrêté."), true);
+            unsafe { self.build_menu() };
+            return;
+        }
+        let info = g.machine.info();
+        self.sound.clear();
+        g.machine.take_audio(&mut self.sound);
+        // Cadence : période de la console, ajustée de ±0,5 % selon le son d'avance (horloges différentes).
+        let mut period = 1.0 / info.fps.max(1.0);
+        if let Some(a) = &mut self.audio {
+            if !self.fast {
+                a.push(&self.sound);
+                if !self.sound.is_empty() {
+                    let target = a.rate as f64 * AUDIO_LATENCY;
+                    let err = ((a.queued() as f64 - target) / target).clamp(-1.0, 1.0);
+                    period *= 1.0 + 0.005 * err;
+                }
+            }
+        }
+        self.deadline += Duration::from_secs_f64(period);
+        if self.deadline + Duration::from_millis(100) < now || self.fast {
+            // En retard (jeu plus lent que la console) ou accéléré : on repart de maintenant.
+            self.deadline = now;
+        }
+        self.present();
+        self.fps_count += 1;
+        let el = self.fps_since.elapsed();
+        if el >= Duration::from_secs(1) {
+            self.fps = self.fps_count as f64 / el.as_secs_f64();
+            self.fps_count = 0;
+            self.fps_since = Instant::now();
+            self.update_title();
+        }
+    }
+
+    fn present(&mut self) {
+        let Some(g) = &mut self.game else { return };
+        let info = g.machine.info();
+        let (w, h) = (info.width as usize, info.height as usize);
+        let (px, w, h): (&[u32], usize, usize) = match self.filter {
+            Filter::XbrzLayers(n) => match g.machine.render_layers(n as usize, &mut self.scaled) {
+                Some((w, h)) => (&self.scaled, w, h),
+                None => {
+                    let (w, h) = filter::apply(Filter::Xbrz(n), g.machine.frame(), w, h, &mut self.scaled, &mut self.tmp);
+                    (&self.scaled, w, h)
+                }
+            },
+            Filter::None => (g.machine.frame(), w, h),
+            f => {
+                let (w, h) = filter::apply(f, g.machine.frame(), w, h, &mut self.scaled, &mut self.tmp);
+                (&self.scaled, w, h)
+            }
+        };
+        VIEW.with(|v| {
+            let mut v = v.borrow_mut();
+            v.w = w;
+            v.h = h;
+            v.pixels.clear();
+            // 0xAABBGGRR (moteur) → 0x00RRGGBB (Windows).
+            v.pixels.extend(px[..w * h].iter().map(|&p| ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF)));
+        });
+        unsafe { repaint(self.hwnd) };
+    }
+
+    // --- fenêtre -----------------------------------------------------------------------------------
+
+    unsafe fn toggle_fullscreen(&mut self) {
+        match self.fullscreen.take() {
+            Some((style, rc)) => {
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, style);
+                SetMenu(self.hwnd, self.menu);
+                SetWindowPos(self.hwnd, std::ptr::null_mut(), rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOZORDER | SWP_FRAMECHANGED);
+                ShowCursor(1);
+            }
+            None => {
+                let style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let mut rc: RECT = std::mem::zeroed();
+                GetWindowRect(self.hwnd, &mut rc);
+                let mut mi: MONITORINFO = std::mem::zeroed();
+                mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+                GetMonitorInfoW(MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
+                self.fullscreen = Some((style, rc));
+                SetMenu(self.hwnd, std::ptr::null_mut());
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE) as isize);
+                let m = mi.rcMonitor;
+                SetWindowPos(self.hwnd, HWND_TOP, m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_FRAMECHANGED);
+                ShowCursor(0);
+            }
+        }
+        self.build_menu();
+    }
+
+    unsafe fn set_size(&mut self, k: i32) {
+        if self.fullscreen.is_some() {
+            self.toggle_fullscreen();
+        }
+        let (w, h) = match &self.game {
+            Some(g) => {
+                let h = g.machine.info().height as i32;
+                ((h as f32 * g.sys.aspect).round() as i32, h)
+            }
+            None => (320, 240),
+        };
+        let mut rc = RECT { left: 0, top: 0, right: w * k, bottom: h * k };
+        AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, 1, 0);
+        SetWindowPos(self.hwnd, std::ptr::null_mut(), 0, 0, rc.right - rc.left, rc.bottom - rc.top, SWP_NOMOVE | SWP_NOZORDER);
+        self.settings.set("taille", k.to_string());
+    }
+
+    fn choose_file(&self) -> Option<String> {
+        let mut exts: Vec<String> = systems::ALL.iter().flat_map(|s| s.extensions.iter().map(|e| format!("*.{e}"))).collect();
+        exts.push("*.zip".into());
+        exts.dedup();
+        let mut filter: Vec<u16> = Vec::new();
+        let mut part = |s: &str| {
+            filter.extend(s.encode_utf16());
+            filter.push(0);
+        };
+        part("Jeux");
+        part(&exts.join(";"));
+        for s in systems::ALL {
+            part(s.name);
+            part(&s.extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
+        }
+        part("Tous les fichiers");
+        part("*.*");
+        filter.push(0);
+        let mut file = [0u16; 2048];
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = file.as_mut_ptr();
+        ofn.nMaxFile = file.len() as u32;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+        let title = wide("Ouvrir un jeu");
+        ofn.lpstrTitle = title.as_ptr();
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return None;
+        }
+        let n = file.iter().position(|&c| c == 0).unwrap_or(0);
+        Some(String::from_utf16_lossy(&file[..n]))
+    }
+
+    fn help(&self) -> String {
+        let mut s = String::from(
+            "Raccourcis\n  Ctrl+O : ouvrir un jeu\n  Échap : pause / reprendre (quitte aussi le plein écran)\n  F11 ou Alt+Entrée : plein écran\n  Tab (maintenu) : accéléré\n  F5 : redémarrer le jeu\n  F2 : informations sur la traduction\n",
+        );
+        if let Some(g) = &self.game {
+            s += &format!("\nTouches de la {} (Manette ▸ Configurer les touches)\n", g.sys.name);
+            for b in g.sys.buttons {
+                let k: Vec<String> = self.keys.iter().filter(|(_, id)| id == b.id).map(|(c, _)| input::name(*c)).collect();
+                s += &format!("  {} : {}\n", b.label, if k.is_empty() { "—".to_string() } else { k.join(", ") });
+            }
+        } else {
+            s += "\nLes touches de chaque console sont montrées ici quand un jeu est ouvert.";
+        }
+        s
+    }
+
+    fn info(&self) -> String {
+        let Some(g) = &self.game else { return String::new() };
+        let stats = g.machine.stats();
+        let dropped = self.audio.as_ref().map(|a| a.dropped).unwrap_or(0);
+        format!("{} — {}\n{}\n\nDossier du jeu (code traduit, sauvegardes) :\n{}\n\n{stats}\n\nSon : {} échantillons perdus", g.name, g.sys.name, g.path, g.dir.display(), dropped)
+    }
+
+    // --- événements --------------------------------------------------------------------------------
+
+    fn set_paused(&mut self, on: bool) {
+        self.paused = on && self.game.is_some();
+        if let Some(a) = &mut self.audio {
+            a.reset();
+        }
+        self.deadline = Instant::now();
+        self.update_banner();
+        self.update_title();
+        unsafe { self.build_menu() };
+    }
+
+    /// Réglage des touches : `code` associé au bouton attendu (None : garder), puis bouton suivant.
+    fn capture_next(&mut self, code: Option<u32>, clear: bool) {
+        let (Some(i), Some(g)) = (self.capture, &self.game) else { return };
+        let id = g.sys.buttons[i].id.to_string();
+        if clear {
+            self.keys.retain(|(_, b)| *b != id);
+        }
+        if let Some(code) = code {
+            let pad = code >= input::PAD;
+            // Le code ne commande plus que ce bouton ; les anciens codes du même genre de ce bouton sont remplacés.
+            self.keys.retain(|(c, b)| *c != code && !(*b == id && (*c >= input::PAD) == pad));
+            self.keys.push((code, id));
+        }
+        let sys = g.sys;
+        if i + 1 < sys.buttons.len() {
+            self.capture = Some(i + 1);
+        } else {
+            self.capture = None;
+            self.settings.set_keys(sys, &self.keys);
+            self.deadline = Instant::now();
+        }
+        self.update_banner();
+    }
+
+    fn handle(&mut self, e: Event) {
+        match e {
+            Event::Close => {
+                self.close_game();
+                self.quit = true;
+            }
+            Event::FocusLost => {
+                self.input.release_all();
+                self.fast = false;
+            }
+            Event::Drop(p) => self.open(&p, None),
+            Event::Key { code, vk, down, repeat } => self.key(code, vk as u16, down, repeat),
+            Event::Command(id) => self.command(id),
+        }
+    }
+
+    fn key(&mut self, code: u32, vk: u16, down: bool, repeat: bool) {
+        if self.capture.is_some() {
+            if down && !repeat {
+                match vk {
+                    VK_ESCAPE => self.capture_next(None, false),
+                    VK_BACK => self.capture_next(None, true),
+                    _ => self.capture_next(Some(code), false),
+                }
+            }
+            return;
+        }
+        let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
+        if down && !repeat {
+            match vk {
+                VK_ESCAPE => {
+                    if self.fullscreen.is_some() {
+                        unsafe { self.toggle_fullscreen() };
+                    }
+                    let p = !self.paused;
+                    self.set_paused(p);
+                    return;
+                }
+                VK_F11 => return unsafe { self.toggle_fullscreen() },
+                VK_F5 => return self.command(ID_RESET),
+                VK_F2 => return self.command(ID_INFO),
+                VK_F1 => return self.command(ID_HELP),
+                0x4F if ctrl => return self.command(ID_OPEN),
+                _ => {}
+            }
+        }
+        if vk == VK_TAB {
+            self.fast = down;
+            if !down {
+                if let Some(a) = &mut self.audio {
+                    a.reset();
+                }
+            }
+            return;
+        }
+        if down {
+            self.input.keys.insert(code);
+        } else {
+            self.input.keys.remove(&code);
+        }
+    }
+
+    fn command(&mut self, id: usize) {
+        match id {
+            ID_OPEN => {
+                let was = self.paused;
+                self.paused = true;
+                let f = self.choose_file();
+                self.paused = was;
+                self.deadline = Instant::now();
+                if let Some(f) = f {
+                    self.open(&f, None);
+                }
+            }
+            ID_CLOSE => {
+                self.close_game();
+                unsafe { self.build_menu() };
+            }
+            ID_QUIT => push(Event::Close),
+            _ if (ID_RECENT..ID_RECENT + 10).contains(&id) => {
+                if let Some(p) = self.settings.recent().get(id - ID_RECENT).cloned() {
+                    self.open(&p, None);
+                }
+            }
+            ID_PAUSE => {
+                let p = !self.paused;
+                self.set_paused(p);
+            }
+            ID_RESET => {
+                if let Some(g) = &self.game {
+                    let (p, s) = (g.path.clone(), g.sys);
+                    self.open(&p, Some(s));
+                }
+            }
+            ID_INFO => {
+                if self.game.is_some() {
+                    message(self.hwnd, &self.info(), false);
+                    self.deadline = Instant::now();
+                }
+            }
+            _ if (ID_SYSTEM..ID_SYSTEM + systems::ALL.len()).contains(&id) => {
+                if let Some(p) = self.last_path.clone() {
+                    self.open(&p, Some(&systems::ALL[id - ID_SYSTEM]));
+                }
+            }
+            _ if (ID_FILTER..ID_FILTER + 14).contains(&id) => {
+                if let Some(g) = &self.game {
+                    let k = format!("filtre.{}", g.sys.id);
+                    self.settings.set(&k, (id - ID_FILTER).to_string());
+                    self.apply_filter();
+                    self.present();
+                    unsafe { self.build_menu() };
+                }
+            }
+            ID_FULLSCREEN => unsafe { self.toggle_fullscreen() },
+            _ if (ID_SIZE + 1..=ID_SIZE + 5).contains(&id) => unsafe { self.set_size((id - ID_SIZE) as i32) },
+            ID_KEYS => {
+                if self.game.is_some() {
+                    self.capture = Some(0);
+                    self.input.release_all();
+                    if let Some(a) = &mut self.audio {
+                        a.reset();
+                    }
+                    self.update_banner();
+                }
+            }
+            ID_KEYS_RESET => {
+                if let Some(g) = &self.game {
+                    let sys = g.sys;
+                    self.settings.reset_keys(sys);
+                    self.keys = self.settings.keys(sys);
+                }
+            }
+            ID_HELP => {
+                message(self.hwnd, &self.help(), false);
+                self.deadline = Instant::now();
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    unsafe {
+        SetProcessDPIAware();
+        timeBeginPeriod(1);
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class = wide("RomCloudEmu");
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hIcon: LoadIconW(std::ptr::null_mut(), IDI_APPLICATION),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&wc);
+        let settings = Settings::load();
+        let k = settings.int("taille", 3).clamp(1, 5);
+        let mut rc = RECT { left: 0, top: 0, right: 320 * k, bottom: 240 * k };
+        AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, 1, 0);
+        let hwnd = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            wide(APP).as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            rc.right - rc.left,
+            rc.bottom - rc.top,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        DragAcceptFiles(hwnd, 1);
+        let font = CreateFontW(-22, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+        VIEW.with(|v| {
+            let mut v = v.borrow_mut();
+            v.font = font;
+            v.aspect = 4.0 / 3.0;
+        });
+        let mut app = App {
+            hwnd,
+            menu: std::ptr::null_mut(),
+            settings,
+            input: Input::new(),
+            audio: None,
+            game: None,
+            last_path: None,
+            paused: false,
+            fast: false,
+            fullscreen: None,
+            keys: Vec::new(),
+            capture: None,
+            filter: Filter::None,
+            scaled: Vec::new(),
+            tmp: Vec::new(),
+            sound: Vec::with_capacity(8192),
+            deadline: Instant::now(),
+            fps_count: 0,
+            fps_since: Instant::now(),
+            fps: 0.0,
+            quit: false,
+        };
+        app.build_menu();
+        app.close_game();
+        if let Some(p) = std::env::args().nth(1) {
+            app.open(&p, None);
+        }
+
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    return;
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            while let Some(e) = EVENTS.with(|q| q.borrow_mut().pop_front()) {
+                app.handle(e);
+            }
+            if app.quit {
+                DestroyWindow(hwnd);
+                continue;
+            }
+            let pressed = app.input.poll();
+            if app.capture.is_some() {
+                if let Some(&c) = pressed.first() {
+                    app.capture_next(Some(c), false);
+                }
+            } else if pressed.contains(&input::PAD_BACK) && app.input.held(input::PAD_START) || pressed.contains(&input::PAD_START) && app.input.held(input::PAD_BACK) {
+                // Back + Start : pause.
+                let p = !app.paused;
+                app.set_paused(p);
+            }
+            if app.running() {
+                app.step();
+            } else {
+                MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 16, QS_ALLINPUT);
+            }
+        }
+    }
+}

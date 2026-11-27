@@ -1,0 +1,202 @@
+//! Systèmes de l'appli : extensions, boutons (bits du masque reçu par `Machine::run_frame`), touches par
+//! défaut. Mêmes bits que l'application Android (romcloud-emu, app/.../EmuSystem.kt).
+//!
+//! Codes de touche : clavier = code de position (scancode, bit 8 : touche étendue), indépendant de la
+//! disposition (AZERTY, QWERTY) ; manette = `PAD + n` (voir input.rs).
+use crate::input::*;
+
+pub struct Button {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub bit: u32,
+}
+
+pub struct System {
+    /// Identifiant du moteur (core/src/system.rs).
+    pub id: &'static str,
+    pub name: &'static str,
+    pub short: &'static str,
+    pub extensions: &'static [&'static str],
+    pub buttons: &'static [Button],
+    pub keys: &'static [(u32, &'static str)],
+    /// Rapport largeur / hauteur de l'image montrée.
+    pub aspect: f32,
+    /// Lissage par plans (sprites et décors séparés) possible.
+    pub layers: bool,
+}
+
+const fn b(id: &'static str, label: &'static str, bit: u32) -> Button {
+    Button { id, label, bit }
+}
+
+// Positions du clavier (QWERTY ; sur AZERTY ce sont les mêmes touches physiques).
+const K_Q: u32 = 0x10;
+const K_W: u32 = 0x11;
+const K_I: u32 = 0x17;
+const K_A: u32 = 0x1E;
+const K_S: u32 = 0x1F;
+const K_D: u32 = 0x20;
+const K_J: u32 = 0x24;
+const K_K: u32 = 0x25;
+const K_L: u32 = 0x26;
+const K_Z: u32 = 0x2C;
+const K_X: u32 = 0x2D;
+const K_C: u32 = 0x2E;
+const K_ENTER: u32 = 0x1C;
+const K_RSHIFT: u32 = 0x36;
+const K_SPACE: u32 = 0x39;
+const K_UP: u32 = 0x148;
+const K_DOWN: u32 = 0x150;
+const K_LEFT: u32 = 0x14B;
+const K_RIGHT: u32 = 0x14D;
+
+const ARROWS: [(u32, &str); 12] = [
+    (K_UP, "UP"),
+    (K_DOWN, "DOWN"),
+    (K_LEFT, "LEFT"),
+    (K_RIGHT, "RIGHT"),
+    (PAD_UP, "UP"),
+    (PAD_DOWN, "DOWN"),
+    (PAD_LEFT, "LEFT"),
+    (PAD_RIGHT, "RIGHT"),
+    (PAD_LS_UP, "UP"),
+    (PAD_LS_DOWN, "DOWN"),
+    (PAD_LS_LEFT, "LEFT"),
+    (PAD_LS_RIGHT, "RIGHT"),
+];
+
+macro_rules! keys {
+    ($($k:expr => $b:expr),* $(,)?) => {{
+        const K: &[(u32, &str)] = &[
+            ARROWS[0], ARROWS[1], ARROWS[2], ARROWS[3], ARROWS[4], ARROWS[5],
+            ARROWS[6], ARROWS[7], ARROWS[8], ARROWS[9], ARROWS[10], ARROWS[11],
+            $(($k, $b)),*
+        ];
+        K
+    }};
+}
+
+const GB_BUTTONS: &[Button] = &[
+    b("A", "A", 0x01),
+    b("B", "B", 0x02),
+    b("SELECT", "Select", 0x04),
+    b("START", "Start", 0x08),
+    b("RIGHT", "Droite", 0x10),
+    b("LEFT", "Gauche", 0x20),
+    b("UP", "Haut", 0x40),
+    b("DOWN", "Bas", 0x80),
+];
+const GB_KEYS: &[(u32, &str)] = keys! {
+    PAD_A => "A", PAD_B => "B", PAD_X => "B", PAD_Y => "A", PAD_START => "START", PAD_BACK => "SELECT",
+    K_X => "A", K_Z => "B", K_ENTER => "START", K_RSHIFT => "SELECT", K_SPACE => "SELECT",
+};
+
+pub const ALL: &[System] = &[
+    System { id: "gb", name: "Game Boy", short: "GB", extensions: &["gb", "dmg", "sgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false },
+    System { id: "gbc", name: "Game Boy Color", short: "GBC", extensions: &["gbc", "cgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false },
+    System {
+        id: "snes",
+        name: "Super Nintendo",
+        short: "SNES",
+        extensions: &["sfc", "smc", "fig", "swc"],
+        buttons: &[
+            b("B", "B", 0x001),
+            b("Y", "Y", 0x002),
+            b("SELECT", "Select", 0x004),
+            b("START", "Start", 0x008),
+            b("UP", "Haut", 0x010),
+            b("DOWN", "Bas", 0x020),
+            b("LEFT", "Gauche", 0x040),
+            b("RIGHT", "Droite", 0x080),
+            b("A", "A", 0x100),
+            b("X", "X", 0x200),
+            b("L", "L", 0x400),
+            b("R", "R", 0x800),
+        ],
+        // Par position : le bouton du bas de la manette est B, celui de droite A…
+        keys: keys! {
+            PAD_A => "B", PAD_B => "A", PAD_X => "Y", PAD_Y => "X", PAD_LB => "L", PAD_RB => "R",
+            PAD_LT => "L", PAD_RT => "R", PAD_START => "START", PAD_BACK => "SELECT",
+            K_Z => "B", K_X => "A", K_A => "Y", K_S => "X", K_Q => "L", K_W => "R", K_ENTER => "START", K_RSHIFT => "SELECT",
+        },
+        aspect: 4.0 / 3.0,
+        layers: true,
+    },
+    System {
+        id: "md",
+        name: "Mega Drive",
+        short: "MD",
+        extensions: &["md", "gen", "smd", "bin"],
+        buttons: &[
+            b("A", "A", 0x01),
+            b("B", "B", 0x02),
+            b("C", "C", 0x04),
+            b("START", "Start", 0x08),
+            b("UP", "Haut", 0x10),
+            b("DOWN", "Bas", 0x20),
+            b("LEFT", "Gauche", 0x40),
+            b("RIGHT", "Droite", 0x80),
+        ],
+        // Par position : X, A, B de la manette (rangée gauche, bas, droite) pour A, B, C.
+        keys: keys! {
+            PAD_X => "A", PAD_A => "B", PAD_B => "C", PAD_Y => "A", PAD_RB => "C", PAD_START => "START",
+            K_A => "A", K_Z => "A", K_S => "B", K_X => "B", K_D => "C", K_C => "C", K_ENTER => "START",
+        },
+        aspect: 4.0 / 3.0,
+        layers: false,
+    },
+    System {
+        id: "n64",
+        name: "Nintendo 64",
+        short: "N64",
+        extensions: &["z64", "n64", "v64"],
+        // Bits 0-13 : boutons (core/src/n64/bus.rs) ; 16-19 : stick analogique poussé à fond.
+        buttons: &[
+            b("A", "A", 1 << 0),
+            b("B", "B", 1 << 1),
+            b("Z", "Z", 1 << 2),
+            b("START", "Start", 1 << 3),
+            b("DUP", "Croix haut", 1 << 4),
+            b("DDOWN", "Croix bas", 1 << 5),
+            b("DLEFT", "Croix gauche", 1 << 6),
+            b("DRIGHT", "Croix droite", 1 << 7),
+            b("L", "L", 1 << 8),
+            b("R", "R", 1 << 9),
+            b("CU", "C haut", 1 << 10),
+            b("CD", "C bas", 1 << 11),
+            b("CL", "C gauche", 1 << 12),
+            b("CR", "C droite", 1 << 13),
+            b("LEFT", "Stick gauche", 1 << 16),
+            b("RIGHT", "Stick droite", 1 << 17),
+            b("UP", "Stick haut", 1 << 18),
+            b("DOWN", "Stick bas", 1 << 19),
+        ],
+        keys: keys! {
+            PAD_A => "A", PAD_X => "B", PAD_B => "CR", PAD_Y => "CU", PAD_LT => "Z", PAD_LB => "L",
+            PAD_RB => "R", PAD_RT => "R", PAD_START => "START",
+            PAD_RS_UP => "CU", PAD_RS_DOWN => "CD", PAD_RS_LEFT => "CL", PAD_RS_RIGHT => "CR",
+            K_X => "A", K_Z => "B", K_A => "Z", K_S => "R", K_Q => "L",
+            K_I => "CU", K_K => "CD", K_J => "CL", K_L => "CR", K_ENTER => "START",
+        },
+        aspect: 4.0 / 3.0,
+        layers: false,
+    },
+];
+
+
+/// Système reconnu d'après l'extension (minuscules, sans le point).
+pub fn for_extension(ext: &str) -> Option<&'static System> {
+    let ext = ext.to_ascii_lowercase();
+    ALL.iter().find(|s| s.extensions.contains(&ext.as_str()))
+}
+
+impl System {
+    pub fn button(&self, id: &str) -> Option<&Button> {
+        self.buttons.iter().find(|b| b.id == id)
+    }
+}
+
+/// Filtres d'agrandissement (indices de `romcloud_emu::filter::Filter::from_index`).
+pub const FILTERS: &[&str] = &["Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6"];
+/// xBRZ sur chaque plan, indices 9 à 13.
+pub const LAYER_FILTERS: &[&str] = &["xBRZ ×2 par plans", "xBRZ ×3 par plans", "xBRZ ×4 par plans", "xBRZ ×5 par plans", "xBRZ ×6 par plans"];
