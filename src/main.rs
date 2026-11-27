@@ -47,6 +47,7 @@ const ID_RESET: usize = 201;
 const ID_INFO: usize = 202;
 const ID_SYSTEM: usize = 210; // 210..220 : rouvrir le jeu comme ce système
 const ID_FILTER: usize = 300; // 300..314
+const ID_SCALE: usize = 340; // 340..345
 const ID_FULLSCREEN: usize = 320;
 const ID_SIZE: usize = 330; // 331..335 : ×1..×5
 const ID_KEYS: usize = 400;
@@ -354,6 +355,14 @@ impl App {
             }
         }
         sub(view, filters, "&Lissage des pixels");
+        if three_d {
+            let scales = CreatePopupMenu();
+            let cur = self.scale_pref();
+            for (i, (k, name)) in systems::SCALES.iter().enumerate() {
+                add(scales, ID_SCALE + i, name, check(cur == *k));
+            }
+            sub(view, scales, "&Résolution interne");
+        }
         add(view, ID_FULLSCREEN, "&Plein écran\tF11", check(self.fullscreen.is_some()));
         let size = CreatePopupMenu();
         for k in 1..=5 {
@@ -464,8 +473,19 @@ impl App {
         }
     }
 
+    /// Résolution interne gardée pour le système du jeu (1 : console).
+    fn scale_pref(&self) -> u32 {
+        let Some(g) = &self.game else { return 1 };
+        let k = self.settings.int(&format!("résolution.{}", g.sys.id), 1) as u32;
+        if systems::SCALES.iter().any(|s| s.0 == k) { k } else { 1 }
+    }
+
     fn apply_filter(&mut self) {
         let i = self.filter_pref();
+        let scale = self.scale_pref();
+        if let Some(g) = &mut self.game {
+            g.machine.set_internal_scale(scale);
+        }
         let Some(g) = &mut self.game else { return };
         let i = if !g.sys.layers && g.sys.id != "n64" && i >= systems::FILTERS.len() as i32 { 0 } else { i };
         self.filter = if g.sys.id == "n64" {
@@ -816,6 +836,14 @@ impl App {
             _ if (ID_SYSTEM..ID_SYSTEM + systems::ALL.len()).contains(&id) => {
                 if let Some(p) = self.last_path.clone() {
                     self.open(&p, Some(&systems::ALL[id - ID_SYSTEM]));
+                }
+            }
+            _ if (ID_SCALE..ID_SCALE + systems::SCALES.len()).contains(&id) => {
+                if let Some(g) = &self.game {
+                    let k = format!("résolution.{}", g.sys.id);
+                    self.settings.set(&k, systems::SCALES[id - ID_SCALE].0.to_string());
+                    self.apply_filter();
+                    unsafe { self.build_menu() };
                 }
             }
             _ if (ID_FILTER..ID_FILTER + 14).contains(&id) => {

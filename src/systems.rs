@@ -211,5 +211,14 @@ pub const FILTERS_3D: &[&str] = &[
     "Plus proche voisin ×6 + bilinéaire",
 ];
 
+/// Résolutions internes (images en 3D) : facteurs et noms.
+pub const SCALES: &[(u32, &str)] = &[
+    (1, "×1 (résolution de la console)"),
+    (2, "×2"),
+    (4, "×4"),
+    (6, "×6"),
+    (8, "×8"),
+];
+
 /// xBRZ sur chaque plan, indices 9 à 13.
 pub const LAYER_FILTERS: &[&str] = &["xBRZ ×2 par plans", "xBRZ ×3 par plans", "xBRZ ×4 par plans", "xBRZ ×5 par plans", "xBRZ ×6 par plans"];
