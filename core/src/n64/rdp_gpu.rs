@@ -48,7 +48,19 @@ struct GImg {
     version: u64,
 }
 
+/// Mesure sur le processeur graphique (N64_GPU_TIME) : horodatages autour des passes, lus après chaque
+/// envoi (lent : pour les essais seulement). Durées : dessin, report, recopie, affichage.
+struct Tq {
+    set: wgpu::QuerySet,
+    res: wgpu::Buffer,
+    rb: wgpu::Buffer,
+    next: std::cell::Cell<u32>,
+    period: f32,
+    t: std::cell::RefCell<[f64; 4]>,
+}
+
 pub struct GpuRdp {
+    tq: Option<Tq>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     /// Affichage sur le processeur graphique (créé à la demande de l'application) : l'image affichée
@@ -153,10 +165,11 @@ impl GpuRdp {
         // Programmes compilés gardés sur disque (Vulkan) : leur création coûte ~130 ms chacun sur le
         // téléphone la première fois.
         let cache_ok = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+        let time_ok = std::env::var_os("N64_GPU_TIME").is_some() && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rdp"),
             required_limits: limits.clone(),
-            required_features: if cache_ok { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() },
+            required_features: (if cache_ok { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() }) | if time_ok { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
             ..Default::default()
         }))
         .map_err(|e| format!("processeur graphique refusé : {e}"))?;
@@ -206,7 +219,16 @@ impl GpuRdp {
         // Lecture : créée en premier, 8 Mo (agrandie au besoin).
         let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: 8 << 20, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let touched = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dessinés"), size: (arena_px as u64 / 32) * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let tq = time_ok.then(|| Tq {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor { label: Some("mesure"), ty: wgpu::QueryType::Timestamp, count: 128 }),
+            res: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 1024, usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }),
+            rb: device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 1024, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            next: Default::default(),
+            period: queue.get_timestamp_period(),
+            t: Default::default(),
+        });
         Ok(GpuRdp {
+            tq,
             instance,
             adapter,
             view: None,
@@ -468,12 +490,14 @@ impl GpuRdp {
         let bg = self.bind([&empty, &empty, &empty, &empty, &empty], &params, &iob);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            let mut pass = enc.begin_compute_pass(&Default::default());
+            let mut pass = enc.begin_compute_pass(&self.cpd());
             pass.set_pipeline(&self.upload);
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
+        self.tq_end(&mut enc);
         self.queue.submit([enc.finish()]);
+        self.tq_collect(1);
     }
 
     /// Début d'une primitive sur l'image `color` (adresse, largeur, octets) et la profondeur `z` ; le
@@ -675,7 +699,7 @@ impl GpuRdp {
             let bg = self.pool_bg.clone().unwrap();
             let mut enc = self.device.create_command_encoder(&Default::default());
             {
-                let mut pass = enc.begin_compute_pass(&Default::default());
+                let mut pass = enc.begin_compute_pass(&self.cpd());
                 pass.set_bind_group(0, &bg, &[0]);
                 for (i, (rw, rh, _)) in dispatch.iter().enumerate() {
                     pass.set_pipeline(&pipes[i]);
@@ -683,7 +707,9 @@ impl GpuRdp {
                     pass.dispatch_workgroups(*rw * k, (*rh * k * 8).div_ceil(16), 1);
                 }
             }
+            self.tq_end(&mut enc);
             self.queue.submit([enc.finish()]);
+            self.tq_collect(0);
         }
         self.prims.clear();
         self.states.clear();
@@ -746,9 +772,10 @@ impl GpuRdp {
         self.prof[2] += t0.elapsed();
         if self.prof_n[2] % 500 == 0 && (cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some()) {
             log_line(&format!(
-                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s",
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s{}",
                 self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_launched, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
-                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64()
+                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(),
+                self.tq.as_ref().map(|t| { let v = t.t.borrow(); format!(" ; mesuré sur le processeur graphique : dessin {:.2} s, report {:.2} s, recopie {:.2} s, affichage {:.2} s", v[0], v[1], v[2], v[3]) }).unwrap_or_default()
             ));
         }
     }
@@ -804,11 +831,12 @@ impl GpuRdp {
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &iob, offset: at, size: wgpu::BufferSize::new(bytes) }) },
                 ],
             });
-            let mut pass = enc.begin_compute_pass(&Default::default());
+            let mut pass = enc.begin_compute_pass(&self.cpd());
             pass.set_pipeline(&self.resolve);
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
+        self.tq_end(&mut enc);
         if sync {
             let out = self.read(&iob, total, enc);
             self.apply(&items, bytemuck::cast_slice(&out), rdram);
@@ -821,6 +849,7 @@ impl GpuRdp {
             dst.slice(..).map_async(wgpu::MapMode::Read, move |_| r2.store(true, std::sync::atomic::Ordering::Release));
             self.pending.push_back(Pending { buf: dst, items, ready });
         }
+        self.tq_collect(2);
     }
 
     /// Pixels relus (valeur et drapeau, voir le nuanceur) écrits en RDRAM et dans les copies natives.
@@ -877,6 +906,54 @@ impl GpuRdp {
         }
     }
 
+    /// Passe de calcul, horodatée en mode mesure.
+    fn cpd(&self) -> wgpu::ComputePassDescriptor<'_> {
+        match &self.tq {
+            Some(t) if t.next.get() + 2 <= 128 => {
+                let i = t.next.get();
+                t.next.set(i + 2);
+                wgpu::ComputePassDescriptor {
+                    label: None,
+                    timestamp_writes: Some(wgpu::ComputePassTimestampWrites { query_set: &t.set, beginning_of_pass_write_index: Some(i), end_of_pass_write_index: Some(i + 1) }),
+                }
+            }
+            _ => Default::default(),
+        }
+    }
+
+    /// Horodatages des passes de `enc` recopiés pour la lecture (avant l'envoi).
+    fn tq_end(&self, enc: &mut wgpu::CommandEncoder) {
+        if let Some(t) = &self.tq {
+            let n = t.next.get();
+            if n > 0 {
+                enc.resolve_query_set(&t.set, 0..n, &t.res, 0);
+                enc.copy_buffer_to_buffer(&t.res, 0, &t.rb, 0, n as u64 * 8);
+            }
+        }
+    }
+
+    /// Après l'envoi : durées lues (attente) et ajoutées à la catégorie `cat`.
+    fn tq_collect(&self, cat: usize) {
+        let Some(t) = &self.tq else { return };
+        let n = t.next.get() as usize;
+        if n == 0 {
+            return;
+        }
+        t.next.set(0);
+        let sl = t.rb.slice(..n as u64 * 8);
+        sl.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if let Ok(v) = sl.get_mapped_range() {
+            let ts: &[u64] = bytemuck::cast_slice(&v);
+            let mut ns = 0f64;
+            for p in ts.chunks_exact(2) {
+                ns += p[1].saturating_sub(p[0]) as f64 * t.period as f64;
+            }
+            t.t.borrow_mut()[cat] += ns / 1e9;
+        }
+        t.rb.unmap();
+    }
+
     /// Affichage sur le processeur graphique (le même pour toute la partie).
     pub fn view(&mut self) -> std::sync::Arc<crate::gpu_view::GpuView> {
         if self.view.is_none() {
@@ -913,12 +990,14 @@ impl GpuRdp {
         let bg = self.bind([&empty, &empty, &empty, &empty, &empty], &params, &iob);
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
-            let mut pass = enc.begin_compute_pass(&Default::default());
+            let mut pass = enc.begin_compute_pass(&self.cpd());
             pass.set_pipeline(&self.present);
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
+        self.tq_end(&mut enc);
         self.queue.submit([enc.finish()]);
+        self.tq_collect(3);
         self.prof[3] += t0.elapsed();
         self.prof_n[3] += 1;
         Some((ow, oh))
