@@ -198,5 +198,10 @@ impl System {
 
 /// Filtres d'agrandissement (indices de `romcloud_emu::filter::Filter::from_index`).
 pub const FILTERS: &[&str] = &["Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6"];
+/// Images en 3D (Nintendo 64) : pas d'agrandissement des pixels (fait pour les dessins en pixels, il
+/// déforme la 3D et coûte cher) ; image nette, lissée par l'écran, ou « lissage net » (pixels répétés
+/// d'un facteur entier, l'écran ne lissant que le reste).
+pub const SMOOTH_ONLY: &[&str] = &["Aucun (pixels nets)", "Lissé (écran)", "Lissé net"];
+
 /// xBRZ sur chaque plan, indices 9 à 13.
 pub const LAYER_FILTERS: &[&str] = &["xBRZ ×2 par plans", "xBRZ ×3 par plans", "xBRZ ×4 par plans", "xBRZ ×5 par plans", "xBRZ ×6 par plans"];
