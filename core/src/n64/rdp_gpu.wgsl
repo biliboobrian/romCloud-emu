@@ -433,6 +433,25 @@ fn z_test(s: u32, z: u32) -> bool {
     return true;
 }
 
+// Pixel caché (comparaison de profondeur ratée, sans rien changer) : testé avant les textures et le
+// combineur, qui ne servent alors à rien (le pixel est rejeté quoi qu'il arrive).
+fn z_hidden(s: u32, z_in: u32) -> bool {
+    let m = mlo(s);
+    if (m & (1u << 4u)) == 0u || !has_z {
+        return false;
+    }
+    var z = z_in;
+    if (m & (1u << 2u)) != 0u {
+        z = su(s, 18u) << 3u;
+    }
+    let old = zv & 0xFFFFu;
+    let zz = min(z >> 2u, 0xFFFFu);
+    if ((m >> 10u) & 3u) == 3u {
+        return !(zz <= old + 64u && zz + 64u >= old);
+    }
+    return zz > old;
+}
+
 fn shade_pixel(s: u32, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>, z_in: u32) {
     let two = cycle_type(s) == 1u;
     var c = combine(s, 0u, vec4<i32>(0), shade, t0, t1);
@@ -563,6 +582,13 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         }
         let dy = f32(y) / kf - y_top;
         let dx = f32(x) / kf - (xh + dxhdy * dy);
+        var z = 0u;
+        if (flags & 4u) != 0u {
+            z = min(u32(max(attr(p, 7u, dx, dy) * 8.0, 0.0)), 0x3FFFFu);
+        }
+        if z_hidden(s, z) {
+            return;
+        }
         var shade = vec4<i32>(0);
         if (flags & 1u) != 0u {
             shade = clamp(vec4<i32>(i32(attr(p, 0u, dx, dy)), i32(attr(p, 1u, dx, dy)), i32(attr(p, 2u, dx, dy)), i32(attr(p, 3u, dx, dy))), vec4<i32>(0), vec4<i32>(255));
@@ -585,10 +611,6 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
             if use_t.y {
                 t1 = tex_sample(s, (tile + 1u) & 7u, KIND1, i32(ts), i32(tt));
             }
-        }
-        var z = 0u;
-        if (flags & 4u) != 0u {
-            z = min(u32(max(attr(p, 7u, dx, dy) * 8.0, 0.0)), 0x3FFFFu);
         }
         shade_pixel(s, shade, t0, t1, z);
         return;
@@ -619,6 +641,9 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         return;
     }
     // Rectangle texturé.
+    if cycle_type(s) != 2u && z_hidden(s, su(s, 18u) << 3u) {
+        return;
+    }
     let s0 = pi(p, 42u);
     let t0_ = pi(p, 43u);
     let dsdx = pi(p, 44u);
