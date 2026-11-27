@@ -71,7 +71,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: 
     let sig2 = mk(&mut b, &[I64, I32, I32]);
     let sig3 = mk(&mut b, &[I64, I32, I32, I32]);
     let sig4 = mk(&mut b, &[I64, I32, I32, I32, I32]);
-    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4 };
+    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4, rc: [None; 32], vc: [None; 32], ac: [None; 2] };
     let mut pc = start & 0xFFC;
     let mut count: u32 = 0;
     loop {
@@ -121,6 +121,11 @@ struct Emitter<'a> {
     sig2: SigRef,
     sig3: SigRef,
     sig4: SigRef,
+    /// Valeurs gardées pendant le bloc (registres scalaires, vectoriels, accumulateur haut/milieu et bas)
+    /// et drapeau « changée » : écrites dans l'état avant un appel au runtime et à la sortie du bloc.
+    rc: [Option<(Value, bool)>; 32],
+    vc: [Option<(Value, bool)>; 32],
+    ac: [Option<([Value; 2], bool)>; 2],
 }
 
 impl Emitter<'_> {
@@ -131,14 +136,75 @@ impl Emitter<'_> {
         if i == 0 {
             return self.k(0);
         }
-        self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, o::R + 4 * i as i32)
+        if let Some((v, _)) = self.rc[i] {
+            return v;
+        }
+        let v = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, o::R + 4 * i as i32);
+        self.rc[i] = Some((v, false));
+        v
     }
     fn set_r(&mut self, i: usize, v: Value) {
         if i != 0 {
-            self.b.ins().store(MemFlagsData::trusted(), v, self.ctx, o::R + 4 * i as i32);
+            self.rc[i] = Some((v, true));
         }
     }
+    /// Registre scalaire changé écrit dans l'état (gardé).
+    fn flush_r(&mut self, i: usize) {
+        if let Some((v, true)) = self.rc[i] {
+            self.b.ins().store(MemFlagsData::trusted(), v, self.ctx, o::R + 4 * i as i32);
+            self.rc[i] = Some((v, false));
+        }
+    }
+    fn flush_v(&mut self, i: usize) {
+        if let Some((v, true)) = self.vc[i] {
+            self.b.ins().store(Self::vfl(), v, self.ctx, o::VR + 16 * i as i32);
+            self.vc[i] = Some((v, false));
+        }
+    }
+    /// Valeurs changées écrites dans l'état ; `mark` : elles comptent ensuite comme écrites (faux à une
+    /// sortie : les autres chemins du bloc écrivent les leurs).
+    fn flush_all(&mut self, mark: bool) {
+        for i in 1..32 {
+            if let Some((v, true)) = self.rc[i] {
+                self.b.ins().store(MemFlagsData::trusted(), v, self.ctx, o::R + 4 * i as i32);
+                if mark {
+                    self.rc[i] = Some((v, false));
+                }
+            }
+        }
+        for i in 0..32 {
+            if let Some((v, true)) = self.vc[i] {
+                self.b.ins().store(Self::vfl(), v, self.ctx, o::VR + 16 * i as i32);
+                if mark {
+                    self.vc[i] = Some((v, false));
+                }
+            }
+        }
+        for (k, off) in [o::ACC_HM, o::ACC_L].into_iter().enumerate() {
+            if let Some((v, true)) = self.ac[k] {
+                self.b.ins().store(Self::vfl(), v[0], self.ctx, off);
+                self.b.ins().store(Self::vfl(), v[1], self.ctx, off + 16);
+                if mark {
+                    self.ac[k] = Some((v, false));
+                }
+            }
+        }
+    }
+    fn forget_all(&mut self) {
+        self.rc = [None; 32];
+        self.vc = [None; 32];
+        self.ac = [None; 2];
+    }
+    /// Appel d'une routine du runtime qui lit et change l'état : valeurs gardées écrites avant, relues
+    /// après (à n'appeler que sur le chemin principal du bloc).
     fn call(&mut self, sig: SigRef, index: usize, args: &[Value]) -> Value {
+        self.flush_all(true);
+        let r = self.call_raw(sig, index, args);
+        self.forget_all();
+        r
+    }
+    /// Appel d'une routine qui ne touche pas aux registres gardés (DMEM, ou registre préparé à part).
+    fn call_raw(&mut self, sig: SigRef, index: usize, args: &[Value]) -> Value {
         let p = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::HELPERS + 8 * index as i32);
         let c = self.b.ins().call_indirect(sig, p, args);
         self.b.inst_results(c)[0]
@@ -206,12 +272,12 @@ impl Emitter<'_> {
         let slow_v = match store {
             Some(v) => {
                 let sig = self.sig3;
-                self.call(sig, H_STORE, &[ctx, addr, v, kv]);
+                self.call_raw(sig, H_STORE, &[ctx, addr, v, kv]);
                 self.k(0)
             }
             None => {
                 let sig = self.sig2;
-                self.call(sig, H_LOAD, &[ctx, addr, kv])
+                self.call_raw(sig, H_LOAD, &[ctx, addr, kv])
             }
         };
         self.b.ins().jump(done, &[slow_v.into()]);
@@ -237,6 +303,9 @@ impl Emitter<'_> {
             return false;
         }
         let off = (((op & 0x7F) as i32) << 25 >> 25) * size as i32;
+        // Le chemin direct lit/écrit vt dans l'état ; la routine lit aussi le registre de base.
+        self.flush_r(base);
+        self.flush_v(vt as usize);
         let b = self.r(base);
         let o_ = self.k(off as u32);
         let addr = self.b.ins().iadd(b, o_);
@@ -278,9 +347,12 @@ impl Emitter<'_> {
         let opv = self.k(op);
         let ctx = self.ctx;
         let s = self.sig1;
-        self.call(s, if load { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
+        self.call_raw(s, if load { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(done);
+        if load {
+            self.vc[vt as usize] = None;
+        }
         true
     }
 
@@ -294,17 +366,30 @@ impl Emitter<'_> {
         MemFlagsData::new().with_notrap()
     }
     fn load_v(&mut self, reg: u32) -> Value {
-        self.b.ins().load(I16X8, Self::vfl(), self.ctx, o::VR + 16 * reg as i32)
+        if let Some((v, _)) = self.vc[reg as usize] {
+            return v;
+        }
+        let v = self.b.ins().load(I16X8, Self::vfl(), self.ctx, o::VR + 16 * reg as i32);
+        self.vc[reg as usize] = Some((v, false));
+        v
     }
     fn store_v(&mut self, reg: u32, v: Value) {
-        self.b.ins().store(Self::vfl(), v, self.ctx, o::VR + 16 * reg as i32);
+        self.vc[reg as usize] = Some((v, true));
     }
+    /// Accumulateur : `off` vaut o::ACC_HM ou o::ACC_L.
     fn load_pair(&mut self, off: i32) -> [Value; 2] {
-        [self.b.ins().load(I32X4, Self::vfl(), self.ctx, off), self.b.ins().load(I32X4, Self::vfl(), self.ctx, off + 16)]
+        debug_assert!(off == o::ACC_HM || off == o::ACC_L);
+        let k = (off == o::ACC_L) as usize;
+        if let Some((v, _)) = self.ac[k] {
+            return v;
+        }
+        let v = [self.b.ins().load(I32X4, Self::vfl(), self.ctx, off), self.b.ins().load(I32X4, Self::vfl(), self.ctx, off + 16)];
+        self.ac[k] = Some((v, false));
+        v
     }
     fn store_pair(&mut self, off: i32, v: [Value; 2]) {
-        self.b.ins().store(Self::vfl(), v[0], self.ctx, off);
-        self.b.ins().store(Self::vfl(), v[1], self.ctx, off + 16);
+        debug_assert!(off == o::ACC_HM || off == o::ACC_L);
+        self.ac[(off == o::ACC_L) as usize] = Some((v, true));
     }
     fn vconst16(&mut self, lanes: [u16; 8]) -> Value {
         let bytes: Vec<u8> = lanes.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -320,11 +405,13 @@ impl Emitter<'_> {
         match e {
             0 | 1 => self.load_v(vt),
             8..=15 => {
-                let x = self.b.ins().load(I16, Self::vfl(), self.ctx, o::VR + 16 * vt as i32 + 2 * (e as i32 & 7));
+                let v = self.load_v(vt);
+                let x = self.b.ins().extractlane(v, (e & 7) as u8);
                 self.b.ins().splat(I16X8, x)
             }
             _ => {
-                let v = self.b.ins().load(I8X16, Self::vfl(), self.ctx, o::VR + 16 * vt as i32);
+                let v16 = self.load_v(vt);
+                let v = self.b.ins().bitcast(I8X16, MemFlagsData::new().with_endianness(Endianness::Little), v16);
                 let mut mask = Vec::with_capacity(16);
                 for i in 0..8usize {
                     let src = super::rsp::sel(e, i) as u8;
@@ -428,7 +515,9 @@ impl Emitter<'_> {
             let x = if f == 51 {
                 self.b.ins().extractlane(t, de as u8)
             } else {
-                let x = self.b.ins().uload16(I32, fl, self.ctx, o::VR + 16 * vt as i32 + 2 * (e as i32 & 7));
+                let tv = self.load_v(vt);
+                let x = self.b.ins().extractlane(tv, (e & 7) as u8);
+                let x = self.b.ins().uextend(I32, x);
                 let sh = self.k(16);
                 let x = self.b.ins().ishl(x, sh);
                 self.b.ins().store(fl, x, self.ctx, o::DIV_IN);
@@ -436,7 +525,9 @@ impl Emitter<'_> {
                 self.b.ins().store(fl, one, self.ctx, o::DIV_DP);
                 self.b.ins().load(I16, fl, self.ctx, o::DIV_OUT)
             };
-            self.b.ins().store(fl, x, self.ctx, o::VR + 16 * vd as i32 + 2 * de);
+            let d = self.load_v(vd);
+            let d = self.b.ins().insertlane(d, x, de as u8);
+            self.store_v(vd, d);
             return true;
         }
         let s = self.load_v(vs);
@@ -681,6 +772,7 @@ impl Emitter<'_> {
     }
 
     fn exit_dyn(&mut self, target: Value, count: u32) {
+        self.flush_all(false);
         let m = self.k(0xFFC);
         let t = self.b.ins().band(target, m);
         let fl = MemFlagsData::trusted();
