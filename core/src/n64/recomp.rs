@@ -71,7 +71,13 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
     let sig_load = mk(&mut b, &[I64, I32, I32], I64);
     let sig_store = mk(&mut b, &[I64, I32, I64, I32], I32);
     let sig_op = mk(&mut b, &[I64, I32], I32);
-    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr, rc: [None; 32], fc: Vec::new(), fpu_ok: false };
+    // Pointeurs de la RDRAM et des pages de code, et accès directs actifs : fixes pendant le bloc.
+    let fl0 = MemFlagsData::trusted();
+    let rdram_ptr = b.ins().load(I64, fl0, ctx, o::RDRAM_PTR);
+    let pages_ptr = b.ins().load(I64, fl0, ctx, o::CODE_PAGES_PTR);
+    let z64 = b.ins().iconst(I64, 0);
+    let direct_on = b.ins().icmp(IntCC::NotEqual, rdram_ptr, z64);
+    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr, rc: [None; 32], fc: Vec::new(), fpu_ok: false, rdram_ptr, pages_ptr, direct_on };
     let zero8 = e.b.ins().iconst(I8, 0);
     e.b.ins().store(MemFlagsData::trusted(), zero8, ctx, o::FAULT);
 
@@ -177,6 +183,9 @@ struct Emitter<'a> {
     fc: Vec<(i32, Type, Value, bool)>,
     /// FPU déjà reconnue utilisable dans ce bloc (Status ne change que par le runtime).
     fpu_ok: bool,
+    rdram_ptr: Value,
+    pages_ptr: Value,
+    direct_on: Value,
 }
 
 impl Emitter<'_> {
@@ -664,9 +673,7 @@ impl Emitter<'_> {
         }
         let maxp = self.k32(0x0080_0000 - size);
         let in_ram = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, y, maxp);
-        let ptr = self.load_at(o::RDRAM_PTR);
-        let z64 = self.k64(0);
-        let on = self.b.ins().icmp(IntCC::NotEqual, ptr, z64);
+        let (ptr, on) = (self.rdram_ptr, self.direct_on);
         let c = self.b.ins().band(in_ram, on);
         (c, y, ptr)
     }
@@ -733,7 +740,7 @@ impl Emitter<'_> {
         self.b.ins().brif(ok, check, &[], slow, &[]);
         // Page sans code traduit : écriture directe.
         self.b.switch_to_block(check);
-        let pages = self.load_at(o::CODE_PAGES_PTR);
+        let pages = self.pages_ptr;
         let sh = self.k32(super::bus::CODE_SHIFT);
         let page = self.b.ins().ushr(phys, sh);
         let page64 = self.b.ins().uextend(I64, page);
