@@ -83,6 +83,12 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
             break;
         }
         let op = code(pc);
+        // Saut en fin de page : son créneau est sur la page suivante, qui peut être ailleurs (TLB) ; il
+        // commence son propre bloc, traduit avec l'adresse physique du créneau.
+        if is_branch(op) && pc & 0xFFF == 0xFFC && count > 0 {
+            e.exit_const(pc, count);
+            break;
+        }
         if is_branch(op) {
             count += 1;
             e.branch(op, pc, code(pc + 4), count);

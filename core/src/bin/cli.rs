@@ -149,12 +149,18 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     let mut next = 0;
     let mut audio = Vec::new();
     let t = Instant::now();
+    let mut slow: Vec<(u32, f64)> = Vec::new();
     for f in 0..frames {
         while next < inputs.len() && inputs[next].0 <= f {
             buttons = inputs[next].1;
             next += 1;
         }
+        let tf = Instant::now();
         m.run_frame(buttons);
+        let dt = tf.elapsed().as_secs_f64() * 1000.0;
+        if dt > 1000.0 / info.fps {
+            slow.push((f, dt));
+        }
         m.take_audio(&mut audio);
         if let Some((every, d)) = &png_every {
             if f % every == 0 {
@@ -166,6 +172,11 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     }
     let secs = t.elapsed().as_secs_f64();
     println!("{frames} images en {secs:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", frames as f64 / secs, frames as f64 / secs / info.fps);
+    if !slow.is_empty() {
+        let worst = slow.iter().cloned().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
+        let list: Vec<String> = slow.iter().take(40).map(|(f, d)| format!("{f}:{d:.0}")).collect();
+        println!("images trop lentes : {} (pire {:.1} ms à l'image {}) {}", slow.len(), worst.1, worst.0, list.join(" "));
+    }
     println!("{}", m.stats());
     if verify {
         for line in m.verify_report() {

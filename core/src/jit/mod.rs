@@ -41,8 +41,15 @@ impl Hasher for KeyHasher {
 }
 
 pub fn make_isa() -> Result<OwnedTargetIsa, String> {
+    make_isa_opt("speed")
+}
+
+/// `opt` : niveau d'optimisation de Cranelift (« speed », ou « none » : traduction plus rapide ; JIT_OPT
+/// le remplace pour les essais).
+pub fn make_isa_opt(opt: &str) -> Result<OwnedTargetIsa, String> {
     let mut flags = settings::builder();
-    flags.set("opt_level", "speed").map_err(|e| e.to_string())?;
+    let opt = std::env::var("JIT_OPT").unwrap_or_else(|_| opt.to_string());
+    flags.set("opt_level", &opt).map_err(|e| e.to_string())?;
     flags.set("enable_probestack", "false").map_err(|e| e.to_string())?;
     flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let builder = cranelift_native::builder().map_err(|e| format!("processeur non géré : {e}"))?;
@@ -70,7 +77,12 @@ pub struct Jit {
 impl Jit {
     /// `cache_dir` : dossier du jeu où le code traduit est gardé (et la mémoire exécutable, sur Android).
     pub fn new(cache_dir: Option<&Path>, rom_hash: u64) -> Result<Jit, String> {
-        let isa = make_isa()?;
+        Self::with_opt(cache_dir, rom_hash, "speed")
+    }
+
+    /// Comme `new`, avec le niveau d'optimisation donné.
+    pub fn with_opt(cache_dir: Option<&Path>, rom_hash: u64, opt: &str) -> Result<Jit, String> {
+        let isa = make_isa_opt(opt)?;
         let memory = ExecMemory::new(cache_dir)?;
         let mut jit = Jit {
             isa,

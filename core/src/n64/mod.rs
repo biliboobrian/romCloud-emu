@@ -43,8 +43,12 @@ pub struct N64 {
     /// identique (données voisines écrites, module rechargé).
     retired: HashMap<u32, Vec<(BlockFn, u32, u64)>>,
     /// Blocs traduits sous le TLB : (adresse virtuelle, physique) → fonction, et l'inverse par clé.
-    tlb_blocks: HashMap<(u32, u32), BlockFn>,
-    tlb_keys: HashMap<u32, (u32, u32)>,
+    /// Blocs des adresses traduites par le TLB : (PC, adresse physique | mode FPU, adresse physique du
+    /// créneau d'un saut en fin de page ou 0).
+    tlb_blocks: HashMap<(u32, u32, u32), BlockFn>,
+    /// Blocs du RSP par adresse, avec les mots de code qu'ils couvrent.
+    rsp_by_code: HashMap<u32, Vec<(Vec<u32>, BlockFn)>>,
+    tlb_keys: HashMap<u32, (u32, u32, u32)>,
     /// Cache direct des blocs des segments directs : (PC, mode FR, fonction) par adresse.
     fast_blocks: Vec<(u64, bool, usize)>,
     /// Cache direct des blocs du RSP pour le microcode courant : fonction par adresse (0 : vide).
@@ -317,6 +321,7 @@ impl N64 {
             block_info: HashMap::new(),
             retired: HashMap::new(),
             tlb_blocks: HashMap::new(),
+            rsp_by_code: HashMap::new(),
             tlb_keys: HashMap::new(),
             idle_blocks: std::collections::HashSet::new(),
             fast_blocks: vec![(u64::MAX, false, 0); 1 << 14],
@@ -365,7 +370,9 @@ impl N64 {
             compiled: 0,
         });
         if recompile {
-            n.jit = Some(Jit::new(dir, crate::jit::hash(&n.bus.rom))?);
+            // Sans optimisations : blocs courts (registres en mémoire) aussi rapides, traduits bien plus
+            // vite (moins d'à-coups quand du code nouveau arrive).
+            n.jit = Some(Jit::with_opt(dir, crate::jit::hash(&n.bus.rom), "none")?);
         }
         let h = &mut n.cpu.helpers;
         h[recomp::H_LOAD] = h_load as *const () as usize;
@@ -518,6 +525,21 @@ impl N64 {
         match self.rsp_blocks.get(&(self.imem_hash, pc)) {
             Some(&f) => f,
             None => {
+                // Même code à cette adresse sous une autre mémoire de code (le microcode charge des
+                // morceaux à la demande) : bloc repris sans retraduction.
+                let word = |imem: &[u8], a: u32| {
+                    let i = (a & 0xFFC) as usize;
+                    u32::from_be_bytes([imem[i], imem[i + 1], imem[i + 2], imem[i + 3]])
+                };
+                if let Some(list) = self.rsp_by_code.get(&pc) {
+                    for (words, f) in list {
+                        if words.iter().enumerate().all(|(i, &w)| word(&self.bus.imem, pc + 4 * i as u32) == w) {
+                            let f = *f;
+                            self.rsp_blocks.insert((self.imem_hash, pc), f);
+                            return f;
+                        }
+                    }
+                }
                 let jit = self.jit.as_mut().unwrap();
                 let imem = &self.bus.imem;
                 let code = |a: u32| {
@@ -532,6 +554,9 @@ impl N64 {
                     Err(e) => panic!("RSP : bloc {pc:03X} non traduit : {e}"),
                 };
                 self.rsp_blocks.insert((self.imem_hash, pc), f);
+                // Mots lus par le bloc (créneau de retard compris).
+                let words: Vec<u32> = (0..built.instructions as u32 + 1).map(|i| word(&self.bus.imem, pc + 4 * i)).collect();
+                self.rsp_by_code.entry(pc).or_default().push((words, f));
                 f
             }
         }
@@ -677,6 +702,21 @@ impl N64 {
             }
         };
         let direct = matches!(pc >> 29, 4 | 5);
+        // Saut sur le dernier mot d'une page traduite par le TLB : le créneau de retard est lu à son
+        // adresse physique (page suivante) ; s'il n'est pas couvert, l'exception est levée comme par le
+        // processeur (EPC sur le saut, bit BD).
+        let mut slot_paddr = 0u32;
+        if !direct && pc & 0xFFF == 0xFFC {
+            match self.cpu.translate_quiet(pc.wrapping_add(4), false) {
+                Ok(p) => slot_paddr = p,
+                Err(code) => {
+                    self.cpu.pc = pc.wrapping_add(4) as i32 as i64 as u64;
+                    self.cpu.delay_slot = 1;
+                    self.cpu.exception(code, Some(pc.wrapping_add(4)));
+                    return None;
+                }
+            }
+        }
         // Mode de la FPU dans la clé : un bloc est traduit pour un mode.
         let fr = self.cpu.cop0[12] & (1 << 26) != 0;
         let mode_bit = if fr { 0x4000_0000 } else { 0 };
@@ -699,14 +739,21 @@ impl N64 {
                     }
                 }
             }
-        } else if let Some(&f) = self.tlb_blocks.get(&(pc, paddr | mode_bit)) {
+        } else if let Some(&f) = self.tlb_blocks.get(&(pc, paddr | mode_bit, slot_paddr)) {
             return Some(f);
         }
         let t_c = std::time::Instant::now();
         let built = {
             let bus = &self.bus;
             let base_v = self.cpu.pc;
-            let code = |va: u64| bus.code_word(paddr.wrapping_add(va.wrapping_sub(base_v) as u32));
+            let code = |va: u64| {
+                let off = va.wrapping_sub(base_v) as u32;
+                if slot_paddr != 0 && off >= 4 {
+                    bus.code_word(slot_paddr.wrapping_add(off - 4))
+                } else {
+                    bus.code_word(paddr.wrapping_add(off))
+                }
+            };
             recomp::build(&*jit.isa, &code, self.cpu.pc, recomp::MAX_INSTRUCTIONS, fr)
         };
         let key = if direct {
@@ -725,8 +772,11 @@ impl N64 {
         self.compiled += 1;
         let _ = idle;
         if !direct {
-            self.tlb_blocks.insert((pc, paddr | mode_bit), f);
-            self.tlb_keys.insert(key, (pc, paddr | mode_bit));
+            self.tlb_blocks.insert((pc, paddr | mode_bit, slot_paddr), f);
+            self.tlb_keys.insert(key, (pc, paddr | mode_bit, slot_paddr));
+            if slot_paddr != 0 && (slot_paddr as usize) < bus::RDRAM_SIZE {
+                self.mark_code(key, slot_paddr, 4);
+            }
         }
         let len = (built.end.wrapping_sub(self.cpu.pc) as u32).max(4);
         if (paddr as usize) < bus::RDRAM_SIZE {
@@ -874,11 +924,11 @@ impl N64 {
             if trace && !(0x8024_2E40..0x8024_2E80).contains(&(self.cpu.pc as u32)) {
                 let pc = self.cpu.pc as u32;
                 let op = self.cpu.translate_quiet(pc, false).map(|p| vr4300::Bus::read32(&mut self.bus, p)).unwrap_or(0);
-                self.history.push((pc, op, self.cpu.gpr[31] as u32, self.cpu.gpr[4] as u32));
+                self.history.push((pc, op, self.cpu.gpr[31] as u32, self.cpu.gpr[29] as u32));
                 if self.history.len() > 400 {
                     self.history.remove(0);
                 }
-                let zeros = false;
+                let zeros = pc < 0x1000;
                 if zeros && !self.dumped {
                     self.dumped = true;
                     for (p, o, ra, k0) in &self.history {
@@ -1131,7 +1181,7 @@ VI {:08X?}
                 let mut hot: Vec<(&u32, &(u64, u64))> = self.prof_hist.iter().collect();
                 hot.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
                 if self.dbg_prof {
-                    eprintln!("traductions : {} blocs en {:.2} s, {} repris", self.compiled, self.t_compile.as_secs_f64(), self.reused);
+                    eprintln!("traductions : {} blocs en {:.2} s, {} repris ; RSP : {} blocs traduits", self.compiled, self.t_compile.as_secs_f64(), self.reused, self.next_rsp_key);
                 }
                 for (pc, (n, cy)) in hot.iter().take(20) {
                     eprintln!("bloc {pc:08X} : {n} fois, {cy} cycles");

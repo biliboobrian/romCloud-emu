@@ -207,6 +207,9 @@ impl Rdp {
     }
 
     fn load_block(&mut self, w0: u64, rdram: &[u8]) {
+        if probe().is_some() {
+            eprintln!("probe load {} w0={w0:016x} img={:x} w={} sz={}", if true { "block" } else { "tile" }, self.tex_image.addr, self.tex_image.width, self.tex_image.size);
+        }
         let tile = self.tiles[((w0 >> 24) & 7) as usize];
         let sl = ((w0 >> 44) & 0xFFF) as u32;
         let tl = ((w0 >> 32) & 0xFFF) as u32;
@@ -217,13 +220,38 @@ impl Rdp {
         let bytes = (texels * bpp_x2).div_ceil(2);
         let start = img.addr + ((tl * img.width + sl) * bpp_x2) / 2;
         let dst = tile.tmem * 8;
-        for i in 0..bytes.min(4096) {
-            let b = self.tex_byte(rdram, start + i);
-            self.tmem[((dst + i) & 0xFFF) as usize] = b;
+        // Compteur de lignes (dxt, 1.11) : les mots de 64 bits des lignes impaires sont rangés avec leurs
+        // moitiés de 32 bits échangées, comme le fait le RDP (sauf texels de 32 bits).
+        let dxt = (w0 & 0xFFF) as u32;
+        let mut t = 0u32;
+        let words = bytes.div_ceil(8).min(512);
+        for wi in 0..words {
+            let sw = if (t >> 11) & 1 != 0 { 4 } else { 0 };
+            if img.size == 3 {
+                // Texels de 32 bits : rouge et vert dans la moitié basse de la TMEM, bleu et alpha dans
+                // la haute, deux octets par texel dans chacune.
+                for k in 0..2u32 {
+                    let src = start + wi * 8 + k * 4;
+                    let a = ((dst + wi * 4 + ((k * 2) ^ sw)) & 0x7FF) as usize;
+                    self.tmem[a] = self.tex_byte(rdram, src);
+                    self.tmem[a + 1] = self.tex_byte(rdram, src + 1);
+                    self.tmem[a | 0x800] = self.tex_byte(rdram, src + 2);
+                    self.tmem[(a | 0x800) + 1] = self.tex_byte(rdram, src + 3);
+                }
+            } else {
+                for j in 0..8u32 {
+                    let b = self.tex_byte(rdram, start + wi * 8 + j);
+                    self.tmem[((dst + wi * 8 + (j ^ sw)) & 0xFFF) as usize] = b;
+                }
+            }
+            t = t.wrapping_add(dxt);
         }
     }
 
     fn load_tile(&mut self, w0: u64, rdram: &[u8]) {
+        if probe().is_some() {
+            eprintln!("probe load {} w0={w0:016x} img={:x} w={} sz={}", if false { "block" } else { "tile" }, self.tex_image.addr, self.tex_image.width, self.tex_image.size);
+        }
         let ti = ((w0 >> 24) & 7) as usize;
         let sl = ((w0 >> 44) & 0xFFF) as u32 >> 2;
         let tl = ((w0 >> 32) & 0xFFF) as u32 >> 2;
@@ -243,9 +271,23 @@ impl Rdp {
         for y in tl..=th {
             let src = img.addr + ((y * img.width + sl) * bpp_x2) / 2;
             let dst = tile.tmem * 8 + (y - tl) * tile.line * 8;
+            // Lignes impaires : moitiés de 32 bits échangées dans la TMEM (rétabli à la lecture).
+            let sw = if (y - tl) & 1 != 0 { 4 } else { 0 };
+            if img.size == 3 {
+                // Texels de 32 bits répartis sur les deux moitiés de la TMEM (voir load_block).
+                for k in 0..(sh - sl + 1) {
+                    let a = ((dst + ((k * 2) ^ sw)) & 0x7FF) as usize;
+                    let p = src + k * 4;
+                    self.tmem[a] = self.tex_byte(rdram, p);
+                    self.tmem[a + 1] = self.tex_byte(rdram, p + 1);
+                    self.tmem[a | 0x800] = self.tex_byte(rdram, p + 2);
+                    self.tmem[(a | 0x800) + 1] = self.tex_byte(rdram, p + 3);
+                }
+                continue;
+            }
             for i in 0..row_bytes {
                 let b = self.tex_byte(rdram, src + i);
-                self.tmem[((dst + i) & 0xFFF) as usize] = b;
+                self.tmem[((dst + (i ^ sw)) & 0xFFF) as usize] = b;
             }
         }
     }
@@ -290,11 +332,15 @@ impl Rdp {
         let tile = &self.tiles[ti];
         let base = (tile.tmem * 8) as usize;
         let line = (tile.line * 8) as usize;
-        let rd = |o: usize| self.tmem[o & 0xFFF];
-        let rd16 = |o: usize| ((rd(o) as u16) << 8) | rd(o + 1) as u16;
         let (s, t) = (s as usize, t as usize);
+        // Lignes impaires rangées avec leurs mots de 32 bits échangés (texels de 32 bits à part).
+        let sw = if t & 1 != 0 { 4 } else { 0 };
+        let row = base + t * line;
+        let rd = |o: usize| self.tmem[(row + (o.wrapping_sub(row) ^ sw)) & 0xFFF];
+        let rd16 = |o: usize| ((rd(o) as u16) << 8) | rd(o + 1) as u16;
         let tlut = |idx: usize| -> [i32; 4] {
-            let c = rd16(0x800 + idx * 8);
+            let a = (0x800 + idx * 8) & 0xFFF;
+            let c = ((self.tmem[a] as u16) << 8) | self.tmem[a + 1] as u16;
             if (self.modes >> 46) & 1 != 0 {
                 let i = (c >> 8) as i32;
                 [i, i, i, (c & 0xFF) as i32]
@@ -306,8 +352,8 @@ impl Rdp {
         match (tile.format, tile.size) {
             (0, 2) => from5551(rd16(base + t * line + s * 2)),
             (0, 3) => {
-                let o = base + t * line + s * 4;
-                [rd(o) as i32, rd(o + 1) as i32, rd(o + 2) as i32, rd(o + 3) as i32]
+                let a = (row + ((s * 2) ^ sw)) & 0x7FF;
+                [self.tmem[a] as i32, self.tmem[a + 1] as i32, self.tmem[a | 0x800] as i32, self.tmem[(a | 0x800) + 1] as i32]
             }
             (2, 0) | (_, 0) if tile.format == 2 || tlut_on && tile.size == 0 => {
                 let b = rd(base + t * line + s / 2);
@@ -700,6 +746,13 @@ impl Rdp {
                     t = t0 + ((dtdy * dx) >> 5);
                 }
                 let tex0 = self.sample(tile, s, t);
+                if probe() == Some((x, y)) {
+                    let tl = &self.tiles[tile];
+                    eprintln!(
+                        "probe texrect tile={tile} s={s} t={t} s0={s0} t0={t0} dsdx={dsdx} dtdy={dtdy} rect=({xh},{yh})-({xl},{yl}) fmt={} sz={} line={} tmem={:x} sl={} tl={} sh={} th={} mask={}/{} shift={}/{} tex={tex0:?} cyc={}",
+                        tl.format, tl.size, tl.line, tl.tmem, tl.sl, tl.tl, tl.sh, tl.th, tl.mask_s, tl.mask_t, tl.shift_s, tl.shift_t, self.cycle_type()
+                    );
+                }
                 if copy {
                     if self.modes & 1 != 0 && tex0[3] == 0 {
                         continue;

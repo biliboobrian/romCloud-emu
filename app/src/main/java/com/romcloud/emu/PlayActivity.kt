@@ -67,6 +67,26 @@ class PlayActivity : Activity() {
         root.addView(pad, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         hideSystemBars()
+        matchRefreshRate(Native.fpsMilli(handle) / 1000f)
+    }
+
+    /**
+     * Écran réglé sur une fréquence multiple de celle du jeu (50 Hz en Europe → 100 Hz ; 60 Hz → 60 ou
+     * 120 Hz) : sinon les images restent affichées tantôt deux, tantôt trois rafraîchissements (saccades
+     * visibles même quand l'émulation est à l'heure).
+     */
+    private fun matchRefreshRate(fps: Float) {
+        if (fps <= 0f) return
+        val d = display ?: return
+        val cur = d.mode
+        val best = d.supportedModes
+            .filter { it.physicalWidth == cur.physicalWidth && it.physicalHeight == cur.physicalHeight }
+            .filter { m -> val k = m.refreshRate / fps; kotlin.math.abs(k - kotlin.math.round(k)) < 0.02f && k >= 0.98f }
+            .maxByOrNull { it.refreshRate }
+        android.util.Log.i("romcloud-emu", "jeu à %.2f Hz ; modes %s ; choisi %s".format(fps, d.supportedModes.joinToString { "%.1f".format(it.refreshRate) }, best?.refreshRate))
+        if (best != null) {
+            window.attributes = window.attributes.also { it.preferredDisplayModeId = best.modeId }
+        }
     }
 
     private fun prefs() = getSharedPreferences("play", Context.MODE_PRIVATE)
@@ -293,7 +313,9 @@ class PlayActivity : Activity() {
                     Native.runFrame(handle, buttons(), frame)
                     val t1 = System.nanoTime()
                     frame.rewind()
-                    screen.submit(frame)
+                    // Affichée une période après son heure prévue : l'avance prise sur les images légères
+                    // couvre les lourdes.
+                    screen.submit(frame, next + period)
                     // Mesure (journal) : durée de l'émulation et de l'affichage, tampon du son vidé.
                     statFrames++
                     statEmu += t1 - t0
@@ -313,7 +335,8 @@ class PlayActivity : Activity() {
                         track.write(shorts, 0, n, AudioTrack.WRITE_NON_BLOCKING)
                     }
                     next += period
-                    val wait = next - System.nanoTime()
+                    // Jusqu'à deux images d'avance sur l'horaire.
+                    val wait = next - AHEAD * period - System.nanoTime()
                     if (wait > 0) {
                         sleep(wait / 1_000_000, (wait % 1_000_000).toInt())
                     } else if (wait < -200_000_000) {
@@ -330,6 +353,8 @@ class PlayActivity : Activity() {
     }
 
     companion object {
+        /** Images d'avance permises à l'émulation sur l'horaire. */
+        const val AHEAD = 2
         const val EXTRA_GAME = "game"
         val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6")
         /** xBRZ sur chaque plan (sprites et décors séparés), indices 9 à 13 du moteur. */
@@ -339,9 +364,16 @@ class PlayActivity : Activity() {
 
 /** Image du jeu : en haut de l'écran en portrait (manette dessous), centrée en paysage ; pixels nets. */
 class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : View(context) {
-    private var bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
-    @Volatile private var front = 0
-    private val lock = Any()
+    /**
+     * Images en attente, chacune avec son heure d'affichage : l'émulation peut prendre un peu d'avance
+     * (une image lourde suivie de légères, comme Zelda qui calcule une image sur trois) sans que
+     * l'affichage en soit décalé. `front` : image affichée ; les suivantes dans l'ordre.
+     */
+    private var bitmaps = Array(SLOTS) { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }
+    private val showAt = LongArray(SLOTS)
+    private var front = 0
+    private var pending = 0
+    private val lock = Object()
     private val paint = Paint().apply { isFilterBitmap = false }
     private val src = Rect(0, 0, w, h)
     private val baseHeight = h
@@ -349,7 +381,8 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
     /** Nouvelle taille de l'image (filtre d'agrandissement changé). */
     fun resize(w: Int, h: Int) {
         synchronized(lock) {
-            bitmaps = arrayOf(Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888), Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888))
+            bitmaps = Array(SLOTS) { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }
+            pending = 0
             src.set(0, 0, w, h)
         }
     }
@@ -364,12 +397,17 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
     private val dst = RectF()
     var onLayoutGame: ((Float) -> Unit)? = null
 
-    /** Nouvelle image (thread de l'émulation). */
-    fun submit(frame: ByteBuffer) {
+    /** Nouvelle image (thread de l'émulation), à montrer à `at` (System.nanoTime) ; attend une place libre. */
+    fun submit(frame: ByteBuffer, at: Long) {
         synchronized(lock) {
-            val back = 1 - front
-            bitmaps[back].copyPixelsFromBuffer(frame)
-            front = back
+            while (pending >= SLOTS - 1) {
+                lock.wait(50)
+                if (pending >= SLOTS - 1) pending-- // affichage arrêté (fenêtre cachée) : place reprise
+            }
+            val slot = (front + pending + 1) % SLOTS
+            bitmaps[slot].copyPixelsFromBuffer(frame)
+            showAt[slot] = at
+            pending++
         }
         postInvalidateOnAnimation()
     }
@@ -389,8 +427,24 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
     }
 
     override fun onDraw(canvas: Canvas) {
+        val now = System.nanoTime()
+        var more: Boolean
         synchronized(lock) {
+            // Dernière image dont l'heure est venue.
+            while (pending > 0 && showAt[(front + 1) % SLOTS] <= now + HALF_REFRESH) {
+                front = (front + 1) % SLOTS
+                pending--
+            }
+            more = pending > 0
+            lock.notifyAll()
             canvas.drawBitmap(bitmaps[front], src, dst, paint)
         }
+        if (more) postInvalidateOnAnimation()
+    }
+
+    companion object {
+        private const val SLOTS = 5
+        /** Une image prévue dans moins d'une demi-période d'écran (120 Hz) part avec ce rafraîchissement. */
+        private const val HALF_REFRESH = 4_000_000L
     }
 }
