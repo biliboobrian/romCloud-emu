@@ -16,10 +16,9 @@ pub enum Filter {
     /// xBRZ appliqué à chaque plan séparément (sprites, décors) puis recomposé, si le système le permet
     /// (Super Nintendo) ; sinon comme `Xbrz`.
     XbrzLayers(u8),
-    /// « Lissage net » (images en 3D) : chaque pixel répété k × k fois, k entier le plus grand qui tient
-    /// dans la hauteur d'affichage donnée ; l'écran ne lisse plus que le petit reste de l'agrandissement
-    /// (au lieu d'étirer l'image entière en la floutant).
-    Sharp(u16),
+    /// Plus proche voisin ×k (2 à 6) : chaque pixel répété k × k fois ; suivi du filtrage bilinéaire de
+    /// l'écran, qui n'a plus que le reste de l'agrandissement à lisser (images en 3D).
+    Nearest(u8),
 }
 
 impl Filter {
@@ -30,17 +29,8 @@ impl Filter {
             3 => Filter::Scale4x,
             4..=8 => Filter::Xbrz((i - 2) as u8),
             9..=13 => Filter::XbrzLayers((i - 7) as u8),
-            // 1000 + hauteur d'affichage en pixels.
-            1000..=9000 => Filter::Sharp((i - 1000) as u16),
+            20..=24 => Filter::Nearest((i - 18) as u8),
             _ => Filter::None,
-        }
-    }
-
-    /// Facteur d'agrandissement pour une image de hauteur `h`.
-    pub fn factor_for(self, h: usize) -> usize {
-        match self {
-            Filter::Sharp(t) => (t as usize / h.max(1)).clamp(1, 8),
-            f => f.factor(),
         }
     }
     pub fn factor(self) -> usize {
@@ -50,7 +40,7 @@ impl Filter {
             Filter::Scale3x => 3,
             Filter::Scale4x => 4,
             Filter::Xbrz(n) | Filter::XbrzLayers(n) => n as usize,
-            Filter::Sharp(_) => 1,
+            Filter::Nearest(k) => k as usize,
         }
     }
 }
@@ -81,8 +71,8 @@ pub fn apply(filter: Filter, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>
             crate::xbrz::scale(n, &src[..w * h], w, h, out);
             (w * n, h * n)
         }
-        Filter::Sharp(_) => {
-            let k = filter.factor_for(h);
+        Filter::Nearest(k) => {
+            let k = (k as usize).clamp(2, 6);
             nearest(src, w, h, k, out);
             (w * k, h * k)
         }
