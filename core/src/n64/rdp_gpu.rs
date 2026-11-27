@@ -891,6 +891,11 @@ impl GpuRdp {
                 let px = if b == 4 { &bytes[..] } else { &bytes[2..] };
                 let p = it.first + i;
                 let a = it.addr as usize + p * b;
+                // Pixel changé en RDRAM depuis la dernière copie connue (le processeur l'a écrit après ce
+                // dessin, pendant que la recopie était en route) : l'écriture la plus récente reste.
+                if (0..b).any(|j| rdram[(a + j) & mask] != img.shadow[p * b + j]) {
+                    continue;
+                }
                 for j in 0..b {
                     rdram[(a + j) & mask] = px[j];
                     img.shadow[p * b + j] = px[j];
