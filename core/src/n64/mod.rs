@@ -84,6 +84,8 @@ pub struct N64 {
     dbg_int: bool,
     dbg_task: bool,
     dbg_no_fast: bool,
+    /// Essais : RSP sur l'interpréteur de référence (N64_RSP_INTERP).
+    dbg_rsp_interp: bool,
     dbg_prof: bool,
     t_blocks: std::time::Duration,
     t_rsp_blocks: std::time::Duration,
@@ -336,6 +338,7 @@ impl N64 {
             dbg_int: std::env::var("N64_TRACE_INT").is_ok(),
             dbg_task: std::env::var("N64_TRACE_TASK").is_ok(),
             dbg_no_fast: std::env::var("N64_NO_FAST").is_ok(),
+            dbg_rsp_interp: std::env::var("N64_RSP_INTERP").is_ok(),
             dbg_prof: std::env::var("N64_PROF").is_ok(),
             t_blocks: Default::default(),
             t_rsp_blocks: Default::default(),
@@ -441,7 +444,7 @@ impl N64 {
         self.rsp.set_pc(self.bus.sp_pc);
         let mut n = 0u64;
         while n < 20_000_000 {
-            let c = if self.jit.is_some() {
+            let c = if self.jit.is_some() && !self.dbg_rsp_interp {
                 self.exec_rsp_block()
             } else {
                 self.rsp.step(&mut self.bus);

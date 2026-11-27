@@ -82,23 +82,42 @@ fn div_tables() -> &'static DivTables {
         let mut rcp = [0u16; 512];
         let mut rsq = [0u16; 512];
         for i in 0..512u64 {
-            rcp[i as usize] = ((((1u64 << 34) / (i + 512)) + 1) >> 8) as u16;
-            let a: u64 = if i < 256 { i + 256 } else { ((i - 256) << 1) + 512 };
+            // La première entrée (0x10000 en théorie) vaut 0xFFFF dans la table du RSP : tronquée à 0,
+            // l'inverse d'une puissance de deux sortait divisé par deux (pentes de triangles fausses).
+            rcp[i as usize] = ((((1u64 << 34) / (i + 512)) + 1) >> 8).min(0x1FFFF) as u16;
+            // Indice : bit 8 = parité du décalage de normalisation, bits 7-0 = mantisse (bits 30-23).
+            // Décalage pair : 1/√(2M) ; impair : 1/√M (M = 1 + mantisse/256).
+            let a: u64 = if i < 256 { 512 + 2 * i } else { i };
             let mut b: u64 = 1 << 17;
             while a * (b + 1) * (b + 1) < (1u64 << 44) {
                 b += 1;
             }
-            rsq[i as usize] = (b >> 1) as u16;
+            rsq[i as usize] = (b >> 1).min(0x1FFFF) as u16;
         }
         DivTables { rcp, rsq }
     })
+}
+
+/// Valeur absolue de l'unité de division : complément à un pour les négatifs ≤ −32768 (comme le RSP).
+fn div_abs(input: i32) -> u32 {
+    if input < 0 && input <= -32768 {
+        !input as u32
+    } else {
+        input.unsigned_abs()
+    }
 }
 
 fn rcp(input: i32) -> i32 {
     if input == 0 {
         return 0x7FFF_FFFF;
     }
-    let x = input.unsigned_abs();
+    if input == -32768 {
+        return 0xFFFF_0000u32 as i32;
+    }
+    let x = div_abs(input);
+    if x == 0 {
+        return 0x7FFF_FFFF;
+    }
     let shift = x.leading_zeros();
     let idx = ((x << shift) >> 22) as usize & 0x1FF;
     let r = ((((0x10000 | div_tables().rcp[idx] as u64) << 14) >> (31 - shift)) as u32) as i32;
@@ -113,9 +132,16 @@ fn rsq(input: i32) -> i32 {
     if input == 0 {
         return 0x7FFF_FFFF;
     }
-    let x = input.unsigned_abs();
+    if input == -32768 {
+        return 0xFFFF_0000u32 as i32;
+    }
+    let x = div_abs(input);
+    if x == 0 {
+        return 0x7FFF_FFFF;
+    }
     let shift = x.leading_zeros();
-    let idx = (((x << shift) >> 24) as usize & 0xFF) | (((shift & 1) as usize) << 8);
+    let idx = (((x << shift) >> 23) as usize & 0xFF) | (((shift & 1) as usize) << 8);
+    debug_assert!(idx < 512);
     let r = ((((0x10000 | div_tables().rsq[idx] as u64) << 14) >> ((31 - shift) >> 1)) as u32) as i32;
     if input < 0 {
         !r
@@ -670,12 +696,16 @@ impl Rsp {
                 }
             }
             9 => {
+                // LFV : quatre octets sur deux demi-vecteurs, seuls les éléments e/2 … e/2+3 écrits.
                 let aligned = addr & !7;
                 let o = addr & 7;
+                let mut tmp = [0u16; 8];
                 for i in 0..4 {
-                    let b = m(aligned + ((o + 16 - e + i * 4) & 15));
-                    let lane = (i + (e >> 1)) & 7;
-                    self.vr[vt][lane] = (b as u16) << 7;
+                    tmp[i] = (m(aligned + ((o + 16 - e + i * 4) & 15)) as u16) << 7;
+                    tmp[i + 4] = (m(aligned + ((o + 16 - e + i * 4 + 8) & 15)) as u16) << 7;
+                }
+                for lane in (e >> 1)..((e >> 1) + 4).min(8) {
+                    self.vr[vt][lane] = tmp[lane];
                 }
             }
             11 => {
@@ -743,11 +773,22 @@ impl Rsp {
                 }
             }
             9 => {
+                // SFV : ordre des éléments propre à chaque sélecteur ; zéros pour les autres.
                 let aligned = addr & !7;
                 let o = addr & 7;
+                let order: Option<[usize; 4]> = match e {
+                    0 | 15 => Some([0, 1, 2, 3]),
+                    1 => Some([6, 7, 4, 5]),
+                    4 => Some([1, 2, 3, 0]),
+                    5 => Some([7, 4, 5, 6]),
+                    8 => Some([4, 5, 6, 7]),
+                    11 => Some([3, 0, 1, 2]),
+                    12 => Some([5, 6, 7, 4]),
+                    _ => None,
+                };
                 for i in 0..4 {
-                    let v = self.vr[vt][((e >> 1) + i) & 7];
-                    w(aligned + ((o + i * 4) & 15), (v >> 7) as u8);
+                    let b = order.map(|ord| (self.vr[vt][ord[i]] >> 7) as u8).unwrap_or(0);
+                    w(aligned + ((o + i * 4) & 15), b);
                 }
             }
             10 => {
@@ -917,5 +958,30 @@ impl Rsp {
             }
         }
         !halt
+    }
+}
+
+#[cfg(test)]
+mod div_tests {
+    use super::{rcp, rsq};
+
+    #[test]
+    fn reciprocal_powers_of_two() {
+        // 2^31 / x, à la précision de la table.
+        for k in 0..15 {
+            let x = 1i32 << k;
+            let r = rcp(x) as i64;
+            let want = (1i64 << 31) / x as i64;
+            assert!((r - want).abs() * 1000 < want, "rcp({x}) = {r:#x}, attendu ≈ {want:#x}");
+        }
+    }
+
+    #[test]
+    fn inverse_sqrt() {
+        for x in [1i32, 2, 3, 4, 7, 100, 1000, 12345, 30000] {
+            let r = rsq(x) as f64;
+            let want = 2f64.powi(31) / (x as f64).sqrt();
+            assert!((r - want).abs() / want < 0.002, "rsq({x}) = {r}, attendu ≈ {want}");
+        }
     }
 }

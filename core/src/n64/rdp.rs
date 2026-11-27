@@ -89,6 +89,22 @@ struct Inputs {
     tex1: [i32; 4],
 }
 
+/// Sonde de débogage (N64_RDP_PROBE=x,y) : journalise chaque écriture de ce pixel.
+fn probe() -> Option<(i32, i32)> {
+    static P: std::sync::OnceLock<Option<(i32, i32)>> = std::sync::OnceLock::new();
+    *P.get_or_init(|| {
+        let v = std::env::var("N64_RDP_PROBE").ok()?;
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    })
+}
+
+/// Débogage (N64_WIRE) : bords des triangles en magenta.
+fn wire() -> bool {
+    static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var_os("N64_WIRE").is_some())
+}
+
 fn rgba32(c: u32) -> [i32; 4] {
     [(c >> 24) as i32 & 0xFF, (c >> 16) as i32 & 0xFF, (c >> 8) as i32 & 0xFF, c as i32 & 0xFF]
 }
@@ -111,7 +127,12 @@ impl Rdp {
         match cmd {
             0x08..=0x0F => self.triangle(cmd, w, rdram),
             0x24 | 0x25 => self.tex_rect(w0, w[1], cmd == 0x25, rdram),
-            0x29 => return true,
+            0x29 => {
+                if probe().is_some() {
+                    eprintln!("probe sync_full");
+                }
+                return true;
+            }
             0x2D => {
                 self.scissor = (((w0 >> 44) & 0xFFF) as i32, ((w0 >> 32) & 0xFFF) as i32, ((w0 >> 12) & 0xFFF) as i32, (w0 & 0xFFF) as i32);
             }
@@ -543,6 +564,9 @@ impl Rdp {
             c = self.combine(1, c, inp);
         }
         let m = self.modes;
+        if probe() == Some((x, y)) {
+            eprintln!("probe px cyc={} c={:?} modes={:014x}", self.cycle_type(), c, m);
+        }
         if m & 1 != 0 && c[3] < self.blend[3].max(1) && c[3] == 0 || (m & 1 != 0 && c[3] < self.blend[3]) {
             return;
         }
@@ -552,6 +576,11 @@ impl Rdp {
         }
         let z = if m & (1 << 2) != 0 { self.prim_z << 3 } else { z };
         if !self.z_test(rdram, x, y, z) {
+            if probe() == Some((x, y)) {
+                let i = (y as u32 * self.color_image.width + x as u32) as usize;
+                let a = self.z_addr as usize + i * 2;
+                eprintln!("probe zfail z={} old={:04x} zaddr={:x} img={:x} c={:?}", z, ((rdram[a] as u32) << 8) | rdram[a + 1] as u32, self.z_addr, self.color_image.addr, c);
+            }
             return;
         }
         let force_blend = m & (1 << 14) != 0;
@@ -566,18 +595,32 @@ impl Rdp {
         } else {
             // Sans mélange forcé, la formule ne s'applique qu'aux bords (anticrénelage) : pixel tel quel,
             // sauf si le brouillard est demandé (P = brouillard, M = pixel).
+            // En deux cycles, le premier cycle du mélangeur (souvent le brouillard) s'applique toujours ; seul
+            // le second dépend du mélange forcé, et rend alors son entrée P.
             let p_sel = (m >> 30) & 3;
-            if p_sel == 3 && !two {
-                let mem = self.read_color(rdram, x, y);
-                self.blend_pixel(0, c, mem, inp.shade[3])
-            } else if two && ((m >> 28) & 3) != 0 {
+            if two {
                 let mem = self.read_color(rdram, x, y);
                 let b = self.blend_pixel(0, c, mem, inp.shade[3]);
-                self.blend_pixel(1, b, mem, inp.shade[3])
+                match (m >> 28) & 3 {
+                    0 => b,
+                    1 => mem,
+                    2 => [self.blend[0], self.blend[1], self.blend[2], b[3]],
+                    _ => [self.fog[0], self.fog[1], self.fog[2], b[3]],
+                }
+            } else if p_sel == 3 {
+                let mem = self.read_color(rdram, x, y);
+                self.blend_pixel(0, c, mem, inp.shade[3])
             } else {
                 c
             }
         };
+        if probe() == Some((x, y)) {
+            let t = &self.tiles[0];
+            eprintln!(
+                "probe cyc={} cc={:014x} modes={:014x} shade={:?} t0={:?} t1={:?} c={:?} out={:?} z={} prim={:?} env={:?} tile0 fmt={} sz={} tm={:x} ln={} fog={:?} blend={:?}",
+                self.cycle_type(), self.combine, self.modes, inp.shade, inp.tex0, inp.tex1, c, out, z, self.prim, self.env, t.format, t.size, t.tmem, t.line, self.fog, self.blend
+            );
+        }
         self.write_color(rdram, x, y, out);
         self.pixels += 1;
     }
@@ -615,6 +658,9 @@ impl Rdp {
                         rdram[(a + 1) & len] = v as u8;
                     }
                     self.pixels += 1;
+                    if probe() == Some((x, y)) {
+                        eprintln!("probe fill {:08x} img={:x}", self.fill_color, self.color_image.addr);
+                    }
                 } else {
                     let inp = Inputs { shade: [0; 4], tex0: [0; 4], tex1: [0; 4] };
                     self.shade_pixel(rdram, x, y, &inp, self.prim_z << 3);
@@ -657,6 +703,9 @@ impl Rdp {
                 if copy {
                     if self.modes & 1 != 0 && tex0[3] == 0 {
                         continue;
+                    }
+                    if probe() == Some((x, y)) {
+                        eprintln!("probe copy {:?}", tex0);
                     }
                     self.write_color(rdram, x, y, tex0);
                     self.pixels += 1;
@@ -712,6 +761,15 @@ impl Rdp {
             let dzde = (w[at + 1] >> 32) as u32 as i32 as f64 / 65536.0;
             zz = (z0, dzdx, dzde);
         }
+        if let Some((px, py)) = probe() {
+            let yc = py as f64 + 0.5;
+            if yc >= yh - 1.0 && yc < yl + 1.0 {
+                let dy = yc - yh.floor();
+                let x_major = xh + dxhdy * dy;
+                let x_minor = if yc < ym { xm + dxmdy * dy } else { xl + dxldy * (yc - ym) };
+                eprintln!("probe tri cmd={cmd:x} lft={lft} y={yh}/{ym}/{yl} xh={xh} dxh={dxhdy} xm={xm} dxm={dxmdy} xl={xl} dxl={dxldy} major={x_major:.1} minor={x_minor:.1} px={px} w0={w0:016x}");
+            }
+        }
         let persp = (self.modes >> 51) & 1 != 0;
         let y_top = yh.floor();
         let (_, syh, _, syl) = self.scissor;
@@ -759,6 +817,13 @@ impl Rdp {
                 let z = if zbuf { ((val(zz) * 8.0).max(0.0) as u32).min(0x3FFFF) } else { 0 };
                 let inp = Inputs { shade: shade_c, tex0, tex1 };
                 self.shade_pixel(rdram, x, y, &inp, z);
+            }
+            if wire() {
+                for x in [xs, xe - 1] {
+                    if self.in_scissor(x, y) {
+                        self.write_color(rdram, x, y, [255, 0, 255, 255]);
+                    }
+                }
             }
         }
     }

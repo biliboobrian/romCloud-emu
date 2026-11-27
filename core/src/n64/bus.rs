@@ -404,7 +404,8 @@ impl N64Bus {
 
     /// DMA du RSP : `to_sp` vrai = RDRAM → DMEM/IMEM.
     pub fn sp_dma(&mut self, v: u32, to_sp: bool) {
-        let len = (v & 0xFFF) + 1;
+        // Le DMA du RSP copie par mots de 8 octets : longueur arrondie au multiple de 8 supérieur.
+        let len = ((v & 0xFFF) | 7) + 1;
         let count = ((v >> 12) & 0xFF) + 1;
         let skip = (v >> 20) & 0xFFF;
         let mut mem = self.sp_mem_addr;
