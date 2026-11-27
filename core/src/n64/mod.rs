@@ -654,7 +654,7 @@ impl N64 {
         if r.vr != j.vr {
             diff.push("vecteurs".into());
         }
-        if r.acc_hm != j.acc_hm || r.acc_l != j.acc_l || (r.vco_c, r.vco_ne, r.vcc_lo, r.vcc_hi, r.vce) != (j.vco_c, j.vco_ne, j.vcc_lo, j.vcc_hi, j.vce) {
+        if r.acc_hm != j.acc_hm || r.acc_l != j.acc_l || (r.vco_c, r.vco_ne, r.vcc_lo, r.vcc_hi, r.vce) != (j.vco_c, j.vco_ne, j.vcc_lo, j.vcc_hi, j.vce) || (r.div_in, r.div_out, r.div_dp) != (j.div_in, j.div_out, j.div_dp) {
             diff.push("accumulateurs/drapeaux".into());
         }
         if r.pc != j.pc || r.next_pc != j.next_pc {

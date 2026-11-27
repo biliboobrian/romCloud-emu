@@ -390,6 +390,15 @@ impl Emitter<'_> {
         let zero = self.vconst16([0; 8]);
         self.b.ins().icmp(IntCC::NotEqual, m, zero)
     }
+    /// Octet de drapeaux (bit i : élément i) d'un masque par élément, rangé dans l'état.
+    fn store_bits(&mut self, mask: Value, off: i32) {
+        let b = self.b.ins().vhigh_bits(I8, mask);
+        self.b.ins().store(MemFlagsData::trusted(), b, self.ctx, off);
+    }
+    fn store_zero8(&mut self, off: i32) {
+        let z = self.b.ins().iconst(I8, 0);
+        self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, off);
+    }
     fn clear_vco(&mut self) {
         let z = self.b.ins().iconst(I8, 0);
         self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, o::VCO_C);
@@ -403,16 +412,154 @@ impl Emitter<'_> {
     /// Opération vectorielle traduite en SIMD ; faux si elle passe par le runtime.
     fn vu_inline(&mut self, op: u32) -> bool {
         let f = op & 63;
-        if !matches!(f, 0 | 1 | 4..=9 | 12..=17 | 39..=45) {
+        if !matches!(f, 0 | 1 | 4..=9 | 12..=17 | 20 | 21 | 32..=45 | 50 | 51 | 54) {
             return false;
         }
         let e = (op >> 21) & 15;
         let vt = (op >> 16) & 31;
         let vs = (op >> 11) & 31;
         let vd = (op >> 6) & 31;
+        if matches!(f, 50 | 51 | 54) {
+            // VMOV, VRCPH, VRSQH : accumulateur bas = vt (sélecteur), un seul élément de vd écrit.
+            let t = self.sel_t(vt, e);
+            self.set_acc_l16(t);
+            let de = (vs & 7) as i32;
+            let fl = MemFlagsData::trusted();
+            let x = if f == 51 {
+                self.b.ins().extractlane(t, de as u8)
+            } else {
+                let x = self.b.ins().uload16(I32, fl, self.ctx, o::VR + 16 * vt as i32 + 2 * (e as i32 & 7));
+                let sh = self.k(16);
+                let x = self.b.ins().ishl(x, sh);
+                self.b.ins().store(fl, x, self.ctx, o::DIV_IN);
+                let one = self.b.ins().iconst(I8, 1);
+                self.b.ins().store(fl, one, self.ctx, o::DIV_DP);
+                self.b.ins().load(I16, fl, self.ctx, o::DIV_OUT)
+            };
+            self.b.ins().store(fl, x, self.ctx, o::VR + 16 * vd as i32 + 2 * de);
+            return true;
+        }
         let s = self.load_v(vs);
         let t = self.sel_t(vt, e);
         let out = match f {
+            20 | 21 => {
+                // VADDC / VSUBC : retenue (et différence pour VSUBC) par élément.
+                let r = if f == 20 { self.b.ins().iadd(s, t) } else { self.b.ins().isub(s, t) };
+                let c = if f == 20 { self.b.ins().icmp(IntCC::UnsignedLessThan, r, s) } else { self.b.ins().icmp(IntCC::UnsignedLessThan, s, t) };
+                self.store_bits(c, o::VCO_C);
+                if f == 21 {
+                    let ne = self.b.ins().icmp(IntCC::NotEqual, s, t);
+                    self.store_bits(ne, o::VCO_NE);
+                } else {
+                    self.store_zero8(o::VCO_NE);
+                }
+                self.set_acc_l16(r);
+                r
+            }
+            36 => {
+                // VCL : découpe (partie basse), d'après les drapeaux laissés par VCH.
+                let sign = self.flag_mask(o::VCO_C);
+                let ne = self.flag_mask(o::VCO_NE);
+                let vce = self.flag_mask(o::VCE);
+                let old_lo = self.flag_mask(o::VCC_LO);
+                let old_hi = self.flag_mask(o::VCC_HI);
+                let sum = self.b.ins().iadd(s, t);
+                let carry = self.b.ins().icmp(IntCC::UnsignedLessThan, sum, s);
+                let zero = self.vconst16([0; 8]);
+                let z = self.b.ins().icmp(IntCC::Equal, sum, zero);
+                let nc = self.b.ins().bnot(carry);
+                let a = self.b.ins().bor(z, nc);
+                let b = self.b.ins().band(z, nc);
+                let le_calc = self.b.ins().bitselect(vce, a, b);
+                let le = self.b.ins().bitselect(ne, old_lo, le_calc);
+                let ge_calc = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, s, t);
+                let ge = self.b.ins().bitselect(ne, old_hi, ge_calc);
+                let lo = self.b.ins().bitselect(sign, le, old_lo);
+                let hi = self.b.ins().bitselect(sign, old_hi, ge);
+                let negt = self.b.ins().ineg(t);
+                let rs = self.b.ins().bitselect(le, negt, s);
+                let rn = self.b.ins().bitselect(ge, t, s);
+                let r = self.b.ins().bitselect(sign, rs, rn);
+                self.store_bits(lo, o::VCC_LO);
+                self.store_bits(hi, o::VCC_HI);
+                self.clear_vco();
+                self.store_zero8(o::VCE);
+                self.set_acc_l16(r);
+                r
+            }
+            37 | 38 => {
+                // VCH (complément à deux) et VCR (complément à un) : signes opposés → somme, même
+                // signe → différence (jamais de débordement sur 16 bits).
+                let zero = self.vconst16([0; 8]);
+                let x = self.b.ins().bxor(s, t);
+                let sign = self.b.ins().icmp(IntCC::SignedLessThan, x, zero);
+                let tneg = self.b.ins().icmp(IntCC::SignedLessThan, t, zero);
+                let sum = self.b.ins().iadd(s, t);
+                let diff = self.b.ins().isub(s, t);
+                let le_s = if f == 37 { self.b.ins().icmp(IntCC::SignedLessThanOrEqual, sum, zero) } else { self.b.ins().icmp(IntCC::SignedLessThan, sum, zero) };
+                let le = self.b.ins().bitselect(sign, le_s, tneg);
+                let ge_d = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, diff, zero);
+                let ge = self.b.ins().bitselect(sign, tneg, ge_d);
+                let nt = if f == 37 { self.b.ins().ineg(t) } else { self.b.ins().bnot(t) };
+                let rs = self.b.ins().bitselect(le, nt, s);
+                let rn = self.b.ins().bitselect(ge, t, s);
+                let r = self.b.ins().bitselect(sign, rs, rn);
+                self.store_bits(le, o::VCC_LO);
+                self.store_bits(ge, o::VCC_HI);
+                if f == 37 {
+                    let m1 = self.vconst16([0xFFFF; 8]);
+                    let is_m1 = self.b.ins().icmp(IntCC::Equal, sum, m1);
+                    let is_0 = self.b.ins().icmp(IntCC::Equal, sum, zero);
+                    let vce = self.b.ins().band(sign, is_m1);
+                    let z_or = self.b.ins().bor(is_0, is_m1);
+                    let ne_s = self.b.ins().bnot(z_or);
+                    let ne_d = self.b.ins().icmp(IntCC::NotEqual, diff, zero);
+                    let ne = self.b.ins().bitselect(sign, ne_s, ne_d);
+                    self.store_bits(sign, o::VCO_C);
+                    self.store_bits(ne, o::VCO_NE);
+                    self.store_bits(vce, o::VCE);
+                } else {
+                    self.clear_vco();
+                    self.store_zero8(o::VCE);
+                }
+                self.set_acc_l16(r);
+                r
+            }
+            32..=35 => {
+                // VLT, VEQ, VNE, VGE.
+                let c = self.flag_mask(o::VCO_C);
+                let ne = self.flag_mask(o::VCO_NE);
+                let eq = self.b.ins().icmp(IntCC::Equal, s, t);
+                let flag = match f {
+                    32 => {
+                        let lt = self.b.ins().icmp(IntCC::SignedLessThan, s, t);
+                        let nc = self.b.ins().band(ne, c);
+                        let x = self.b.ins().band(eq, nc);
+                        self.b.ins().bor(lt, x)
+                    }
+                    33 => {
+                        let nn = self.b.ins().bnot(ne);
+                        self.b.ins().band(eq, nn)
+                    }
+                    34 => {
+                        let neq = self.b.ins().bnot(eq);
+                        self.b.ins().bor(neq, ne)
+                    }
+                    _ => {
+                        let gt = self.b.ins().icmp(IntCC::SignedGreaterThan, s, t);
+                        let nc = self.b.ins().band(ne, c);
+                        let nnc = self.b.ins().bnot(nc);
+                        let x = self.b.ins().band(eq, nnc);
+                        self.b.ins().bor(gt, x)
+                    }
+                };
+                let r = self.b.ins().bitselect(flag, s, t);
+                self.store_bits(flag, o::VCC_LO);
+                self.store_zero8(o::VCC_HI);
+                self.clear_vco();
+                self.set_acc_l16(r);
+                r
+            }
             40..=45 => {
                 let r = match f {
                     40 => self.b.ins().band(s, t),

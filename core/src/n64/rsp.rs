@@ -75,6 +75,11 @@ pub mod offsets {
     pub const VCO_C: i32 = offset_of!(Rsp, vco_c) as i32;
     pub const VCO_NE: i32 = offset_of!(Rsp, vco_ne) as i32;
     pub const VCC_LO: i32 = offset_of!(Rsp, vcc_lo) as i32;
+    pub const VCC_HI: i32 = offset_of!(Rsp, vcc_hi) as i32;
+    pub const VCE: i32 = offset_of!(Rsp, vce) as i32;
+    pub const DIV_IN: i32 = offset_of!(Rsp, div_in) as i32;
+    pub const DIV_OUT: i32 = offset_of!(Rsp, div_out) as i32;
+    pub const DIV_DP: i32 = offset_of!(Rsp, div_dp) as i32;
 }
 
 // --- Tables de l'unité de division (calculées) ---
