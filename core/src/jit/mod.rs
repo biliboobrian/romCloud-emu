@@ -121,6 +121,11 @@ impl Jit {
     }
 
     /// Oublie un bloc (code modifié) ; il sera retraduit à son prochain passage.
+    /// Remet sous `key` une fonction déjà traduite (sa mémoire n'est jamais libérée).
+    pub fn insert(&mut self, key: u32, f: BlockFn) {
+        self.blocks.insert(key, f);
+    }
+
     pub fn remove(&mut self, key: u32) {
         self.blocks.remove(&key);
     }

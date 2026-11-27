@@ -37,6 +37,11 @@ pub struct N64 {
     pub jit: Option<Jit>,
     /// Blocs de chaque page de 4 Ko de RDRAM (oubliés quand la page est réécrite).
     page_blocks: HashMap<u32, Vec<u32>>,
+    /// Blocs directs en RDRAM : clé → (fonction, longueur en octets, empreinte du code).
+    block_info: HashMap<u32, (BlockFn, u32, u64)>,
+    /// Blocs oubliés (code réécrit), gardés par clé : repris sans retraduction si le code revient
+    /// identique (données voisines écrites, module rechargé).
+    retired: HashMap<u32, Vec<(BlockFn, u32, u64)>>,
     /// Blocs traduits sous le TLB : (adresse virtuelle, physique) → fonction, et l'inverse par clé.
     tlb_blocks: HashMap<(u32, u32), BlockFn>,
     tlb_keys: HashMap<u32, (u32, u32)>,
@@ -90,6 +95,12 @@ pub struct N64 {
     t_blocks: std::time::Duration,
     t_rsp_blocks: std::time::Duration,
     real_instructions: u64,
+    /// Profil (N64_PROF) : par PC de début de bloc, (exécutions, cycles).
+    prof_hist: HashMap<u32, (u64, u64)>,
+    /// Traductions du VR4300 : temps et nombre.
+    t_compile: std::time::Duration,
+    compiled: u64,
+    reused: u64,
 }
 
 /// Remet la cartouche dans l'ordre des octets de la console (.z64) depuis .v64 (octets échangés) ou .n64
@@ -301,6 +312,8 @@ impl N64 {
             rdp_worker: None,
             jit: None,
             page_blocks: HashMap::new(),
+            block_info: HashMap::new(),
+            retired: HashMap::new(),
             tlb_blocks: HashMap::new(),
             tlb_keys: HashMap::new(),
             idle_blocks: std::collections::HashSet::new(),
@@ -343,6 +356,10 @@ impl N64 {
             t_blocks: Default::default(),
             t_rsp_blocks: Default::default(),
             real_instructions: 0,
+            prof_hist: HashMap::new(),
+            t_compile: Default::default(),
+            reused: 0,
+            compiled: 0,
         });
         if recompile {
             n.jit = Some(Jit::new(dir, crate::jit::hash(&n.bus.rom))?);
@@ -662,9 +679,24 @@ impl N64 {
             if let Some(f) = jit.get(paddr | mode_bit) {
                 return Some(f);
             }
+            // Bloc déjà traduit pour ce même code : repris.
+            if let Some(list) = self.retired.get(&(paddr | mode_bit)) {
+                for &(f, len, h) in list {
+                    let end = paddr as usize + len as usize;
+                    if end <= bus::RDRAM_SIZE && crate::jit::hash(&self.bus.rdram[paddr as usize..end]) == h {
+                        let key = paddr | mode_bit;
+                        jit.insert(key, f);
+                        self.block_info.insert(key, (f, len, h));
+                        self.mark_code(key, paddr, len);
+                        self.reused += 1;
+                        return Some(f);
+                    }
+                }
+            }
         } else if let Some(&f) = self.tlb_blocks.get(&(pc, paddr | mode_bit)) {
             return Some(f);
         }
+        let t_c = std::time::Instant::now();
         let built = {
             let bus = &self.bus;
             let base_v = self.cpu.pc;
@@ -683,17 +715,33 @@ impl N64 {
             Ok(f) => f,
             Err(e) => panic!("VR4300 : bloc {pc:08X} non traduit : {e}"),
         };
+        self.t_compile += t_c.elapsed();
+        self.compiled += 1;
         let _ = idle;
         if !direct {
             self.tlb_blocks.insert((pc, paddr | mode_bit), f);
             self.tlb_keys.insert(key, (pc, paddr | mode_bit));
         }
+        let len = (built.end.wrapping_sub(self.cpu.pc) as u32).max(4);
         if (paddr as usize) < bus::RDRAM_SIZE {
-            let page = paddr >> 12;
-            self.bus.code_pages[page as usize] = 1;
-            self.page_blocks.entry(page).or_default().push(key);
+            let end = paddr as usize + len as usize;
+            if direct && end <= bus::RDRAM_SIZE {
+                let h = crate::jit::hash(&self.bus.rdram[paddr as usize..end]);
+                self.block_info.insert(key, (f, len, h));
+            }
+            self.mark_code(key, paddr, len);
         }
         Some(f)
+    }
+
+    /// Lignes de RDRAM couvertes par un bloc : marquées (une écriture les signale) et reliées au bloc.
+    fn mark_code(&mut self, key: u32, paddr: u32, len: u32) {
+        let first = paddr >> bus::CODE_SHIFT;
+        let last = (paddr + len - 1).min(bus::RDRAM_SIZE as u32 - 1) >> bus::CODE_SHIFT;
+        for line in first..=last {
+            self.bus.code_pages[line as usize] = 1;
+            self.page_blocks.entry(line).or_default().push(key);
+        }
     }
 
     /// Blocs des pages de RDRAM réécrites oubliés.
@@ -710,6 +758,12 @@ impl N64 {
             if let Some(keys) = self.page_blocks.remove(&page) {
                 for k in keys {
                     jit.remove(k);
+                    if let Some(info) = self.block_info.remove(&k) {
+                        let list = self.retired.entry(k).or_default();
+                        if !list.iter().any(|x| x.2 == info.2 && x.1 == info.1) {
+                            list.push(info);
+                        }
+                    }
                     if let Some(vp) = self.tlb_keys.remove(&k) {
                         self.tlb_blocks.remove(&vp);
                     }
@@ -831,11 +885,17 @@ impl N64 {
                     eprintln!("[{}] appel {watch:08X} depuis {:08X} a0 {:08X} a1 {:08X} a2 {:08X}", self.frames, self.cpu.gpr[31] as u32, self.cpu.gpr[4] as u32, self.cpu.gpr[5] as u32, self.cpu.gpr[6] as u32);
                 }
             }
+            let pc0 = self.cpu.pc as u32;
             let mut c = if self.jit.is_some() {
                 self.exec_block()
             } else {
                 self.cpu.step(&mut self.bus)
             };
+            if self.dbg_prof {
+                let e = self.prof_hist.entry(pc0).or_default();
+                e.0 += 1;
+                e.1 += if c == IDLE { 0 } else { c as u64 };
+            }
             if c == IDLE {
                 c = (end - self.cpu.cycles).max(1) as u32;
             }
@@ -1062,6 +1122,12 @@ VI {:08X?}
                     v.sort_by(|a, b| b.0.cmp(&a.0));
                     v.iter().take(16).map(|(n, i)| format!("{}:{}", match i { 0..=63 => format!("V{i}"), 64..=79 => format!("M{}", i - 64), 80..=95 => format!("L{}", i - 80), _ => format!("S{}", i - 96) }, n / 1000)).collect()
                 };
+                let mut hot: Vec<(&u32, &(u64, u64))> = self.prof_hist.iter().collect();
+                hot.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+                eprintln!("traductions : {} blocs en {:.2} s, {} repris", self.compiled, self.t_compile.as_secs_f64(), self.reused);
+                for (pc, (n, cy)) in hot.iter().take(20) {
+                    eprintln!("bloc {pc:08X} : {n} fois, {cy} cycles");
+                }
                 format!("VU (milliers) {}
 blocs : {:.2} s pour {} instructions, RSP {:.2} s en {} blocs ; runtime : {} chargements, {} rangements, {} instructions [{}]", vu.join(" "), self.t_blocks.as_secs_f64(), self.real_instructions, self.t_rsp_blocks.as_secs_f64(), self.rsp_blocks_run, c(0), c(1), c(2), ops.join(", "))
             },

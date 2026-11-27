@@ -654,7 +654,7 @@ impl Emitter<'_> {
         // Page sans code traduit : écriture directe.
         self.b.switch_to_block(check);
         let pages = self.load_at(o::CODE_PAGES_PTR);
-        let sh = self.k32(12);
+        let sh = self.k32(super::bus::CODE_SHIFT);
         let page = self.b.ins().ushr(phys, sh);
         let page64 = self.b.ins().uextend(I64, page);
         let pp = self.b.ins().iadd(pages, page64);

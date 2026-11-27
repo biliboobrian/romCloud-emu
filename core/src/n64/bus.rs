@@ -11,6 +11,9 @@ use std::sync::Arc;
 use super::vr4300::Bus;
 
 pub const RDRAM_SIZE: usize = 8 << 20;
+/// Granularité du suivi du code traduit en RDRAM : lignes de 64 octets (des pages de 4 Ko mêlaient code
+/// et données, et chaque écriture de données faisait retraduire tout le code de la page).
+pub const CODE_SHIFT: u32 = 6;
 
 // Interruptions du MI.
 pub const MI_SP: u32 = 0x01;
@@ -146,7 +149,7 @@ impl N64Bus {
             sp_started: false,
             dp_pending: false,
             imem_dirty: true,
-            code_pages: vec![0; RDRAM_SIZE >> 12],
+            code_pages: vec![0; RDRAM_SIZE >> CODE_SHIFT],
             dirty_pages: Vec::new(),
             wlog: None,
             pal,
@@ -172,7 +175,7 @@ impl N64Bus {
     /// Écriture en RDRAM : repère le code traduit réécrit.
     #[inline]
     fn touch(&mut self, a: u32) {
-        let page = (a as usize & (RDRAM_SIZE - 1)) >> 12;
+        let page = (a as usize & (RDRAM_SIZE - 1)) >> CODE_SHIFT;
         if self.code_pages[page] != 0 {
             self.code_pages[page] = 0;
             self.dirty_pages.push(page as u32);
@@ -183,8 +186,8 @@ impl N64Bus {
     pub fn touch_range(&mut self, a: u32, len: u32) {
         let start = a as usize & (RDRAM_SIZE - 1);
         let end = (start + len as usize).min(RDRAM_SIZE);
-        let mut p = start >> 12;
-        while p << 12 < end {
+        let mut p = start >> CODE_SHIFT;
+        while p << CODE_SHIFT < end {
             if self.code_pages[p] != 0 {
                 self.code_pages[p] = 0;
                 self.dirty_pages.push(p as u32);
