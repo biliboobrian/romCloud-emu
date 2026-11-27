@@ -71,7 +71,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
     let sig_load = mk(&mut b, &[I64, I32, I32], I64);
     let sig_store = mk(&mut b, &[I64, I32, I64, I32], I32);
     let sig_op = mk(&mut b, &[I64, I32], I32);
-    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr };
+    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr, rc: [None; 32] };
     let zero8 = e.b.ins().iconst(I8, 0);
     e.b.ins().store(MemFlagsData::trusted(), zero8, ctx, o::FAULT);
 
@@ -170,6 +170,9 @@ struct Emitter<'a> {
     sig_store: SigRef,
     sig_op: SigRef,
     fr: bool,
+    /// Registres généraux gardés pendant le bloc (valeur, changée) : écrits dans l'état à chaque sortie
+    /// (exceptions comprises : état exact) et avant une routine du runtime qui les lit ou les change.
+    rc: [Option<(Value, bool)>; 32],
 }
 
 impl Emitter<'_> {
@@ -183,11 +186,28 @@ impl Emitter<'_> {
         if r == 0 {
             return self.k64(0);
         }
-        self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::GPR + 8 * r as i32)
+        if let Some((v, _)) = self.rc[r] {
+            return v;
+        }
+        let v = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::GPR + 8 * r as i32);
+        self.rc[r] = Some((v, false));
+        v
     }
     fn set_gpr(&mut self, r: usize, v: Value) {
         if r != 0 {
-            self.b.ins().store(MemFlagsData::trusted(), v, self.ctx, o::GPR + 8 * r as i32);
+            self.rc[r] = Some((v, true));
+        }
+    }
+    /// Registres changés écrits dans l'état ; `mark` : ils comptent ensuite comme écrits (faux à une
+    /// sortie : les autres chemins du bloc écrivent les leurs).
+    fn flush(&mut self, mark: bool) {
+        for r in 1..32 {
+            if let Some((v, true)) = self.rc[r] {
+                self.b.ins().store(MemFlagsData::trusted(), v, self.ctx, o::GPR + 8 * r as i32);
+                if mark {
+                    self.rc[r] = Some((v, false));
+                }
+            }
         }
     }
     fn load_at(&mut self, off: i32) -> Value {
@@ -208,6 +228,7 @@ impl Emitter<'_> {
     }
 
     fn ret(&mut self, count: u32) {
+        self.flush(false);
         let c = self.k32(count);
         self.b.ins().return_(&[c]);
     }
@@ -268,7 +289,10 @@ impl Emitter<'_> {
         self.set_fault_pc(pc, delay);
         let opv = self.k32(op);
         let (ctx, s) = (self.ctx, self.sig_op);
+        // La routine lit et écrit les registres dans l'état.
+        self.flush(true);
         let r = self.call(s, H_RUNTIME, &[ctx, opv]);
+        self.rc = [None; 32];
         let one = self.k32(1);
         let f = self.b.ins().band(r, one);
         self.exit_if(f, count);
@@ -976,9 +1000,12 @@ impl Emitter<'_> {
                 let no = self.b.create_block();
                 self.b.ins().brif(c, yes, &[], no, &[]);
                 self.b.switch_to_block(yes);
+                let saved = self.rc;
                 if let Flow::Next | Flow::EndAfter = self.instr(slot, pc + 4, true, slot_count) {
                     go(self, &target);
                 }
+                // Chemin non pris : registres gardés tels qu'avant le créneau.
+                self.rc = saved;
                 self.b.switch_to_block(no);
                 self.exit_const(after, count);
             }
