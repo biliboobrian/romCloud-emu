@@ -16,8 +16,6 @@ object Native {
     @JvmStatic external fun sampleRate(handle: Long): Int
     /** Agrandissement de l'image : 0 aucun, 1 Scale2x, 2 Scale3x, 3 Scale4x ([size] en tient compte). */
     @JvmStatic external fun setFilter(handle: Long, filter: Int)
-    /** Dessin sur le processeur graphique : nom de celui-ci, ou « ! » et la raison de l'échec. */
-    @JvmStatic external fun setGpu(handle: Long, on: Boolean): String
     /** Résolution interne (images en 3D) : 1 (console), 2, 4, 6 ou 8. */
     @JvmStatic external fun setInternalScale(handle: Long, k: Int)
     /** Images par seconde × 1000 (Game Boy 59 727, Super Nintendo PAL 50 007, NTSC 60 099). */

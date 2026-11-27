@@ -56,10 +56,7 @@ class PlayActivity : Activity() {
             return
         }
         Native.setFilter(handle, nativeFilter(filterPref()))
-        if (threeD()) {
-            Native.setInternalScale(handle, scalePref())
-            if (prefs().getBoolean("gpu_${system.id}", false)) applyGpu(true)
-        }
+        if (threeD()) Native.setInternalScale(handle, scalePref())
         val size = Native.size(handle)
         screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
         screen.smooth = filterPref() != 0
@@ -191,7 +188,6 @@ class PlayActivity : Activity() {
         )
         if (threeD()) {
             entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
-            entries += "Dessin : ${RENDERERS[if (prefs().getBoolean("gpu_${system.id}", false)) 1 else 0]}" to { showRenderers() }
         }
         entries += "Quitter" to { finish() }
         AlertDialog.Builder(this)
@@ -214,31 +210,6 @@ class PlayActivity : Activity() {
      * bilinéaire (écran), ou plus proche voisin ×N (moteur) suivi du bilinéaire de l'écran.
      */
     private fun threeD() = system.id == "n64"
-
-    /** Dessin en logiciel ou sur le processeur graphique ; en cas d'échec, retour au logiciel. */
-    private fun applyGpu(on: Boolean) {
-        val r = Native.setGpu(handle, on)
-        if (r.startsWith("!")) {
-            prefs().edit().putBoolean("gpu_${system.id}", false).apply()
-            Toast.makeText(this, "Processeur graphique indisponible : ${r.drop(1)}", Toast.LENGTH_LONG).show()
-        } else if (on) {
-            Toast.makeText(this, "Dessin sur $r", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun showRenderers() {
-        val current = if (prefs().getBoolean("gpu_${system.id}", false)) 1 else 0
-        AlertDialog.Builder(this)
-            .setTitle("Dessin")
-            .setSingleChoiceItems(RENDERERS, current) { d, which ->
-                prefs().edit().putBoolean("gpu_${system.id}", which == 1).apply()
-                applyGpu(which == 1)
-                d.dismiss()
-                paused = false
-            }
-            .setOnCancelListener { paused = false }
-            .show()
-    }
 
     /** Résolution interne gardée (images en 3D) : facteur 1, 2, 4, 6 ou 8. */
     private fun scalePref(): Int = prefs().getInt("scale_${system.id}", 1).takeIf { it in SCALES } ?: 1
@@ -459,8 +430,6 @@ class PlayActivity : Activity() {
         /** Images d'avance permises à l'émulation sur l'horaire. */
         const val AHEAD = 2
         const val EXTRA_GAME = "game"
-        /** Où se fait le dessin de la 3D. */
-        val RENDERERS = arrayOf("Processeur (logiciel)", "Processeur graphique (Vulkan)")
         /** Résolutions internes proposées (facteurs) et leurs noms. */
         val SCALES = intArrayOf(1, 2, 4, 6, 8)
         val SCALES_LABEL = arrayOf("×1 (résolution de la console)", "×2", "×4", "×6", "×8")

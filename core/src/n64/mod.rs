@@ -34,10 +34,9 @@ pub struct N64 {
     pub rdp: Rdp,
     /// RDP sur un autre cœur (None : dessin sur place, essais).
     rdp_worker: Option<RdpWorker>,
-    /// Résolution interne (None : celle de la console).
-    hi: Option<std::sync::Arc<rdp::HiStore>>,
-    /// Dessin sur le processeur graphique (None : en logiciel).
+    /// Processeur graphique qui dessine (None : indisponible, avec la raison).
     gpu: Option<GpuShared>,
+    gpu_error: Option<String>,
     /// Code traduit (None : interpréteur de référence, essais seulement).
     pub jit: Option<Jit>,
     /// Blocs de chaque page de 4 Ko de RDRAM (oubliés quand la page est réécrite).
@@ -239,88 +238,45 @@ extern "C" fn hr_break(r: *mut Rsp) -> u32 {
 /// console continue (les jeux dessinent dans une image pendant qu'une autre est affichée).
 /// Dessin du RDP sur d'autres cœurs : plusieurs fils, chacun ses lignes de l'image (une sur n) ; tous
 /// lisent les mêmes commandes et s'attendent avant de charger une texture prise dans une image dessinée.
-/// Paquet de commandes, avec la résolution interne à employer.
-type RdpBatch = std::sync::Arc<(Option<std::sync::Arc<rdp::HiStore>>, Option<GpuShared>, Vec<Vec<u64>>)>;
+/// Paquet de commandes du RDP.
+type RdpBatch = Vec<Vec<u64>>;
 type GpuShared = std::sync::Arc<std::sync::Mutex<rdp_gpu::GpuRdp>>;
 
+/// RDP sur un autre cœur : il lit les listes de commandes et prépare les primitives pour le processeur
+/// graphique pendant que la console continue.
 struct RdpWorker {
-    tx: Vec<std::sync::mpsc::Sender<RdpBatch>>,
-    /// Résolution interne et processeur graphique joints aux paquets suivants.
-    hi: std::cell::RefCell<Option<std::sync::Arc<rdp::HiStore>>>,
-    gpu: std::cell::RefCell<Option<GpuShared>>,
+    tx: std::sync::mpsc::Sender<RdpBatch>,
     pending: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
-    /// Commandes gardées jusqu'à former un paquet (fin d'image ou 512 commandes) : envoyer chaque petit
-    /// morceau réveillait tous les fils (GoldenEye en envoie des milliers par image).
+    /// Commandes gardées jusqu'à former un paquet (fin d'image ou 512 commandes) : GoldenEye en envoie
+    /// des milliers de petits morceaux par image.
     queued: std::cell::RefCell<Vec<Vec<u64>>>,
 }
 
 struct RdramPtr(*mut u8, usize);
-// SAFETY : la RDRAM n'est jamais réallouée ; le fil du RDP n'y écrit que les images et la profondeur.
+// SAFETY : la RDRAM n'est jamais réallouée ; le fil du RDP n'y écrit que les pixels dessinés.
 unsafe impl Send for RdramPtr {}
 
 impl RdpWorker {
-    fn start(rdp: Rdp, rdram: &mut [u8]) -> RdpWorker {
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        let n = std::env::var("N64_RDP_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(cores.saturating_sub(2).clamp(1, 3));
+    fn start(mut rdp: Rdp, rdram: &mut [u8]) -> RdpWorker {
         let pending = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
-        let mut txs = Vec::new();
-        for k in 0..n {
-            let (tx, rx) = std::sync::mpsc::channel::<RdpBatch>();
-            txs.push(tx);
-            let mut rdp = rdp.clone();
-            rdp.band_k = k as i32;
-            rdp.band_n = n as i32;
-            let p2 = pending.clone();
-            let bar = barrier.clone();
-            let mem = RdramPtr(rdram.as_mut_ptr(), rdram.len());
-            std::thread::spawn(move || {
-                let mem = mem;
-                // SAFETY : voir RdramPtr ; les fils écrivent des lignes différentes de chaque image.
-                let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
-                while let Ok(batch) = rx.recv() {
-                    let (hi, gpu, cmds) = &*batch;
-                    // Dessin sur le processeur graphique : un seul fil prépare les primitives.
-                    let gpu_same = match (&rdp.gpu, gpu) {
-                        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !gpu_same {
-                        if let Some(g) = &rdp.gpu {
-                            g.lock().unwrap().resolve(rdram);
-                        }
-                        rdp.gpu = if k == 0 { gpu.clone() } else { None };
-                    }
-                    if gpu.is_some() && k != 0 {
-                        let (m, cv) = &*p2;
-                        *m.lock().unwrap() -= 1;
-                        cv.notify_all();
-                        continue;
-                    }
-                    // Résolution interne changée : les images en cours sont d'abord recopiées.
-                    let same = match (&rdp.hi, hi) {
-                        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
-                        (None, None) => true,
-                        _ => false,
-                    };
-                    if !same {
-                        rdp.hi_flush(rdram);
-                        rdp.hi = hi.clone();
-                    }
-                    for words in cmds.iter() {
-                        if rdp.needs_sync(words, rdram) && n > 1 && gpu.is_none() {
-                            bar.wait();
-                        }
-                        rdp.command(words, rdram);
-                    }
-                    let (m, cv) = &*p2;
-                    *m.lock().unwrap() -= 1;
-                    cv.notify_all();
+        let (tx, rx) = std::sync::mpsc::channel::<RdpBatch>();
+        let p2 = pending.clone();
+        let mem = RdramPtr(rdram.as_mut_ptr(), rdram.len());
+        std::thread::spawn(move || {
+            let mem = mem;
+            // SAFETY : voir RdramPtr.
+            let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
+            while let Ok(batch) = rx.recv() {
+                for words in batch.iter() {
+                    rdp.needs_sync(words, rdram);
+                    rdp.command(words, rdram);
                 }
-            });
-        }
-        RdpWorker { tx: txs, hi: std::cell::RefCell::new(rdp.hi.clone()), gpu: std::cell::RefCell::new(rdp.gpu.clone()), pending, queued: std::cell::RefCell::new(Vec::new()) }
+                let (m, cv) = &*p2;
+                *m.lock().unwrap() -= 1;
+                cv.notify_all();
+            }
+        });
+        RdpWorker { tx, pending, queued: std::cell::RefCell::new(Vec::new()) }
     }
 
     /// Commandes à dessiner : envoyées en paquet à la fin d'une liste (« sync full ») ou passé 512.
@@ -336,18 +292,15 @@ impl RdpWorker {
         }
     }
 
-    /// Paquet en attente envoyé aux fils.
+    /// Paquet en attente envoyé au fil.
     fn flush(&self) {
         let batch = std::mem::take(&mut *self.queued.borrow_mut());
         if batch.is_empty() {
             return;
         }
-        let batch = std::sync::Arc::new((self.hi.borrow().clone(), self.gpu.borrow().clone(), batch));
-        *self.pending.0.lock().unwrap() += self.tx.len();
-        for tx in &self.tx {
-            if tx.send(batch.clone()).is_err() {
-                *self.pending.0.lock().unwrap() -= 1;
-            }
+        *self.pending.0.lock().unwrap() += 1;
+        if self.tx.send(batch).is_err() {
+            *self.pending.0.lock().unwrap() -= 1;
         }
     }
 
@@ -398,8 +351,8 @@ impl N64 {
             rsp: Rsp::default(),
             rdp: Rdp::default(),
             rdp_worker: None,
-            hi: None,
             gpu: None,
+            gpu_error: None,
             jit: None,
             page_blocks: HashMap::new(),
             block_info: HashMap::new(),
@@ -479,6 +432,7 @@ impl N64 {
         if let Some(save) = n.save_path().and_then(|p| std::fs::read(p).ok()) {
             n.load_ram(&save);
         }
+        n.start_gpu();
         Ok(n)
     }
 
@@ -1157,34 +1111,7 @@ impl N64 {
                 return;
             }
         }
-        // Résolution interne : image tirée de la haute résolution qui contient l'origine du VI.
-        if let Some((img, row, col)) = self.hi.as_ref().and_then(|s| s.find(origin, if bpp32 { 4 } else { 2 })) {
-            let k = img.k;
-            if self.frames % 100 == 0 && std::env::var_os("N64_TRACE_HI").is_some() {
-                eprintln!("[{}] VI origine {origin:x} largeur {fb_w} → image {:x} largeur {} ligne {row} colonne {col}", self.frames, img.addr, img.width);
-            }
-            if img.width == fb_w {
-                self.width = w * k;
-                self.height = h * k;
-                self.frame.clear();
-                self.frame.reserve((w * h * k * k) as usize);
-                let e = |v: u32| (v << 3) | (v >> 2);
-                for y in 0..h * k {
-                    for x in 0..w * k {
-                        let c = img.pixel(col * k + x, row * k + y);
-                        let px = if bpp32 {
-                            let (r, g, b) = (c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF);
-                            0xFF00_0000 | b << 16 | g << 8 | r
-                        } else {
-                            let (r, g, b) = ((c >> 11) & 31, (c >> 6) & 31, (c >> 1) & 31);
-                            0xFF00_0000 | e(b) << 16 | e(g) << 8 | e(r)
-                        };
-                        self.frame.push(px);
-                    }
-                }
-                return;
-            }
-        }
+        // Image que le processeur graphique n'a pas dessinée (le jeu l'a écrite lui-même) : lue en RDRAM.
         self.width = w;
         self.height = h;
         self.frame.clear();
@@ -1249,58 +1176,28 @@ impl N64 {
     /// Résolution interne : k = 1 (console), 2, 4, 6 ou 8.
     fn set_scale(&mut self, k: u32) {
         let k = k.clamp(1, 8);
-        if self.hi.as_ref().map(|s| s.k).unwrap_or(1) == k {
-            return;
-        }
         if let Some(w) = &self.rdp_worker {
             w.wait_idle();
         }
         if let Some(g) = &self.gpu {
             let mut g = g.lock().unwrap();
-            g.resolve(&mut self.bus.rdram);
-            g.set_scale(k);
-        }
-        self.hi = if k > 1 { Some(std::sync::Arc::new(rdp::HiStore::new(k))) } else { None };
-        match &self.rdp_worker {
-            Some(w) => *w.hi.borrow_mut() = self.hi.clone(),
-            None => {
-                self.rdp.hi_flush(&mut self.bus.rdram);
-                self.rdp.hi = self.hi.clone();
+            if g.k != k {
+                g.resolve(&mut self.bus.rdram);
+                g.set_scale(k);
             }
         }
     }
-}
 
-impl N64 {
-    /// Dessin sur le processeur graphique ou en logiciel.
-    fn set_renderer(&mut self, on: bool) -> Result<String, String> {
-        if on == self.gpu.is_some() {
-            return Ok(self.gpu.as_ref().map(|g| g.lock().unwrap().name.clone()).unwrap_or_default());
-        }
-        if let Some(w) = &self.rdp_worker {
-            w.wait_idle();
-        }
-        let res = if on {
-            let k = self.hi.as_ref().map(|s| s.k).unwrap_or(1);
-            match rdp_gpu::GpuRdp::new(k) {
-                Ok(g) => {
-                    let name = g.name.clone();
-                    self.gpu = Some(std::sync::Arc::new(std::sync::Mutex::new(g)));
-                    Ok(name)
-                }
-                Err(e) => Err(e),
+    /// Processeur graphique créé au démarrage (le dessin du RDP s'y fait toujours).
+    fn start_gpu(&mut self) {
+        match rdp_gpu::GpuRdp::new(1) {
+            Ok(g) => {
+                let g = std::sync::Arc::new(std::sync::Mutex::new(g));
+                self.rdp.gpu = Some(g.clone());
+                self.gpu = Some(g);
             }
-        } else {
-            if let Some(g) = self.gpu.take() {
-                g.lock().unwrap().resolve(&mut self.bus.rdram);
-            }
-            Ok(String::new())
-        };
-        match &self.rdp_worker {
-            Some(w) => *w.gpu.borrow_mut() = self.gpu.clone(),
-            None => self.rdp.gpu = self.gpu.clone(),
+            Err(e) => self.gpu_error = Some(e),
         }
-        res
     }
 }
 
@@ -1313,9 +1210,6 @@ impl Machine for N64 {
         self.set_scale(k);
     }
 
-    fn set_gpu(&mut self, on: bool) -> Result<String, String> {
-        self.set_renderer(on)
-    }
 
     fn run_frame(&mut self, buttons: u32) {
         let t0 = std::time::Instant::now();
@@ -1369,8 +1263,17 @@ impl Machine for N64 {
     }
 
     fn stats(&self) -> String {
+        let gpu = match (&self.gpu, &self.gpu_error) {
+            (Some(g), _) => {
+                let g = g.lock().unwrap();
+                format!("Dessin : {} (×{})", g.name, g.k)
+            }
+            (None, Some(e)) => format!("Dessin impossible : {e}"),
+            _ => String::new(),
+        };
         format!(
-            "{}
+            "{gpu}
+{}
 VI {:08X?}
 {} ({}, CIC {}) : {} instructions, {} blocs{}, {} tâches du RSP ({} instructions), {} commandes du RDP ; temps {:.2} s dont RSP {:.2} s, RDP {:.2} s ; Status {:08X} PC {:08X}, VI origine {:06X} largeur {} ctrl {:X}, MI {:02X}/{:02X}",
             {

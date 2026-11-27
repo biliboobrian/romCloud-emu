@@ -32,7 +32,6 @@ fn main() {
     let mut wav: Option<String> = None;
     let mut filter = romcloud_emu::filter::Filter::None;
     let mut scale: u32 = 1;
-    let mut gpu = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -62,7 +61,6 @@ fn main() {
                 png_every = Some((args[i + 1].parse().unwrap(), PathBuf::from(&args[i + 2])));
                 i += 2;
             }
-            "--gpu" => gpu = true,
             "--scale" => {
                 scale = args[i + 1].parse().unwrap();
                 i += 1;
@@ -86,7 +84,7 @@ fn main() {
     inputs.sort();
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
-        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, gpu);
+        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale);
         return;
     }
     if let Some(dir) = &cache {
@@ -139,7 +137,7 @@ fn main() {
 }
 
 /// Autres systèmes : par l'interface commune des machines.
-fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, gpu: bool) {
+fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32) {
     if let Some(d) = dir {
         std::fs::create_dir_all(d).unwrap();
     }
@@ -147,12 +145,6 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     m.set_verify(verify);
     m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     m.set_internal_scale(scale);
-    if gpu {
-        match m.set_gpu(true) {
-            Ok(name) => eprintln!("dessin sur le processeur graphique : {name}"),
-            Err(e) => eprintln!("processeur graphique indisponible : {e}"),
-        }
-    }
     if precompile {
         let t = Instant::now();
         let n = m.precompile();
