@@ -1,9 +1,10 @@
 name: RomCloud Emu
 
-# RomCloud Emu (com.romcloud.emu) : consoles anciennes, code des jeux recompilé pour le processeur du
-# téléphone. Moteur en Rust (core/, cible aarch64-linux-android), application Android (app/).
-# main et pull requests : essais du moteur et compilation. Tag v* (ou lancement manuel) : APK signé
-# RomCloud-Emu-<version>.apk, joint à la Release du tag.
+# RomCloud Emu : consoles anciennes, code des jeux recompilé. Un moteur en Rust (core/) et deux
+# applications : Android (app/, ARM64) et Windows (pc/, x86-64).
+# main et pull requests : essais du moteur, compilation des deux applications. Tag v* (ou lancement
+# manuel) : APK signé RomCloud-Emu-<version>.apk et RomCloud-Emu-PC-<version>-windows-x64.zip ; sur un
+# tag, les deux sont joints à la Release (job « release »).
 
 on:
   push:
@@ -18,7 +19,7 @@ permissions:
   contents: write # création des Releases sur les tags
 
 jobs:
-  build:
+  android:
     runs-on: ubuntu-latest
     env:
       PACKAGE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
@@ -110,19 +111,68 @@ jobs:
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/RomCloud-Emu-${ROMCLOUD_VERSION_NAME}.apk"
 
-      # Lancement manuel seulement (les tags publient la Release) : gardé 7 jours, sans bloquer la
-      # suite si le quota de stockage des artefacts est atteint.
+      # Gardé 7 jours ; sur un tag, repris par le job « release ». Hors tag, un quota de stockage des
+      # artefacts atteint ne bloque pas la suite.
       - uses: actions/upload-artifact@v7
-        if: env.PACKAGE == 'true' && !startsWith(github.ref, 'refs/tags/v')
-        continue-on-error: true
+        if: env.PACKAGE == 'true'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         with:
-          name: RomCloud-Emu-${{ env.ROMCLOUD_VERSION_NAME }}
+          name: android
           path: dist/*.apk
           retention-days: 7
 
+  # Appli PC : romcloud-emu.exe (pc/), autonome, compilé avec le moteur du même commit.
+  windows:
+    runs-on: windows-latest
+    env:
+      PACKAGE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pc -> target
+
+      - name: Compilation
+        working-directory: pc
+        run: cargo build --release --locked
+
+      - name: Archive
+        if: env.PACKAGE == 'true'
+        shell: pwsh
+        run: |
+          $v = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME.TrimStart('v') } else { "0.0.$env:GITHUB_RUN_NUMBER-$($env:GITHUB_SHA.Substring(0, 7))" }
+          New-Item -ItemType Directory dist, pkg | Out-Null
+          Copy-Item pc/target/release/romcloud-emu.exe pkg/
+          Copy-Item pc/README.md pkg/
+          Compress-Archive pkg/* "dist/RomCloud-Emu-PC-$v-windows-x64.zip"
+
+      - uses: actions/upload-artifact@v7
+        if: env.PACKAGE == 'true'
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        with:
+          name: windows
+          path: dist/*.zip
+          retention-days: 7
+
+  # Tag v* : une seule Release avec les deux applications.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
       - name: Release GitHub
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: dist/*.apk
+          files: |
+            dist/*.apk
+            dist/*.zip
           generate_release_notes: true

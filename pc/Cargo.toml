@@ -10,8 +10,8 @@ name = "romcloud-emu"
 path = "src/main.rs"
 
 [dependencies]
-# Moteur de RomCloud Emu (recompilateurs Cranelift, matériel des consoles) : dépôt romcloud-emu, cloné à côté.
-romcloud-emu-core = { path = "../romcloud-emu/core" }
+# Moteur de RomCloud Emu (recompilateurs Cranelift, matériel des consoles), partagé avec l'appli Android.
+romcloud-emu-core = { path = "../core" }
 # Archives .zip (méthode deflate).
 miniz_oxide = "0.8"
 windows-sys = { version = "0.61", features = [

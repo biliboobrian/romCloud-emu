@@ -1,8 +1,8 @@
 # RomCloud Emu PC
 
 **RomCloud Emu PC** joue sous Windows aux jeux des consoles anciennes en **recompilant leur code** pour le
-processeur de l'ordinateur (x86-64), comme [RomCloud Emu](https://github.com/biliboobrian/romcloud-emu)
-le fait pour le téléphone (ARM64). Le moteur est le même : ce dépôt n'en est que la fenêtre.
+processeur de l'ordinateur (x86-64), comme l'appli Android de RomCloud Emu ([`../app`](../app))
+le fait pour le téléphone (ARM64). Le moteur (`../core`) est le même : ce dossier n'en est que la fenêtre.
 
 - au premier lancement d'un jeu, le code que l'on peut atteindre depuis son point d'entrée est traduit d'avance ;
 - en jouant, le code découvert est traduit **à la volée** (Cranelift) ;
@@ -51,28 +51,21 @@ src/archive.rs    archives .zip (stocké, deflate)
 src/settings.rs   réglages
 ```
 
-Le moteur est le crate `romcloud-emu-core` du dépôt romcloud-emu (`core/`), pris par chemin :
-`../romcloud-emu/core`. Ajouter une console se fait dans romcloud-emu (voir son README), puis ici une
+Le moteur est le crate `romcloud-emu-core` de ce dépôt (`../core`), partagé avec l'appli Android (`../app`).
+Ajouter une console se fait dans le moteur (voir le [README du dépôt](../README.md)), puis ici une
 entrée dans `systems::ALL` (mêmes bits que `app/.../EmuSystem.kt`).
 
 ## Compilation
 
-Les deux dépôts côte à côte :
-
-```
-romcloud-emu/       moteur
-romcloud-emu-pc/    ce dépôt
-```
-
 ```bash
-cd romcloud-emu-pc
+cd pc
 cargo build --release      # target/release/romcloud-emu.exe, autonome (exécution liée statiquement)
 ```
 
 Cibles `x86_64-pc-windows-gnullvm` (llvm-mingw dans le PATH) ou `x86_64-pc-windows-msvc`.
 
-**Publication** : le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) clone
-romcloud-emu à côté et compile à chaque push ; sur un tag `v*`, il joint
-`RomCloud-Emu-PC-<version>-windows-x64.zip` à la Release.
+**Publication** : le workflow du dépôt ([`../.github/workflows/release.yml`](../.github/workflows/release.yml))
+compile l'appli PC à chaque push (job Windows) ; sur un tag `v*`, il joint
+`RomCloud-Emu-PC-<version>-windows-x64.zip` à la Release, à côté de l'APK.
 
 Les jeux ne sont pas fournis.
