@@ -56,7 +56,10 @@ class PlayActivity : Activity() {
             return
         }
         Native.setFilter(handle, nativeFilter(filterPref()))
-        if (threeD()) Native.setInternalScale(handle, scalePref())
+        if (threeD()) {
+            Native.setInternalScale(handle, scalePref())
+            if (prefs().getBoolean("gpu_${system.id}", false)) applyGpu(true)
+        }
         val size = Native.size(handle)
         screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
         screen.smooth = filterPref() != 0
@@ -171,28 +174,29 @@ class PlayActivity : Activity() {
         val padShown = pad.visibility == View.VISIBLE
         val choices = filterChoices()
         val filter = choices[filterPref().coerceIn(choices.indices)]
-        val base = listOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
-            "Configurer la manette", "Informations", "Lissage des pixels : $filter")
-        val scaleItem = if (threeD()) listOf("Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}") else emptyList()
-        val items = (base + scaleItem + "Quitter").toTypedArray()
+        // Entrées du menu et leurs actions (celles de la 3D seulement pour la Nintendo 64).
+        val entries = mutableListOf<Pair<String, () -> Unit>>(
+            "Reprendre" to { paused = false },
+            (if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle") to {
+                pad.visibility = if (padShown) View.GONE else View.VISIBLE
+                prefs().edit().putBoolean("pad_visible", !padShown).apply()
+                paused = false
+            },
+            "Configurer la manette" to { showMapping() },
+            "Informations" to {
+                AlertDialog.Builder(this).setTitle("Informations").setMessage(Native.stats(handle))
+                    .setPositiveButton("OK") { _, _ -> paused = false }.setOnCancelListener { paused = false }.show()
+            },
+            "Lissage des pixels : $filter" to { showFilters() },
+        )
+        if (threeD()) {
+            entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
+            entries += "Dessin : ${RENDERERS[if (prefs().getBoolean("gpu_${system.id}", false)) 1 else 0]}" to { showRenderers() }
+        }
+        entries += "Quitter" to { finish() }
         AlertDialog.Builder(this)
             .setTitle(game.title)
-            .setItems(items) { _, which ->
-                when (which) {
-                    1 -> {
-                        pad.visibility = if (padShown) View.GONE else View.VISIBLE
-                        prefs().edit().putBoolean("pad_visible", !padShown).apply()
-                        paused = false
-                    }
-                    2 -> showMapping()
-                    3 -> AlertDialog.Builder(this).setTitle("Informations").setMessage(Native.stats(handle))
-                        .setPositiveButton("OK") { _, _ -> paused = false }.setOnCancelListener { paused = false }.show()
-                    4 -> showFilters()
-                    items.size - 1 -> finish()
-                    5 -> showScales()
-                    else -> paused = false
-                }
-            }
+            .setItems(entries.map { it.first }.toTypedArray()) { _, which -> entries[which].second() }
             .setOnCancelListener { paused = false }
             .show()
     }
@@ -210,6 +214,31 @@ class PlayActivity : Activity() {
      * bilinéaire (écran), ou plus proche voisin ×N (moteur) suivi du bilinéaire de l'écran.
      */
     private fun threeD() = system.id == "n64"
+
+    /** Dessin en logiciel ou sur le processeur graphique ; en cas d'échec, retour au logiciel. */
+    private fun applyGpu(on: Boolean) {
+        val r = Native.setGpu(handle, on)
+        if (r.startsWith("!")) {
+            prefs().edit().putBoolean("gpu_${system.id}", false).apply()
+            Toast.makeText(this, "Processeur graphique indisponible : ${r.drop(1)}", Toast.LENGTH_LONG).show()
+        } else if (on) {
+            Toast.makeText(this, "Dessin sur $r", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showRenderers() {
+        val current = if (prefs().getBoolean("gpu_${system.id}", false)) 1 else 0
+        AlertDialog.Builder(this)
+            .setTitle("Dessin")
+            .setSingleChoiceItems(RENDERERS, current) { d, which ->
+                prefs().edit().putBoolean("gpu_${system.id}", which == 1).apply()
+                applyGpu(which == 1)
+                d.dismiss()
+                paused = false
+            }
+            .setOnCancelListener { paused = false }
+            .show()
+    }
 
     /** Résolution interne gardée (images en 3D) : facteur 1, 2, 4, 6 ou 8. */
     private fun scalePref(): Int = prefs().getInt("scale_${system.id}", 1).takeIf { it in SCALES } ?: 1
@@ -430,6 +459,8 @@ class PlayActivity : Activity() {
         /** Images d'avance permises à l'émulation sur l'horaire. */
         const val AHEAD = 2
         const val EXTRA_GAME = "game"
+        /** Où se fait le dessin de la 3D. */
+        val RENDERERS = arrayOf("Processeur (logiciel)", "Processeur graphique (Vulkan)")
         /** Résolutions internes proposées (facteurs) et leurs noms. */
         val SCALES = intArrayOf(1, 2, 4, 6, 8)
         val SCALES_LABEL = arrayOf("×1 (résolution de la console)", "×2", "×4", "×6", "×8")

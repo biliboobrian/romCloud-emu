@@ -16,10 +16,13 @@ name = "emu-cli"
 path = "src/bin/cli.rs"
 
 [dependencies]
+bytemuck = "1"
 # Générateur de code machine (ARM64 sur le téléphone, x86-64 pour les essais sur PC).
 cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "x86", "arm64"] }
 cranelift-frontend = "0.137"
 cranelift-native = "0.137"
+pollster = "1"
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl"] }
 
 [profile.release]
 opt-level = 3

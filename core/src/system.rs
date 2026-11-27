@@ -32,6 +32,11 @@ pub trait Machine {
     fn set_layer_capture(&mut self, _on: bool) {}
     /// Résolution interne (images en 3D) : dessin k fois plus fin (1 : résolution de la console).
     fn set_internal_scale(&mut self, _k: u32) {}
+    /// Dessin sur le processeur graphique (vrai) ou en logiciel ; rend le nom du processeur graphique,
+    /// ou la raison de l'échec (le dessin reste alors en logiciel).
+    fn set_gpu(&mut self, _on: bool) -> Result<String, String> {
+        Err("système sans dessin sur le processeur graphique".into())
+    }
     /// Image recomposée à partir des plans agrandis `n` fois ; None si le système ne le permet pas.
     fn render_layers(&mut self, _n: usize, _out: &mut Vec<u32>) -> Option<(usize, usize)> {
         None

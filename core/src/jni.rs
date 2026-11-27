@@ -127,6 +127,21 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setFilter(_: Env, _: 
     }
 }
 
+/// setGpu(handle, on) : dessin sur le processeur graphique ; rend son nom, ou « ! » suivi de la raison
+/// de l'échec (le dessin reste alors en logiciel).
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setGpu(env: Env, _: JObject, h: i64, on: u8) -> JObject {
+    let r = match handle(h) {
+        Some(h) => guard(Err("erreur interne".to_string()), || h.machine.set_gpu(on != 0)),
+        None => Err("jeu fermé".to_string()),
+    };
+    let s = match r {
+        Ok(name) => name,
+        Err(e) => format!("!{e}"),
+    };
+    new_string(env, &s)
+}
+
 /// setInternalScale(handle, k) : résolution interne (images en 3D), 1 = celle de la console.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setInternalScale(_: Env, _: JObject, h: i64, k: i32) {

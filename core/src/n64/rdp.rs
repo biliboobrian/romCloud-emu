@@ -245,6 +245,11 @@ pub struct Rdp {
     zs: Surf,
     /// Facteur de la résolution interne pour la primitive en cours.
     k: i32,
+    /// Dessin sur le processeur graphique (None : en logiciel).
+    pub gpu: Option<std::sync::Arc<std::sync::Mutex<super::rdp_gpu::GpuRdp>>>,
+    /// Générations de l'état et de la TMEM (le processeur graphique n'en note une copie qu'au changement).
+    state_gen: u64,
+    tmem_gen: u64,
 }
 
 impl Default for Rdp {
@@ -278,6 +283,9 @@ impl Default for Rdp {
             cs: Surf::NONE,
             zs: Surf::NONE,
             k: 1,
+            gpu: None,
+            state_gen: 1,
+            tmem_gen: 1,
         }
     }
 }
@@ -378,6 +386,16 @@ impl Rdp {
     fn command_inner(&mut self, w: &[u64], rdram: &mut [u8]) -> bool {
         let cmd = ((w[0] >> 56) & 0x3F) as u32;
         let w0 = w[0];
+        if self.gpu.is_some() {
+            match cmd {
+                0x08..=0x0F | 0x24 | 0x25 | 0x36 | 0x29 | 0x26..=0x28 | 0x00 => {}
+                0x30 | 0x33 | 0x34 => {
+                    self.tmem_gen += 1;
+                    self.state_gen += 1;
+                }
+                _ => self.state_gen += 1,
+            }
+        }
         match cmd {
             0x08..=0x0F => self.triangle(cmd, w, rdram),
             0x24 | 0x25 => self.tex_rect(w0, w[1], cmd == 0x25, rdram),
@@ -386,6 +404,9 @@ impl Rdp {
                     eprintln!("probe sync_full");
                 }
                 self.hi_flush(rdram);
+                if let Some(g) = &self.gpu {
+                    g.lock().unwrap().resolve(rdram);
+                }
                 return true;
             }
             0x2D => {
@@ -471,6 +492,55 @@ impl Rdp {
         (t0, t1)
     }
 
+    /// Primitive notée pour le processeur graphique : état et TMEM (copiés s'ils ont changé), images.
+    fn gpu_emit(&mut self, g: &mut super::rdp_gpu::GpuRdp, words: &mut [u32; super::rdp_gpu::PW], bbox: (i32, i32, i32, i32), rdram: &mut [u8]) {
+        let ci = self.color_image;
+        let bpp = if ci.size == 3 { 4 } else { 2 };
+        let z = (self.z_addr != 0 && self.modes & (3 << 4) != 0).then_some(self.z_addr);
+        g.target((ci.addr, ci.width, bpp), z, rdram);
+        let st = self.gpu_state_words();
+        words[2] = g.state(self.state_gen, &st);
+        words[3] = g.tmem(self.tmem_gen, &self.tmem);
+        // Rectangle englobant limité à la découpe.
+        let (sx0, sy0, sx1, sy1) = (self.scissor.0 >> 2, self.scissor.1 >> 2, (self.scissor.2 + 3) >> 2, (self.scissor.3 + 3) >> 2);
+        g.prim(&words[..], (bbox.0.max(sx0), bbox.1.max(sy0), bbox.2.min(sx1), bbox.3.min(sy1)));
+    }
+
+    /// État du RDP pour le processeur graphique (voir rdp_gpu.wgsl).
+    fn gpu_state_words(&self) -> Vec<u32> {
+        let mut w = vec![0u32; super::rdp_gpu::SW];
+        for c in 0..2 {
+            for i in 0..8 {
+                w[c * 8 + i] = self.cc[c][i];
+            }
+        }
+        w[16] = self.modes as u32;
+        w[17] = (self.modes >> 32) as u32;
+        w[18] = self.prim_z;
+        w[19] = self.prim_lod_frac as u32;
+        for i in 0..4 {
+            w[20 + i] = self.prim[i] as u32;
+            w[24 + i] = self.env[i] as u32;
+            w[28 + i] = self.fog[i] as u32;
+            w[32 + i] = self.blend[i] as u32;
+        }
+        w[36] = self.fill_color;
+        w[37] = self.color_image.size;
+        w[38] = self.color_image.width;
+        w[40] = self.scissor.0 as u32;
+        w[41] = self.scissor.1 as u32;
+        w[42] = self.scissor.2 as u32;
+        w[43] = self.scissor.3 as u32;
+        for (t, tile) in self.tiles.iter().enumerate() {
+            let f = [
+                tile.format, tile.size, tile.line, tile.tmem, tile.palette, tile.ct as u32, tile.mt as u32, tile.mask_t, tile.shift_t, tile.cs as u32, tile.ms as u32, tile.mask_s,
+                tile.shift_s, tile.sl, tile.tl, tile.sh, tile.th,
+            ];
+            w[44 + t * 17..44 + t * 17 + 17].copy_from_slice(&f);
+        }
+        w
+    }
+
     /// Image courante notée comme dessinée (jusqu'au bas du rectangle de découpe).
     fn note_drawn(&mut self) {
         let img = &self.color_image;
@@ -495,6 +565,9 @@ impl Rdp {
             self.drawn = (u32::MAX, 0);
             // Résolution interne : l'image native est d'abord tirée de la haute résolution.
             self.hi_flush(rdram);
+            if let Some(g) = &self.gpu {
+                g.lock().unwrap().resolve(rdram);
+            }
             true
         } else {
             false
@@ -1156,10 +1229,20 @@ impl Rdp {
         let yh = (w0 & 0xFFF) as i32;
         let fill_mode = self.cycle_type() == 3;
         self.note_drawn();
+        if let Some(g) = self.gpu.clone() {
+            let mut g = g.lock().unwrap();
+            let k = g.k as i32;
+            let (x1, y1) = if fill_mode { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { ((xl >> 2) * k, (yl >> 2) * k) };
+            let mut words = [0u32; super::rdp_gpu::PW];
+            words[0] = 2;
+            words[38..42].copy_from_slice(&[(xh >> 2) * k, (yh >> 2) * k, x1, y1].map(|v| v as u32));
+            self.gpu_emit(&mut g, &mut words, ((xh >> 2) - 1, (yh >> 2) - 1, (xl >> 2) + 2, (yl >> 2) + 2), rdram);
+            return;
+        }
         self.prepare(rdram);
         let k = self.k;
         // Bords natifs en 10.2 ; en mode remplissage le bas et la droite sont compris.
-        let (x1, y1) = if fill_mode { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { ((xl * k) >> 2, (yl * k) >> 2) };
+        let (x1, y1) = if fill_mode { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { ((xl >> 2) * k, (yl >> 2) * k) };
         let (x0, y0) = ((xh >> 2) * k, (yh >> 2) * k);
         for y in y0..y1 {
             if !self.owns(y) {
@@ -1208,12 +1291,25 @@ impl Rdp {
             dsdx >>= 2;
         }
         self.note_drawn();
+        if let Some(g) = self.gpu.clone() {
+            let mut g = g.lock().unwrap();
+            let k = g.k as i32;
+            let (x1, y1) = if self.cycle_type() >= 2 { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { (((xl + 3) >> 2) * k, ((yl + 3) >> 2) * k) };
+            let mut words = [0u32; super::rdp_gpu::PW];
+            words[0] = 1;
+            words[1] = ((tile as u32) << 8) | if flip { 16 } else { 0 };
+            words[38..46].copy_from_slice(&[(xh >> 2) * k, (yh >> 2) * k, x1, y1, s0, t0, dsdx, dtdy].map(|v| v as u32));
+            self.gpu_emit(&mut g, &mut words, ((xh >> 2) - 1, (yh >> 2) - 1, (xl >> 2) + 2, (yl >> 2) + 2), rdram);
+            return;
+        }
         self.prepare(rdram);
         let k = self.k;
-        let (x1, y1) = if self.cycle_type() >= 2 { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { ((xl * k + 3) >> 2, (yl * k + 3) >> 2) };
+        let (x1, y1) = if self.cycle_type() >= 2 { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { (((xl + 3) >> 2) * k, ((yl + 3) >> 2) * k) };
         let (x0, y0) = ((xh >> 2) * k, (yh >> 2) * k);
-        // Pas en 1/32 de texel par pixel de la surface : pentes natives (5.10) ÷ k.
-        let step = |d: i32, n: i32| -> i32 { ((d as i64 * n as i64).div_euclid(32 * k as i64)) as i32 };
+        // Coordonnées de texture du pixel natif qui contient le pixel de la surface : les rectangles
+        // (fonds, sprites, textes en 2D) restent tels que sur la console ; échantillonnés entre deux lignes
+        // de texels, ceux d'une ligne de haut mélangeaient la ligne suivante, absente (rayures).
+        let step = |d: i32, n: i32| -> i32 { (d * n.div_euclid(k)) >> 5 };
         for y in y0..y1 {
             if !self.owns(y) {
                 continue;
@@ -1309,6 +1405,32 @@ impl Rdp {
         let y_top = yh.floor();
         let (_, syh, _, syl) = self.scissor;
         self.note_drawn();
+        if let Some(g) = self.gpu.clone() {
+            let mut g = g.lock().unwrap();
+            let mut words = [0u32; super::rdp_gpu::PW];
+            words[0] = 0;
+            words[1] = (shade as u32) | (tex as u32) << 1 | (zbuf as u32) << 2 | (lft as u32) << 3 | (tile as u32) << 8;
+            let f = |v: f64| (v as f32).to_bits();
+            for (i, v) in [yh, ym, yl, y_top, xh, dxhdy, xm, dxmdy, xl, dxldy].iter().enumerate() {
+                words[4 + i] = f(*v);
+            }
+            let attrs = [sh[0], sh[1], sh[2], sh[3], tx[0], tx[1], tx[2], zz];
+            for (i, a) in attrs.iter().enumerate() {
+                words[14 + i * 3] = f(a.0);
+                words[15 + i * 3] = f(a.1);
+                words[16 + i * 3] = f(a.2);
+            }
+            // Rectangle englobant (pixels natifs) : bords aux trois hauteurs.
+            let xs = [xh, xh + dxhdy * (yl - y_top), xm, xm + dxmdy * (ym - y_top), xl, xl + dxldy * (yl - ym)];
+            let (mut x0, mut x1) = (f64::MAX, f64::MIN);
+            for x in xs {
+                x0 = x0.min(x);
+                x1 = x1.max(x);
+            }
+            let bbox = (x0.floor() as i32 - 1, yh.floor() as i32 - 1, x1.ceil() as i32 + 2, yl.ceil() as i32 + 2);
+            self.gpu_emit(&mut g, &mut words, bbox, rdram);
+            return;
+        }
         self.prepare(rdram);
         let k = self.k;
         let kf = k as f64;
