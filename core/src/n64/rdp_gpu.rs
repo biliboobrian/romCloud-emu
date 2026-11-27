@@ -102,6 +102,9 @@ pub struct GpuRdp {
     st_maxlist: u64,
     st_runs: u64,
     st_launched: u64,
+    /// Pixels écrits par le processeur reportés en haute résolution, et pixels recopiés écartés (changés).
+    st_up: std::cell::Cell<u64>,
+    st_skip: std::cell::Cell<u64>,
     /// Tampons gardés : primitives, états, TMEM, listes, paramètres ; et leur groupe de liaisons.
     pool: [Option<(wgpu::Buffer, u64)>; 5],
     pool_bg: Option<wgpu::BindGroup>,
@@ -263,6 +266,8 @@ impl GpuRdp {
             st_tiles: 0,
             st_maxlist: 0,
             st_launched: 0,
+            st_up: Default::default(),
+            st_skip: Default::default(),
             st_runs: 0,
             pool: Default::default(),
             pool_bg: None,
@@ -284,9 +289,9 @@ impl GpuRdp {
     fn log_stats(&self) {
         if cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some() {
             log_line(&format!(
-                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s{}",
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s ; pixels reportés {}, recopiés écartés {}{}",
                 self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_launched, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
-                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(),
+                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(), self.st_up.get(), self.st_skip.get(),
                 self.tq.as_ref().map(|t| { let v = t.t.borrow(); format!(" ; mesuré sur le processeur graphique : dessin {:.2} s, report {:.2} s, recopie {:.2} s, affichage {:.2} s", v[0], v[1], v[2], v[3]) }).unwrap_or_default()
             ));
         }
@@ -486,6 +491,7 @@ impl GpuRdp {
                     let i = r * width as usize + x;
                     io[2 * i] = u32s(&px[..b]);
                     io[2 * i + 1] = 1;
+                    self.st_up.set(self.st_up.get() + 1);
                 }
             }
         }
@@ -880,16 +886,48 @@ impl GpuRdp {
     /// Pixels relus (valeur et drapeau, voir le nuanceur) écrits en RDRAM et dans les copies natives.
     fn apply(&mut self, items: &[Resolved], data: &[u8], rdram: &mut [u8]) {
         let mask = rdram.len() - 1;
-        let word = |i: usize| u32::from_ne_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        let owned: Vec<u32>;
+        let words: &[u32] = match bytemuck::try_cast_slice(data) {
+            Ok(w) => w,
+            Err(_) => {
+                owned = data.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
+                &owned
+            }
+        };
+        let mut skipped = 0u64;
         for it in items {
             let Some(img) = self.images.get_mut(&it.addr) else { continue };
             if img.bpp != it.bpp {
                 continue;
             }
             let b = it.bpp as usize;
+            let base = it.addr as usize + it.first * b;
+            let end = base + it.n * b;
+            let sh = &mut img.shadow[it.first * b..(it.first + it.n) * b];
+            // Pixel changé en RDRAM depuis la dernière copie connue (le processeur l'a écrit après ce
+            // dessin, pendant que la recopie était en route) : l'écriture la plus récente reste.
+            if b == 2 && end <= rdram.len() {
+                // Cas courant (16 bits, dans la RDRAM) : un mot par pixel, comparé et écrit d'un coup.
+                let w = &words[it.at / 4..it.at / 4 + it.n];
+                let rd = &mut rdram[base..end];
+                for (i, &v) in w.iter().enumerate() {
+                    if v & 0x10000 == 0 {
+                        continue;
+                    }
+                    let o = 2 * i;
+                    if rd[o..o + 2] != sh[o..o + 2] {
+                        skipped += 1;
+                        continue;
+                    }
+                    let px = (v as u16).to_be_bytes();
+                    rd[o..o + 2].copy_from_slice(&px);
+                    sh[o..o + 2].copy_from_slice(&px);
+                }
+                continue;
+            }
             for i in 0..it.n {
-                let (hit, v) = if b == 4 { (word(it.at + 8 * i + 4) != 0, word(it.at + 8 * i)) } else {
-                    let w = word(it.at + 4 * i);
+                let (hit, v) = if b == 4 { (words[it.at / 4 + 2 * i + 1] != 0, words[it.at / 4 + 2 * i]) } else {
+                    let w = words[it.at / 4 + i];
                     (w & 0x10000 != 0, w & 0xFFFF)
                 };
                 if !hit {
@@ -897,19 +935,18 @@ impl GpuRdp {
                 }
                 let bytes = v.to_be_bytes();
                 let px = if b == 4 { &bytes[..] } else { &bytes[2..] };
-                let p = it.first + i;
-                let a = it.addr as usize + p * b;
-                // Pixel changé en RDRAM depuis la dernière copie connue (le processeur l'a écrit après ce
-                // dessin, pendant que la recopie était en route) : l'écriture la plus récente reste.
-                if (0..b).any(|j| rdram[(a + j) & mask] != img.shadow[p * b + j]) {
+                let a = base + i * b;
+                if (0..b).any(|j| rdram[(a + j) & mask] != sh[i * b + j]) {
+                    skipped += 1;
                     continue;
                 }
                 for j in 0..b {
                     rdram[(a + j) & mask] = px[j];
-                    img.shadow[p * b + j] = px[j];
+                    sh[i * b + j] = px[j];
                 }
             }
         }
+        self.st_skip.set(self.st_skip.get() + skipped);
     }
 
     /// Recopies terminées écrites en RDRAM (dans l'ordre) ; `wait` : toutes, en attendant.
