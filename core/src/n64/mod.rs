@@ -232,9 +232,14 @@ extern "C" fn hr_break(r: *mut Rsp) -> u32 {
 
 /// RDP sur un autre cœur : il reçoit les listes de commandes et dessine dans la RDRAM pendant que la
 /// console continue (les jeux dessinent dans une image pendant qu'une autre est affichée).
+/// Dessin du RDP sur d'autres cœurs : plusieurs fils, chacun ses lignes de l'image (une sur n) ; tous
+/// lisent les mêmes commandes et s'attendent avant de charger une texture prise dans une image dessinée.
 struct RdpWorker {
-    tx: std::sync::mpsc::Sender<Vec<Vec<u64>>>,
+    tx: Vec<std::sync::mpsc::Sender<std::sync::Arc<Vec<Vec<u64>>>>>,
     pending: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+    /// Commandes gardées jusqu'à former un paquet (fin d'image ou 512 commandes) : envoyer chaque petit
+    /// morceau réveillait tous les fils (GoldenEye en envoie des milliers par image).
+    queued: std::cell::RefCell<Vec<Vec<u64>>>,
 }
 
 struct RdramPtr(*mut u8, usize);
@@ -242,35 +247,71 @@ struct RdramPtr(*mut u8, usize);
 unsafe impl Send for RdramPtr {}
 
 impl RdpWorker {
-    fn start(mut rdp: Rdp, rdram: &mut [u8]) -> RdpWorker {
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<Vec<u64>>>();
+    fn start(rdp: Rdp, rdram: &mut [u8]) -> RdpWorker {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        let n = std::env::var("N64_RDP_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(cores.saturating_sub(2).clamp(1, 3));
         let pending = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
-        let p2 = pending.clone();
-        let mem = RdramPtr(rdram.as_mut_ptr(), rdram.len());
-        std::thread::spawn(move || {
-            let mem = mem;
-            // SAFETY : voir RdramPtr.
-            let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
-            while let Ok(batch) = rx.recv() {
-                for words in &batch {
-                    rdp.command(words, rdram);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
+        let mut txs = Vec::new();
+        for k in 0..n {
+            let (tx, rx) = std::sync::mpsc::channel::<std::sync::Arc<Vec<Vec<u64>>>>();
+            txs.push(tx);
+            let mut rdp = rdp.clone();
+            rdp.band_k = k as i32;
+            rdp.band_n = n as i32;
+            let p2 = pending.clone();
+            let bar = barrier.clone();
+            let mem = RdramPtr(rdram.as_mut_ptr(), rdram.len());
+            std::thread::spawn(move || {
+                let mem = mem;
+                // SAFETY : voir RdramPtr ; les fils écrivent des lignes différentes de chaque image.
+                let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
+                while let Ok(batch) = rx.recv() {
+                    for words in batch.iter() {
+                        if n > 1 && rdp.needs_sync(words) {
+                            bar.wait();
+                        }
+                        rdp.command(words, rdram);
+                    }
+                    let (m, cv) = &*p2;
+                    *m.lock().unwrap() -= 1;
+                    cv.notify_all();
                 }
-                let (m, cv) = &*p2;
-                *m.lock().unwrap() -= 1;
-                cv.notify_all();
-            }
-        });
-        RdpWorker { tx, pending }
+            });
+        }
+        RdpWorker { tx: txs, pending, queued: std::cell::RefCell::new(Vec::new()) }
     }
 
+    /// Commandes à dessiner : envoyées en paquet à la fin d'une liste (« sync full ») ou passé 512.
     fn send(&self, batch: Vec<Vec<u64>>) {
-        *self.pending.0.lock().unwrap() += 1;
-        if self.tx.send(batch).is_err() {
-            *self.pending.0.lock().unwrap() -= 1;
+        let full = {
+            let mut q = self.queued.borrow_mut();
+            let end = batch.iter().any(|w| (w[0] >> 56) & 0x3F == 0x29);
+            q.extend(batch);
+            end || q.len() >= 512
+        };
+        if full {
+            self.flush();
+        }
+    }
+
+    /// Paquet en attente envoyé aux fils.
+    fn flush(&self) {
+        let batch = std::mem::take(&mut *self.queued.borrow_mut());
+        if batch.is_empty() {
+            return;
+        }
+        let batch = std::sync::Arc::new(batch);
+        *self.pending.0.lock().unwrap() += self.tx.len();
+        for tx in &self.tx {
+            if tx.send(batch.clone()).is_err() {
+                *self.pending.0.lock().unwrap() -= 1;
+            }
         }
     }
 
     fn wait_idle(&self) {
+        self.flush();
         let (m, cv) = &*self.pending;
         let mut n = m.lock().unwrap();
         while *n > 0 {

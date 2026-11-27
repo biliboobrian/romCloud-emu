@@ -56,6 +56,17 @@ pub struct Rdp {
     prim_z: u32,
     scissor: (i32, i32, i32, i32),
     pub pixels: u64,
+    /// Profil (N64_PROF_RDP) : par commande, (ns, nombre, pixels).
+    prof: Vec<(u64, u64, u64)>,
+    prof_frames: u64,
+    /// Sonde de débogage (lue une fois).
+    dbg_probe: Option<(i32, i32)>,
+    /// Dessin partagé entre plusieurs fils : celui-ci ne dessine que les lignes y ≡ band_k (mod band_n).
+    pub band_k: i32,
+    pub band_n: i32,
+    /// RDRAM dessinée depuis la dernière synchronisation des fils [début, fin) : une texture chargée
+    /// de là exige que tous aient fini (image réutilisée comme texture).
+    drawn: (u32, u32),
 }
 
 impl Default for Rdp {
@@ -78,6 +89,12 @@ impl Default for Rdp {
             prim_z: 0,
             scissor: (0, 0, 320 << 2, 240 << 2),
             pixels: 0,
+            prof: vec![(0, 0, 0); 64],
+            prof_frames: 0,
+            dbg_probe: probe(),
+            band_k: 0,
+            band_n: 1,
+            drawn: (u32::MAX, 0),
         }
     }
 }
@@ -105,6 +122,22 @@ fn wire() -> bool {
     *W.get_or_init(|| std::env::var_os("N64_WIRE").is_some())
 }
 
+fn prof_rdp() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var_os("N64_PROF_RDP").is_some())
+}
+
+// Genres de texels (voir `Rdp::texel_kind`).
+const K_RGBA16: u8 = 0;
+const K_RGBA32: u8 = 1;
+const K_CI4: u8 = 2;
+const K_CI8: u8 = 3;
+const K_IA4: u8 = 4;
+const K_IA8: u8 = 5;
+const K_IA16: u8 = 6;
+const K_I4: u8 = 7;
+const K_I8: u8 = 8;
+
 fn rgba32(c: u32) -> [i32; 4] {
     [(c >> 24) as i32 & 0xFF, (c >> 16) as i32 & 0xFF, (c >> 8) as i32 & 0xFF, c as i32 & 0xFF]
 }
@@ -122,6 +155,33 @@ fn to5551(c: [i32; 4]) -> u16 {
 impl Rdp {
     /// Une commande (mots de 64 bits) ; vrai pour « sync full » (fin de liste : interruption DP).
     pub fn command(&mut self, w: &[u64], rdram: &mut [u8]) -> bool {
+        if prof_rdp() {
+            let cmd = ((w[0] >> 56) & 0x3F) as usize;
+            let p0 = self.pixels;
+            let t0 = std::time::Instant::now();
+            let r = self.command_inner(w, rdram);
+            let e = &mut self.prof[cmd];
+            e.0 += t0.elapsed().as_nanos() as u64;
+            e.1 += 1;
+            e.2 += self.pixels - p0;
+            if cmd == 0x29 {
+                self.prof_frames += 1;
+                if self.prof_frames % 500 == 0 {
+                    let mut v: Vec<(usize, (u64, u64, u64))> = self.prof.iter().copied().enumerate().filter(|x| x.1 .0 > 0).collect();
+                    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+                    let tot: u64 = v.iter().map(|x| x.1 .0).sum();
+                    eprintln!("RDP {:.2} s :", tot as f64 / 1e9);
+                    for (c, (ns, n, px)) in v.iter().take(8) {
+                        eprintln!("  {c:02X} : {:.2} s, {n} commandes, {px} pixels ({:.0} ns/pixel)", *ns as f64 / 1e9, *ns as f64 / (*px).max(1) as f64);
+                    }
+                }
+            }
+            return r;
+        }
+        self.command_inner(w, rdram)
+    }
+
+    fn command_inner(&mut self, w: &[u64], rdram: &mut [u8]) -> bool {
         let cmd = ((w[0] >> 56) & 0x3F) as u32;
         let w0 = w[0];
         match cmd {
@@ -194,6 +254,60 @@ impl Rdp {
             _ => {}
         }
         false
+    }
+
+    /// Textures lues par le combineur (cycles en service) : (texel 0, texel 1). Une texture inutile n'est
+    /// pas échantillonnée (le filtrage bilinéaire en lit quatre texels).
+    fn tex_use(&self) -> (bool, bool) {
+        let n = if self.cycle_type() == 1 { 2 } else { 1 };
+        let (mut t0, mut t1) = (false, false);
+        for c in &self.cc[..n] {
+            let rgb = [c[0], c[1], c[2], c[3]];
+            let alpha = [c[4], c[5], c[6], c[7]];
+            for (k, &v) in rgb.iter().enumerate() {
+                t0 |= v == 1 || (k == 2 && v == 8);
+                t1 |= v == 2 || (k == 2 && v == 9);
+            }
+            for &v in &alpha {
+                t0 |= v == 1;
+                t1 |= v == 2;
+            }
+        }
+        (t0, t1)
+    }
+
+    /// Première ligne de ce fil à partir de `y`.
+    #[inline]
+    fn band_start(&self, y: i32) -> i32 {
+        y + (self.band_k - y).rem_euclid(self.band_n)
+    }
+
+    /// Image courante notée comme dessinée (jusqu'au bas du rectangle de découpe).
+    fn note_drawn(&mut self) {
+        let img = &self.color_image;
+        let bpp = if img.size == 3 { 4 } else { 2 };
+        let end = img.addr + img.width * bpp * ((self.scissor.3 as u32 >> 2) + 1);
+        self.drawn = (self.drawn.0.min(img.addr), self.drawn.1.max(end));
+    }
+
+    /// La commande (chargement de texture) lit-elle de la RDRAM dessinée depuis la dernière
+    /// synchronisation ? Si oui, la zone est oubliée : l'appelant synchronise les fils avant.
+    pub fn needs_sync(&mut self, w: &[u64]) -> bool {
+        let cmd = ((w[0] >> 56) & 0x3F) as u32;
+        if !matches!(cmd, 0x30 | 0x33 | 0x34) || self.drawn.0 >= self.drawn.1 {
+            return false;
+        }
+        let img = &self.tex_image;
+        let bpp = [1u32, 1, 2, 4][img.size as usize];
+        // Étendue lue (large) : 1024 lignes d'au plus la largeur de l'image.
+        let start = img.addr;
+        let end = start + (img.width * bpp).max(8) * 1024;
+        if start < self.drawn.1 && end > self.drawn.0 {
+            self.drawn = (u32::MAX, 0);
+            true
+        } else {
+            false
+        }
     }
 
     fn cycle_type(&self) -> u32 {
@@ -327,80 +441,111 @@ impl Rdp {
         v
     }
 
-    /// Texel de la tuile `ti` en (s, t), coordonnées en texels (déjà décalées).
-    fn texel(&self, ti: usize, s: i32, t: i32) -> [i32; 4] {
-        let tile = &self.tiles[ti];
-        let base = (tile.tmem * 8) as usize;
-        let line = (tile.line * 8) as usize;
-        let (s, t) = (s as usize, t as usize);
-        // Lignes impaires rangées avec leurs mots de 32 bits échangés (texels de 32 bits à part).
-        let sw = if t & 1 != 0 { 4 } else { 0 };
-        let row = base + t * line;
-        let rd = |o: usize| self.tmem[(row + (o.wrapping_sub(row) ^ sw)) & 0xFFF];
-        let rd16 = |o: usize| ((rd(o) as u16) << 8) | rd(o + 1) as u16;
-        let tlut = |idx: usize| -> [i32; 4] {
-            let a = (0x800 + idx * 8) & 0xFFF;
-            let c = ((self.tmem[a] as u16) << 8) | self.tmem[a + 1] as u16;
-            if (self.modes >> 46) & 1 != 0 {
-                let i = (c >> 8) as i32;
-                [i, i, i, (c & 0xFF) as i32]
-            } else {
-                from5551(c)
-            }
-        };
+    /// Genre de texel de la tuile (format et taille, palette en service), décidé une fois par
+    /// échantillon : les texels lus ensuite passent par une fonction propre à ce genre.
+    fn texel_kind(&self, tile: &Tile) -> u8 {
         let tlut_on = (self.modes >> 47) & 1 != 0;
         match (tile.format, tile.size) {
-            (0, 2) => from5551(rd16(base + t * line + s * 2)),
-            (0, 3) => {
+            (0, 2) => K_RGBA16,
+            (0, 3) => K_RGBA32,
+            (2, 0) => K_CI4,
+            (_, 0) if tlut_on => K_CI4,
+            (2, 1) => K_CI8,
+            (3, 0) => K_IA4,
+            (3, 1) => K_IA8,
+            (3, 2) => K_IA16,
+            (4, 0) => K_I4,
+            (4, 1) | (2, _) => {
+                if tlut_on {
+                    K_CI8
+                } else {
+                    K_I8
+                }
+            }
+            (_, 1) => K_I8,
+            _ => K_RGBA16,
+        }
+    }
+
+    /// Couleur d'une entrée de la palette (moitié haute de la TMEM, entrées répétées quatre fois).
+    #[inline(always)]
+    fn tlut_color(&self, idx: usize) -> [i32; 4] {
+        let a = (0x800 + idx * 8) & 0xFFF;
+        let c = ((self.tmem[a] as u16) << 8) | self.tmem[a + 1] as u16;
+        if (self.modes >> 46) & 1 != 0 {
+            let i = (c >> 8) as i32;
+            [i, i, i, (c & 0xFF) as i32]
+        } else {
+            from5551(c)
+        }
+    }
+
+    /// Texel (s, t) (coordonnées en texels, déjà repliées) d'une tuile du genre `K`.
+    #[inline(always)]
+    fn texel_k<const K: u8>(&self, base: usize, line: usize, palette: usize, s: usize, t: usize) -> [i32; 4] {
+        // Lignes impaires rangées avec leurs mots de 32 bits échangés.
+        let sw = (t & 1) << 2;
+        let row = base + t * line;
+        let rd = |o: usize| self.tmem[(row + (o ^ sw)) & 0xFFF];
+        let rd16 = |o: usize| ((rd(o) as u16) << 8) | rd(o + 1) as u16;
+        match K {
+            K_RGBA16 => from5551(rd16(s * 2)),
+            K_RGBA32 => {
                 let a = (row + ((s * 2) ^ sw)) & 0x7FF;
                 [self.tmem[a] as i32, self.tmem[a + 1] as i32, self.tmem[a | 0x800] as i32, self.tmem[(a | 0x800) + 1] as i32]
             }
-            (2, 0) | (_, 0) if tile.format == 2 || tlut_on && tile.size == 0 => {
-                let b = rd(base + t * line + s / 2);
+            K_CI4 => {
+                let b = rd(s / 2);
                 let idx = if s & 1 == 0 { b >> 4 } else { b & 15 };
-                tlut((tile.palette as usize) * 16 + idx as usize)
+                self.tlut_color(palette * 16 + idx as usize)
             }
-            (2, 1) => tlut(rd(base + t * line + s) as usize),
-            (3, 0) => {
-                let b = rd(base + t * line + s / 2);
+            K_CI8 => self.tlut_color(rd(s) as usize),
+            K_IA4 => {
+                let b = rd(s / 2);
                 let v = if s & 1 == 0 { b >> 4 } else { b & 15 };
-                let i = ((v >> 1) * 0x24 + ((v >> 1) >> 1)) as i32;
-                [i.min(255), i.min(255), i.min(255), if v & 1 != 0 { 255 } else { 0 }]
+                let i = (((v >> 1) as i32) * 0x24 + ((v >> 2) as i32)).min(255);
+                [i, i, i, if v & 1 != 0 { 255 } else { 0 }]
             }
-            (3, 1) => {
-                let b = rd(base + t * line + s);
+            K_IA8 => {
+                let b = rd(s);
                 let i = ((b >> 4) * 17) as i32;
                 [i, i, i, ((b & 15) * 17) as i32]
             }
-            (3, 2) => {
-                let c = rd16(base + t * line + s * 2);
+            K_IA16 => {
+                let c = rd16(s * 2);
                 let i = (c >> 8) as i32;
                 [i, i, i, (c & 0xFF) as i32]
             }
-            (4, 0) => {
-                let b = rd(base + t * line + s / 2);
+            K_I4 => {
+                let b = rd(s / 2);
                 let v = (if s & 1 == 0 { b >> 4 } else { b & 15 }) as i32 * 17;
                 [v, v, v, v]
             }
-            (4, 1) | (2, _) => {
-                let v = rd(base + t * line + s) as i32;
-                if tlut_on {
-                    tlut(v as usize)
-                } else {
-                    [v, v, v, v]
-                }
-            }
-            (_, 1) => {
-                let v = rd(base + t * line + s) as i32;
+            _ => {
+                let v = rd(s) as i32;
                 [v, v, v, v]
             }
-            _ => from5551(rd16(base + t * line + s * 2)),
         }
     }
 
     /// Texel de la tuile pour des coordonnées s, t en 10.5 (32 = un texel).
     fn sample(&self, ti: usize, s: i32, t: i32) -> [i32; 4] {
         let tile = &self.tiles[ti];
+        match self.texel_kind(tile) {
+            K_RGBA16 => self.sample_k::<K_RGBA16>(tile, s, t),
+            K_RGBA32 => self.sample_k::<K_RGBA32>(tile, s, t),
+            K_CI4 => self.sample_k::<K_CI4>(tile, s, t),
+            K_CI8 => self.sample_k::<K_CI8>(tile, s, t),
+            K_IA4 => self.sample_k::<K_IA4>(tile, s, t),
+            K_IA8 => self.sample_k::<K_IA8>(tile, s, t),
+            K_IA16 => self.sample_k::<K_IA16>(tile, s, t),
+            K_I4 => self.sample_k::<K_I4>(tile, s, t),
+            _ => self.sample_k::<K_I8>(tile, s, t),
+        }
+    }
+
+    #[inline(always)]
+    fn sample_k<const K: u8>(&self, tile: &Tile, s: i32, t: i32) -> [i32; 4] {
         let shift = |v: i32, sh: u32| -> i32 {
             if sh == 0 {
                 v
@@ -416,16 +561,19 @@ impl Rdp {
         let max_s = ((tile.sh as i32) - (tile.sl as i32)) >> 2;
         let max_t = ((tile.th as i32) - (tile.tl as i32)) >> 2;
         let (mask_s, ms, cs, mask_t, mt, ct) = (tile.mask_s, tile.ms, tile.cs, tile.mask_t, tile.mt, tile.ct);
-        let ws = |v: i32| Self::wrap(v, mask_s, ms, cs, max_s);
-        let wt = |v: i32| Self::wrap(v, mask_t, mt, ct, max_t);
+        let ws = |v: i32| Self::wrap(v, mask_s, ms, cs, max_s) as usize;
+        let wt = |v: i32| Self::wrap(v, mask_t, mt, ct, max_t) as usize;
+        let base = (tile.tmem * 8) as usize;
+        let line = (tile.line * 8) as usize;
+        let pal = tile.palette as usize;
         // Filtrage bilinéaire demandé (hors mode copie) : quatre texels voisins pondérés.
         if (self.modes >> 45) & 1 != 0 && self.cycle_type() < 2 {
             let (fs, ft) = (s & 31, t & 31);
             let (s0, s1, t0, t1) = (ws(si), ws(si + 1), wt(ti_), wt(ti_ + 1));
-            let a = self.texel(ti, s0, t0);
-            let b = self.texel(ti, s1, t0);
-            let c = self.texel(ti, s0, t1);
-            let d = self.texel(ti, s1, t1);
+            let a = self.texel_k::<K>(base, line, pal, s0, t0);
+            let b = self.texel_k::<K>(base, line, pal, s1, t0);
+            let c = self.texel_k::<K>(base, line, pal, s0, t1);
+            let d = self.texel_k::<K>(base, line, pal, s1, t1);
             let mut out = [0; 4];
             for k in 0..4 {
                 let top = a[k] * (32 - fs) + b[k] * fs;
@@ -434,7 +582,7 @@ impl Rdp {
             }
             return out;
         }
-        self.texel(ti, ws(si), wt(ti_))
+        self.texel_k::<K>(base, line, pal, ws(si), wt(ti_))
     }
 
     // --- Combineur et mélangeur ---
@@ -530,13 +678,28 @@ impl Rdp {
             _ => 0,
         };
         let (p, mc) = (col(p_sel), col(m_sel));
+        // Poids nuls (cas courants) : une des deux couleurs telle quelle ; sinon une seule division.
+        if b == 0 && a != 0 {
+            return [p[0], p[1], p[2], pix[3]];
+        }
+        if a == 0 && b != 0 {
+            return [mc[0], mc[1], mc[2], pix[3]];
+        }
         let sum = (a + b).max(1);
+        let inv = (1 << 16) / sum;
         let mut out = [0; 4];
         for k in 0..3 {
-            out[k] = ((p[k] * a + mc[k] * b) / sum).clamp(0, 255);
+            out[k] = (((p[k] * a + mc[k] * b) * inv) >> 16).clamp(0, 255);
         }
         out[3] = pix[3];
         out
+    }
+
+    /// Le mélangeur du cycle lit-il l'image (couleur ou alpha de la mémoire) ?
+    fn blend_reads_mem(&self, cycle: usize) -> bool {
+        let m = self.modes;
+        let sh = if cycle == 0 { 0 } else { 2 };
+        ((m >> (30 - sh)) & 3) == 1 || ((m >> (22 - sh)) & 3) == 1 || ((m >> (18 - sh)) & 3) == 1
     }
 
     // --- Écriture des pixels ---
@@ -610,7 +773,7 @@ impl Rdp {
             c = self.combine(1, c, inp);
         }
         let m = self.modes;
-        if probe() == Some((x, y)) {
+        if self.dbg_probe == Some((x, y)) {
             eprintln!("probe px cyc={} c={:?} modes={:014x}", self.cycle_type(), c, m);
         }
         if m & 1 != 0 && c[3] < self.blend[3].max(1) && c[3] == 0 || (m & 1 != 0 && c[3] < self.blend[3]) {
@@ -622,7 +785,7 @@ impl Rdp {
         }
         let z = if m & (1 << 2) != 0 { self.prim_z << 3 } else { z };
         if !self.z_test(rdram, x, y, z) {
-            if probe() == Some((x, y)) {
+            if self.dbg_probe == Some((x, y)) {
                 let i = (y as u32 * self.color_image.width + x as u32) as usize;
                 let a = self.z_addr as usize + i * 2;
                 eprintln!("probe zfail z={} old={:04x} zaddr={:x} img={:x} c={:?}", z, ((rdram[a] as u32) << 8) | rdram[a + 1] as u32, self.z_addr, self.color_image.addr, c);
@@ -645,7 +808,7 @@ impl Rdp {
             // le second dépend du mélange forcé, et rend alors son entrée P.
             let p_sel = (m >> 30) & 3;
             if two {
-                let mem = self.read_color(rdram, x, y);
+                let mem = if self.blend_reads_mem(0) || (m >> 28) & 3 == 1 { self.read_color(rdram, x, y) } else { [0; 4] };
                 let b = self.blend_pixel(0, c, mem, inp.shade[3]);
                 match (m >> 28) & 3 {
                     0 => b,
@@ -654,13 +817,13 @@ impl Rdp {
                     _ => [self.fog[0], self.fog[1], self.fog[2], b[3]],
                 }
             } else if p_sel == 3 {
-                let mem = self.read_color(rdram, x, y);
+                let mem = if self.blend_reads_mem(0) { self.read_color(rdram, x, y) } else { [0; 4] };
                 self.blend_pixel(0, c, mem, inp.shade[3])
             } else {
                 c
             }
         };
-        if probe() == Some((x, y)) {
+        if self.dbg_probe == Some((x, y)) {
             let t = &self.tiles[0];
             eprintln!(
                 "probe cyc={} cc={:014x} modes={:014x} shade={:?} t0={:?} t1={:?} c={:?} out={:?} z={} prim={:?} env={:?} tile0 fmt={} sz={} tm={:x} ln={} fog={:?} blend={:?}",
@@ -686,7 +849,8 @@ impl Rdp {
         let fill_mode = self.cycle_type() == 3;
         let (x1, y1) = if fill_mode { ((xl >> 2) + 1, (yl >> 2) + 1) } else { (xl >> 2, yl >> 2) };
         let len = rdram.len() - 1;
-        for y in (yh >> 2)..y1 {
+        self.note_drawn();
+        for y in (self.band_start(yh >> 2)..y1).step_by(self.band_n as usize) {
             for x in (xh >> 2)..x1 {
                 if !self.in_scissor(x, y) {
                     continue;
@@ -704,7 +868,7 @@ impl Rdp {
                         rdram[(a + 1) & len] = v as u8;
                     }
                     self.pixels += 1;
-                    if probe() == Some((x, y)) {
+                    if self.dbg_probe == Some((x, y)) {
                         eprintln!("probe fill {:08x} img={:x}", self.fill_color, self.color_image.addr);
                     }
                 } else {
@@ -726,6 +890,7 @@ impl Rdp {
         let mut dsdx = (w1 >> 16) as i16 as i32;
         let dtdy = w1 as i16 as i32;
         let copy = self.cycle_type() == 2;
+        let (_, use1) = self.tex_use();
         if copy {
             // En mode copie, le RDP sort quatre pixels par cycle : le pas donné vaut quatre fois celui d'un
             // pixel.
@@ -733,7 +898,8 @@ impl Rdp {
         }
         let (x1, y1) = if self.cycle_type() >= 2 { ((xl >> 2) + 1, (yl >> 2) + 1) } else { ((xl + 3) >> 2, (yl + 3) >> 2) };
         let (x0, y0) = (xh >> 2, yh >> 2);
-        for y in y0..y1 {
+        self.note_drawn();
+        for y in (self.band_start(y0)..y1).step_by(self.band_n as usize) {
             for x in x0..x1 {
                 if !self.in_scissor(x, y) {
                     continue;
@@ -746,7 +912,7 @@ impl Rdp {
                     t = t0 + ((dtdy * dx) >> 5);
                 }
                 let tex0 = self.sample(tile, s, t);
-                if probe() == Some((x, y)) {
+                if self.dbg_probe == Some((x, y)) {
                     let tl = &self.tiles[tile];
                     eprintln!(
                         "probe texrect tile={tile} s={s} t={t} s0={s0} t0={t0} dsdx={dsdx} dtdy={dtdy} rect=({xh},{yh})-({xl},{yl}) fmt={} sz={} line={} tmem={:x} sl={} tl={} sh={} th={} mask={}/{} shift={}/{} tex={tex0:?} cyc={}",
@@ -757,13 +923,13 @@ impl Rdp {
                     if self.modes & 1 != 0 && tex0[3] == 0 {
                         continue;
                     }
-                    if probe() == Some((x, y)) {
+                    if self.dbg_probe == Some((x, y)) {
                         eprintln!("probe copy {:?}", tex0);
                     }
                     self.write_color(rdram, x, y, tex0);
                     self.pixels += 1;
                 } else {
-                    let tex1 = self.sample((tile + 1) & 7, s, t);
+                    let tex1 = if use1 { self.sample((tile + 1) & 7, s, t) } else { [0; 4] };
                     let inp = Inputs { shade: [0; 4], tex0, tex1 };
                     self.shade_pixel(rdram, x, y, &inp, self.prim_z << 3);
                 }
@@ -824,13 +990,15 @@ impl Rdp {
             }
         }
         let persp = (self.modes >> 51) & 1 != 0;
+        let (use0, use1) = self.tex_use();
         let y_top = yh.floor();
         let (_, syh, _, syl) = self.scissor;
         // Lignes dont le centre est dans [yh, yl) : la première est arrondi_sup(yh − ½) (avec arrondi_sup(yh),
         // la première ligne d'un triangle sautait quand yh tombait dans la moitié haute d'une ligne).
         let first = ((yh - 0.5).ceil() as i32).max(syh >> 2);
         let last = ((yl - 0.5).ceil() as i32).min(syl >> 2);
-        for y in first..last {
+        self.note_drawn();
+        for y in (self.band_start(first)..last).step_by(self.band_n.max(1) as usize) {
             let yc = y as f64 + 0.5;
             if yc < yh || yc >= yl {
                 continue;
@@ -854,15 +1022,21 @@ impl Rdp {
                 // Valeurs (couleur, texture, profondeur) prises au coin du pixel et en haut de la ligne,
                 // comme le RDP : au centre, les pixels de bord dépassent du triangle et la texture bouclait
                 // jusqu'à son autre bord (points parasites).
-                let dx = x as f64 - x_major;
+                // Bord principal pris à la même hauteur (haut de la ligne) : pris au centre, la texture se
+                // décalait de la moitié de la pente du bord (4 pixels sur un bord très incliné, textes
+                // coupés en deux triangles déformés le long de la diagonale).
                 let dy = y as f64 - y_top;
+                let dx = x as f64 - (xh + dxhdy * dy);
                 let val = |a: (f64, f64, f64)| a.0 + a.2 * dy + a.1 * dx;
                 let shade_c = if shade { [val(sh[0]), val(sh[1]), val(sh[2]), val(sh[3])].map(|v| (v as i32).clamp(0, 255)) } else { [0; 4] };
                 let (tex0, tex1) = if tex {
                     let (s, t, ww) = (val(tx[0]), val(tx[1]), val(tx[2]));
                     let (s, t) = if persp && ww.abs() > 1e-6 { (s / ww * 32768.0, t / ww * 32768.0) } else { (s, t) };
                     let (si, ti) = (s as i32, t as i32);
-                    (self.sample(tile, si, ti), self.sample((tile + 1) & 7, si, ti))
+                    (
+                        if use0 { self.sample(tile, si, ti) } else { [0; 4] },
+                        if use1 { self.sample((tile + 1) & 7, si, ti) } else { [0; 4] },
+                    )
                 } else {
                     ([0; 4], [0; 4])
                 };

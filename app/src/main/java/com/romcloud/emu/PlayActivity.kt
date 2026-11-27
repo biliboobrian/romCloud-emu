@@ -55,10 +55,10 @@ class PlayActivity : Activity() {
             finish()
             return
         }
-        Native.setFilter(handle, prefs().getInt("filter_${system.id}", 0))
+        Native.setFilter(handle, nativeFilter(filterPref()))
         val size = Native.size(handle)
         screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
-        screen.smooth = prefs().getInt("filter_${system.id}", 0) != 0
+        screen.smooth = filterPref() != 0
         pad = VirtualPad(this, system) { padMask = it }
         pad.visibility = if (Controllers.gamepadConnected(this) || !prefs().getBoolean("pad_visible", true)) View.GONE else View.VISIBLE
         screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
@@ -169,7 +169,7 @@ class PlayActivity : Activity() {
         controllers.releaseAll()
         val padShown = pad.visibility == View.VISIBLE
         val choices = filterChoices()
-        val filter = choices[prefs().getInt("filter_${system.id}", 0).coerceIn(choices.indices)]
+        val filter = choices[filterPref().coerceIn(choices.indices)]
         val items = arrayOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
             "Configurer la manette", "Informations", "Lissage des pixels : $filter", "Quitter")
         AlertDialog.Builder(this)
@@ -194,18 +194,37 @@ class PlayActivity : Activity() {
     }
 
     /** Filtres proposés : ceux de tous les systèmes, plus le rendu par plans si le système le permet. */
-    private fun filterChoices(): Array<String> =
-        if (system.id == "snes") FILTERS + LAYER_FILTERS else FILTERS
+    private fun filterChoices(): Array<String> = when {
+        threeD() -> SMOOTH_ONLY
+        system.id == "snes" -> FILTERS + LAYER_FILTERS
+        else -> FILTERS
+    }
+
+    /**
+     * Image en 3D (Nintendo 64) : pas d'agrandissement des pixels (xBRZ et Scale×N sont faits pour les
+     * dessins en pixels ; sur de la 3D ils déforment les textes et coûtaient une bonne part de chaque
+     * image) ; seulement l'image lissée par l'écran, sans coût.
+     */
+    private fun threeD() = system.id == "n64"
+
+    /** Choix gardé (lissé par défaut en 3D ; un ancien filtre devient « lissé »). */
+    private fun filterPref(): Int {
+        val v = prefs().getInt("filter_${system.id}", if (threeD()) 1 else 0)
+        return if (threeD()) minOf(v, 1) else v
+    }
+
+    /** Filtre du moteur pour un choix du menu. */
+    private fun nativeFilter(choice: Int) = if (threeD()) 0 else choice
 
     /** Agrandissement de l'image (Scale2x à Scale4x, xBRZ ×2 à ×6, par plans), gardé par système. */
     private fun showFilters() {
         val choices = filterChoices()
-        val current = prefs().getInt("filter_${system.id}", 0).coerceIn(choices.indices)
+        val current = filterPref().coerceIn(choices.indices)
         AlertDialog.Builder(this)
             .setTitle("Lissage des pixels")
             .setSingleChoiceItems(choices, current) { d, which ->
                 prefs().edit().putInt("filter_${system.id}", which).apply()
-                Native.setFilter(handle, which)
+                Native.setFilter(handle, nativeFilter(which))
                 screen.smooth = which != 0
                 d.dismiss()
                 paused = false
@@ -384,6 +403,7 @@ class PlayActivity : Activity() {
         /** Images d'avance permises à l'émulation sur l'horaire. */
         const val AHEAD = 2
         const val EXTRA_GAME = "game"
+        val SMOOTH_ONLY = arrayOf("Aucun (pixels nets)", "Lissé (écran)")
         val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6")
         /** xBRZ sur chaque plan (sprites et décors séparés), indices 9 à 13 du moteur. */
         val LAYER_FILTERS = arrayOf("xBRZ ×2 par plans", "xBRZ ×3 par plans", "xBRZ ×4 par plans", "xBRZ ×5 par plans", "xBRZ ×6 par plans")
