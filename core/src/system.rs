@@ -30,6 +30,8 @@ pub trait Machine {
     fn set_verify(&mut self, _on: bool) {}
     /// Rendu par plans (lissage séparé des sprites et des décors) : garde les plans de chaque image.
     fn set_layer_capture(&mut self, _on: bool) {}
+    /// Résolution interne (images en 3D) : dessin k fois plus fin (1 : résolution de la console).
+    fn set_internal_scale(&mut self, _k: u32) {}
     /// Image recomposée à partir des plans agrandis `n` fois ; None si le système ne le permet pas.
     fn render_layers(&mut self, _n: usize, _out: &mut Vec<u32>) -> Option<(usize, usize)> {
         None

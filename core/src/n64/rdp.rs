@@ -36,6 +36,175 @@ struct Image {
     addr: u32,
 }
 
+/// Image en haute résolution interne : une image de la RDRAM (couleur ou profondeur) dessinée k fois plus
+/// large et plus haute, dans le format de la console (16 ou 32 bits, grand-boutiste). L'image native en
+/// RDRAM en est tirée (un pixel sur k × k) en fin de liste et avant qu'une texture n'y soit prise ; ce que
+/// le processeur y écrit est reporté ici (comparaison avec la dernière copie, `shadow`).
+pub struct HiImg {
+    pub addr: u32,
+    /// Largeur native en pixels, octets par pixel, lignes natives couvertes, facteur.
+    pub width: u32,
+    pub bpp: u32,
+    pub rows: u32,
+    pub k: u32,
+    data: std::cell::UnsafeCell<Vec<u8>>,
+    shadow: std::cell::UnsafeCell<Vec<u8>>,
+    /// Par ligne native : colonnes dessinées depuis la dernière recopie [début, fin] (seules recopiées
+    /// en RDRAM, comme le dessin natif qui n'écrit que ses pixels).
+    spans: std::cell::UnsafeCell<Vec<(u32, u32)>>,
+}
+
+// SAFETY : les fils du RDP écrivent des lignes différentes (blocs des lignes natives de chacun) ; la
+// lecture pour l'affichage se fait quand ils ont fini.
+unsafe impl Sync for HiImg {}
+unsafe impl Send for HiImg {}
+
+impl HiImg {
+    fn data(&self) -> &mut Vec<u8> {
+        // SAFETY : voir plus haut.
+        unsafe { &mut *self.data.get() }
+    }
+    fn shadow(&self) -> &mut Vec<u8> {
+        // SAFETY : voir plus haut.
+        unsafe { &mut *self.shadow.get() }
+    }
+    fn spans(&self) -> &mut Vec<(u32, u32)> {
+        // SAFETY : voir plus haut (chaque fil ses lignes).
+        unsafe { &mut *self.spans.get() }
+    }
+    /// Pixel (x, y) en haute résolution, dans le format de la console (0 hors de l'image).
+    pub fn pixel(&self, x: u32, y: u32) -> u32 {
+        let stride = self.width * self.k;
+        if x >= stride || y >= self.rows * self.k {
+            return 0;
+        }
+        let i = ((y * stride + x) * self.bpp) as usize;
+        let d = self.data();
+        if self.bpp == 4 {
+            u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]])
+        } else {
+            u16::from_be_bytes([d[i], d[i + 1]]) as u32
+        }
+    }
+}
+
+/// Images en haute résolution d'un facteur donné, partagées par les fils du RDP.
+pub struct HiStore {
+    pub k: u32,
+    images: std::sync::Mutex<std::collections::HashMap<u32, std::sync::Arc<HiImg>>>,
+}
+
+/// Lignes natives couvertes par une image (au plus 480 : mode entrelacé).
+const HI_ROWS: u32 = 480;
+
+impl HiStore {
+    pub fn new(k: u32) -> HiStore {
+        HiStore { k, images: std::sync::Mutex::new(std::collections::HashMap::new()) }
+    }
+
+    /// Image de cette adresse (créée, ou refaite si sa largeur ou son format changent).
+    fn get(&self, addr: u32, width: u32, bpp: u32) -> std::sync::Arc<HiImg> {
+        let mut m = self.images.lock().unwrap();
+        if let Some(img) = m.get(&addr) {
+            if img.width == width && img.bpp == bpp {
+                return img.clone();
+            }
+        }
+        let k = self.k;
+        if std::env::var_os("N64_TRACE_HI").is_some() {
+            eprintln!("image haute résolution : {addr:x} largeur {width} {bpp} octets");
+        }
+        let img = std::sync::Arc::new(HiImg {
+            addr,
+            width,
+            bpp,
+            rows: HI_ROWS,
+            k,
+            data: std::cell::UnsafeCell::new(vec![0; (width * k * HI_ROWS * k * bpp) as usize]),
+            // Copie native différente de la RDRAM au départ : l'image est reprise de la RDRAM.
+            shadow: std::cell::UnsafeCell::new(vec![0xA5; (width * HI_ROWS * bpp) as usize]),
+            spans: std::cell::UnsafeCell::new(vec![(u32::MAX, 0); HI_ROWS as usize]),
+        });
+        m.insert(addr, img.clone());
+        img
+    }
+
+    /// Image qui contient l'adresse (affichage : l'origine du VI est souvent une ligne plus bas que le
+    /// début de l'image dessinée) : (image, ligne, colonne natives).
+    pub fn find(&self, addr: u32, bpp: u32) -> Option<(std::sync::Arc<HiImg>, u32, u32)> {
+        let m = self.images.lock().unwrap();
+        m.values()
+            .filter(|i| i.bpp == bpp && addr >= i.addr && addr < i.addr + i.width * i.rows * i.bpp)
+            .max_by_key(|i| i.addr)
+            .map(|i| {
+                let off = (addr - i.addr) / i.bpp;
+                (i.clone(), off / i.width, off % i.width)
+            })
+    }
+}
+
+/// Mémoire où le dessin écrit : la RDRAM (adresses repliées) ou une image en haute résolution.
+#[derive(Clone, Copy)]
+struct Surf {
+    base: *mut u8,
+    len: usize,
+    /// Début dans `base` (RDRAM : adresse de l'image) ; masque d'adresse (RDRAM) ou 0 (borne `len`).
+    off: usize,
+    mask: usize,
+    stride: u32,
+    /// Image en haute résolution : colonnes dessinées par ligne native, facteur.
+    spans: *mut (u32, u32),
+    k: u32,
+}
+
+// SAFETY : pointeurs vers la RDRAM ou une image partagée, utilisés par un seul fil à la fois par ligne.
+unsafe impl Send for Surf {}
+
+impl Surf {
+    const NONE: Surf = Surf { base: std::ptr::null_mut(), len: 0, off: 0, mask: 0, stride: 0, spans: std::ptr::null_mut(), k: 1 };
+
+    /// Pixel (x, y) dessiné : noté pour la recopie en RDRAM.
+    #[inline]
+    fn mark(&self, x: i32, y: i32) {
+        if self.spans.is_null() {
+            return;
+        }
+        let (r, c) = (y as u32 / self.k, x as u32 / self.k);
+        if r < HI_ROWS {
+            // SAFETY : tableau de HI_ROWS lignes ; ligne de ce fil.
+            let s = unsafe { &mut *self.spans.add(r as usize) };
+            s.0 = s.0.min(c);
+            s.1 = s.1.max(c);
+        }
+    }
+
+    /// Adresse de l'octet du pixel (x, y) de `bpp` octets, ou None hors de l'image.
+    #[inline]
+    fn at(&self, x: i32, y: i32, bpp: usize) -> Option<usize> {
+        if self.base.is_null() || x < 0 || y < 0 {
+            return None;
+        }
+        let i = self.off + (y as usize * self.stride as usize + x as usize) * bpp;
+        if self.mask != 0 {
+            Some(i & self.mask)
+        } else if i + bpp <= self.len {
+            Some(i)
+        } else {
+            None
+        }
+    }
+    #[inline]
+    fn rd(&self, a: usize) -> u8 {
+        // SAFETY : `a` vient de `at` (dans la mémoire, ou replié par le masque).
+        unsafe { *self.base.add(if self.mask != 0 { a & self.mask } else { a }) }
+    }
+    #[inline]
+    fn wr(&self, a: usize, v: u8) {
+        // SAFETY : comme `rd`.
+        unsafe { *self.base.add(if self.mask != 0 { a & self.mask } else { a }) = v }
+    }
+}
+
 #[derive(Clone)]
 pub struct Rdp {
     color_image: Image,
@@ -67,6 +236,15 @@ pub struct Rdp {
     /// RDRAM dessinée depuis la dernière synchronisation des fils [début, fin) : une texture chargée
     /// de là exige que tous aient fini (image réutilisée comme texture).
     drawn: (u32, u32),
+    /// Résolution interne (None : dessin direct en RDRAM).
+    pub hi: Option<std::sync::Arc<HiStore>>,
+    /// Images en haute résolution dessinées depuis la dernière recopie vers la RDRAM.
+    hi_dirty: Vec<std::sync::Arc<HiImg>>,
+    /// Surfaces de la primitive en cours : couleur et profondeur.
+    cs: Surf,
+    zs: Surf,
+    /// Facteur de la résolution interne pour la primitive en cours.
+    k: i32,
 }
 
 impl Default for Rdp {
@@ -95,6 +273,11 @@ impl Default for Rdp {
             band_k: 0,
             band_n: 1,
             drawn: (u32::MAX, 0),
+            hi: None,
+            hi_dirty: Vec::new(),
+            cs: Surf::NONE,
+            zs: Surf::NONE,
+            k: 1,
         }
     }
 }
@@ -137,6 +320,17 @@ const K_IA8: u8 = 5;
 const K_IA16: u8 = 6;
 const K_I4: u8 = 7;
 const K_I8: u8 = 8;
+
+/// Octets d'un pixel de la RDRAM (2 ou 4).
+#[inline]
+fn rdram_px(rdram: &[u8], a: usize, b: usize) -> [u8; 4] {
+    let m = rdram.len() - 1;
+    let mut p = [0u8; 4];
+    for (i, v) in p.iter_mut().enumerate().take(b) {
+        *v = rdram[(a + i) & m];
+    }
+    p
+}
 
 fn rgba32(c: u32) -> [i32; 4] {
     [(c >> 24) as i32 & 0xFF, (c >> 16) as i32 & 0xFF, (c >> 8) as i32 & 0xFF, c as i32 & 0xFF]
@@ -191,6 +385,7 @@ impl Rdp {
                 if probe().is_some() {
                     eprintln!("probe sync_full");
                 }
+                self.hi_flush(rdram);
                 return true;
             }
             0x2D => {
@@ -276,12 +471,6 @@ impl Rdp {
         (t0, t1)
     }
 
-    /// Première ligne de ce fil à partir de `y`.
-    #[inline]
-    fn band_start(&self, y: i32) -> i32 {
-        y + (self.band_k - y).rem_euclid(self.band_n)
-    }
-
     /// Image courante notée comme dessinée (jusqu'au bas du rectangle de découpe).
     fn note_drawn(&mut self) {
         let img = &self.color_image;
@@ -292,7 +481,7 @@ impl Rdp {
 
     /// La commande (chargement de texture) lit-elle de la RDRAM dessinée depuis la dernière
     /// synchronisation ? Si oui, la zone est oubliée : l'appelant synchronise les fils avant.
-    pub fn needs_sync(&mut self, w: &[u64]) -> bool {
+    pub fn needs_sync(&mut self, w: &[u64], rdram: &mut [u8]) -> bool {
         let cmd = ((w[0] >> 56) & 0x3F) as u32;
         if !matches!(cmd, 0x30 | 0x33 | 0x34) || self.drawn.0 >= self.drawn.1 {
             return false;
@@ -304,6 +493,8 @@ impl Rdp {
         let end = start + (img.width * bpp).max(8) * 1024;
         if start < self.drawn.1 && end > self.drawn.0 {
             self.drawn = (u32::MAX, 0);
+            // Résolution interne : l'image native est d'abord tirée de la haute résolution.
+            self.hi_flush(rdram);
             true
         } else {
             false
@@ -312,6 +503,107 @@ impl Rdp {
 
     fn cycle_type(&self) -> u32 {
         ((self.modes >> 52) & 3) as u32
+    }
+
+    /// Ligne `y` (en pixels de la surface) dessinée par ce fil : ligne native y / k, une sur n.
+    #[inline]
+    fn owns(&self, y: i32) -> bool {
+        self.band_n <= 1 || (y.div_euclid(self.k)).rem_euclid(self.band_n) == self.band_k
+    }
+
+    /// Surfaces de la primitive qui commence : RDRAM, ou images en haute résolution (reprises de la
+    /// RDRAM si le processeur y a écrit depuis la dernière recopie).
+    fn prepare(&mut self, rdram: &mut [u8]) {
+        let ci = self.color_image;
+        let cbpp = if ci.size == 3 { 4 } else { 2 };
+        let Some(store) = self.hi.clone() else {
+            self.k = 1;
+            let rd = Surf { base: rdram.as_mut_ptr(), len: rdram.len(), off: 0, mask: rdram.len() - 1, stride: ci.width, spans: std::ptr::null_mut(), k: 1 };
+            self.cs = Surf { off: ci.addr as usize, ..rd };
+            self.zs = Surf { off: self.z_addr as usize, ..rd };
+            return;
+        };
+        self.k = store.k as i32;
+        let c = self.hi_target(&store, ci.addr, ci.width, cbpp, rdram);
+        self.cs = Surf { base: c.data().as_mut_ptr(), len: c.data().len(), off: 0, mask: 0, stride: c.width * c.k, spans: c.spans().as_mut_ptr(), k: c.k };
+        self.zs = if self.z_addr != 0 && self.modes & (3 << 4) != 0 {
+            let z = self.hi_target(&store, self.z_addr, ci.width, 2, rdram);
+            Surf { base: z.data().as_mut_ptr(), len: z.data().len(), off: 0, mask: 0, stride: z.width * z.k, spans: z.spans().as_mut_ptr(), k: z.k }
+        } else {
+            Surf::NONE
+        };
+    }
+
+    /// Image en haute résolution où dessiner ; la première fois depuis la dernière recopie, les lignes
+    /// de ce fil que le processeur a changées en RDRAM y sont reportées.
+    fn hi_target(&mut self, store: &HiStore, addr: u32, width: u32, bpp: u32, rdram: &[u8]) -> std::sync::Arc<HiImg> {
+        if let Some(img) = self.hi_dirty.iter().find(|i| i.addr == addr && i.width == width && i.bpp == bpp) {
+            return img.clone();
+        }
+        let img = store.get(addr, width, bpp);
+        let (w, k, b) = (img.width as usize, img.k as usize, bpp as usize);
+        let row_bytes = w * b;
+        let mask = rdram.len() - 1;
+        for r in 0..img.rows as usize {
+            if self.band_n > 1 && (r as i32).rem_euclid(self.band_n) != self.band_k {
+                continue;
+            }
+            let src = addr as usize + r * row_bytes;
+            let sh = &mut img.shadow()[r * row_bytes..(r + 1) * row_bytes];
+            let same = if src + row_bytes <= rdram.len() { rdram[src..src + row_bytes] == *sh } else { (0..row_bytes).all(|i| rdram[(src + i) & mask] == sh[i]) };
+            if same {
+                continue;
+            }
+            let data = img.data();
+            for x in 0..w {
+                let px = &rdram_px(rdram, (src + x * b) & mask, b);
+                if sh[x * b..x * b + b] == px[..b] {
+                    continue;
+                }
+                sh[x * b..x * b + b].copy_from_slice(&px[..b]);
+                for dy in 0..k {
+                    let row = (r * k + dy) * w * k;
+                    for dx in 0..k {
+                        let o = (row + x * k + dx) * b;
+                        data[o..o + b].copy_from_slice(&px[..b]);
+                    }
+                }
+            }
+        }
+        self.hi_dirty.push(img.clone());
+        img
+    }
+
+    /// Images en haute résolution dessinées recopiées en RDRAM (un pixel sur k × k, lignes de ce fil).
+    pub fn hi_flush(&mut self, rdram: &mut [u8]) {
+        let mask = rdram.len() - 1;
+        for img in std::mem::take(&mut self.hi_dirty) {
+            let (w, k, b) = (img.width as usize, img.k as usize, img.bpp as usize);
+            let row_bytes = w * b;
+            let data = img.data();
+            let sh = img.shadow();
+            let spans = img.spans();
+            for r in 0..img.rows as usize {
+                if self.band_n > 1 && (r as i32).rem_euclid(self.band_n) != self.band_k {
+                    continue;
+                }
+                let (lo, hi) = spans[r];
+                if lo > hi {
+                    continue;
+                }
+                spans[r] = (u32::MAX, 0);
+                let dst = img.addr as usize + r * row_bytes;
+                let hrow = r * k * w * k;
+                for x in lo as usize..=(hi as usize).min(w - 1) {
+                    let o = (hrow + x * k) * b;
+                    for i in 0..b {
+                        let v = data[o + i];
+                        rdram[(dst + x * b + i) & mask] = v;
+                        sh[r * row_bytes + x * b + i] = v;
+                    }
+                }
+            }
+        }
     }
 
     // --- Chargements en TMEM ---
@@ -704,48 +996,60 @@ impl Rdp {
 
     // --- Écriture des pixels ---
 
-    fn read_color(&self, rdram: &[u8], x: i32, y: i32) -> [i32; 4] {
-        let img = &self.color_image;
-        let i = (y as u32 * img.width + x as u32) as usize;
-        let len = rdram.len() - 1;
-        if img.size == 3 {
-            let a = (img.addr as usize + i * 4) & len;
-            [rdram[a] as i32, rdram[(a + 1) & len] as i32, rdram[(a + 2) & len] as i32, rdram[(a + 3) & len] as i32]
+    fn read_color(&self, _rdram: &[u8], x: i32, y: i32) -> [i32; 4] {
+        let s = &self.cs;
+        if self.color_image.size == 3 {
+            let Some(a) = s.at(x, y, 4) else { return [0; 4] };
+            [s.rd(a) as i32, s.rd(a + 1) as i32, s.rd(a + 2) as i32, s.rd(a + 3) as i32]
         } else {
-            let a = (img.addr as usize + i * 2) & len;
-            from5551(((rdram[a] as u16) << 8) | rdram[(a + 1) & len] as u16)
+            let Some(a) = s.at(x, y, 2) else { return [0; 4] };
+            from5551(((s.rd(a) as u16) << 8) | s.rd(a + 1) as u16)
         }
     }
 
-    fn write_color(&self, rdram: &mut [u8], x: i32, y: i32, c: [i32; 4]) {
-        let img = &self.color_image;
-        let i = (y as u32 * img.width + x as u32) as usize;
-        let len = rdram.len() - 1;
-        if img.size == 3 {
-            let a = (img.addr as usize + i * 4) & len;
+    fn write_color(&self, _rdram: &mut [u8], x: i32, y: i32, c: [i32; 4]) {
+        let s = &self.cs;
+        if self.color_image.size == 3 {
+            let Some(a) = s.at(x, y, 4) else { return };
             for k in 0..4 {
-                rdram[(a + k) & len] = c[k].clamp(0, 255) as u8;
+                s.wr(a + k, c[k].clamp(0, 255) as u8);
             }
         } else {
-            let a = (img.addr as usize + i * 2) & len;
+            let Some(a) = s.at(x, y, 2) else { return };
             let v = to5551(c);
-            rdram[a] = (v >> 8) as u8;
-            rdram[(a + 1) & len] = v as u8;
+            s.wr(a, (v >> 8) as u8);
+            s.wr(a + 1, v as u8);
         }
+        s.mark(x, y);
     }
 
-    fn z_test(&self, rdram: &mut [u8], x: i32, y: i32, z: u32) -> bool {
+    /// Valeur brute (format de l'image) écrite telle quelle : remplissage.
+    fn write_raw(&self, x: i32, y: i32, v: u32) {
+        let s = &self.cs;
+        if self.color_image.size == 3 {
+            if let Some(a) = s.at(x, y, 4) {
+                for (i, b) in v.to_be_bytes().iter().enumerate() {
+                    s.wr(a + i, *b);
+                }
+            }
+        } else if let Some(a) = s.at(x, y, 2) {
+            s.wr(a, (v >> 8) as u8);
+            s.wr(a + 1, v as u8);
+        }
+        s.mark(x, y);
+    }
+
+    fn z_test(&self, _rdram: &mut [u8], x: i32, y: i32, z: u32) -> bool {
         let m = self.modes;
         let compare = m & (1 << 4) != 0;
         let update = m & (1 << 5) != 0;
         if !compare && !update {
             return true;
         }
-        let i = (y as u32 * self.color_image.width + x as u32) as usize;
-        let len = rdram.len() - 1;
-        let a = (self.z_addr as usize + i * 2) & len;
+        let s = &self.zs;
+        let Some(a) = s.at(x, y, 2) else { return true };
         // Profondeur gardée sur 16 bits (z sur 18 bits ÷ 4) ; l'effacement des jeux (0xFFFC) reste le plus loin.
-        let old = ((rdram[a] as u32) << 8) | rdram[(a + 1) & len] as u32;
+        let old = ((s.rd(a) as u32) << 8) | s.rd(a + 1) as u32;
         let zz = (z >> 2).min(0xFFFF);
         if compare {
             let mode = (m >> 10) & 3;
@@ -759,8 +1063,9 @@ impl Rdp {
         }
         if update {
             let v = zz as u16;
-            rdram[a] = (v >> 8) as u8;
-            rdram[(a + 1) & len] = v as u8;
+            s.wr(a, (v >> 8) as u8);
+            s.wr(a + 1, v as u8);
+            s.mark(x, y);
         }
         true
     }
@@ -786,9 +1091,7 @@ impl Rdp {
         let z = if m & (1 << 2) != 0 { self.prim_z << 3 } else { z };
         if !self.z_test(rdram, x, y, z) {
             if self.dbg_probe == Some((x, y)) {
-                let i = (y as u32 * self.color_image.width + x as u32) as usize;
-                let a = self.z_addr as usize + i * 2;
-                eprintln!("probe zfail z={} old={:04x} zaddr={:x} img={:x} c={:?}", z, ((rdram[a] as u32) << 8) | rdram[a + 1] as u32, self.z_addr, self.color_image.addr, c);
+                eprintln!("probe zfail z={} zaddr={:x} img={:x} c={:?}", z, self.z_addr, self.color_image.addr, c);
             }
             return;
         }
@@ -834,12 +1137,17 @@ impl Rdp {
         self.pixels += 1;
     }
 
+    /// Pixel (en pixels de la surface : natifs × k) dans le rectangle de découpe et l'image.
     fn in_scissor(&self, x: i32, y: i32) -> bool {
         let (xh, yh, xl, yl) = self.scissor;
-        x >= xh >> 2 && x < xl >> 2 && y >= yh >> 2 && y < yl >> 2 && (x as u32) < self.color_image.width
+        let k = self.k;
+        x >= (xh * k) >> 2 && x < (xl * k) >> 2 && y >= (yh * k) >> 2 && y < (yl * k) >> 2 && (x as u32) < self.color_image.width * k as u32
     }
 
     // --- Primitives ---
+    //
+    // Coordonnées des boucles en pixels de la surface : natifs × k (résolution interne), les valeurs des
+    // primitives restant calculées en coordonnées natives.
 
     fn fill_rect(&mut self, w0: u64, rdram: &mut [u8]) {
         let xl = ((w0 >> 44) & 0xFFF) as i32;
@@ -847,26 +1155,29 @@ impl Rdp {
         let xh = ((w0 >> 12) & 0xFFF) as i32;
         let yh = (w0 & 0xFFF) as i32;
         let fill_mode = self.cycle_type() == 3;
-        let (x1, y1) = if fill_mode { ((xl >> 2) + 1, (yl >> 2) + 1) } else { (xl >> 2, yl >> 2) };
-        let len = rdram.len() - 1;
         self.note_drawn();
-        for y in (self.band_start(yh >> 2)..y1).step_by(self.band_n as usize) {
-            for x in (xh >> 2)..x1 {
+        self.prepare(rdram);
+        let k = self.k;
+        // Bords natifs en 10.2 ; en mode remplissage le bas et la droite sont compris.
+        let (x1, y1) = if fill_mode { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { ((xl * k) >> 2, (yl * k) >> 2) };
+        let (x0, y0) = ((xh >> 2) * k, (yh >> 2) * k);
+        for y in y0..y1 {
+            if !self.owns(y) {
+                continue;
+            }
+            for x in x0..x1 {
                 if !self.in_scissor(x, y) {
                     continue;
                 }
                 if fill_mode {
-                    let img = &self.color_image;
-                    let i = (y as u32 * img.width + x as u32) as usize;
-                    if img.size == 3 {
-                        let a = (img.addr as usize + i * 4) & len;
-                        rdram[a..a + 4].copy_from_slice(&self.fill_color.to_be_bytes());
+                    let v = if self.color_image.size == 3 {
+                        self.fill_color
+                    } else if (x / k) & 1 == 0 {
+                        self.fill_color >> 16
                     } else {
-                        let a = (img.addr as usize + i * 2) & len;
-                        let v = if x & 1 == 0 { (self.fill_color >> 16) as u16 } else { self.fill_color as u16 };
-                        rdram[a] = (v >> 8) as u8;
-                        rdram[(a + 1) & len] = v as u8;
-                    }
+                        self.fill_color & 0xFFFF
+                    };
+                    self.write_raw(x, y, v);
                     self.pixels += 1;
                     if self.dbg_probe == Some((x, y)) {
                         eprintln!("probe fill {:08x} img={:x}", self.fill_color, self.color_image.addr);
@@ -896,20 +1207,27 @@ impl Rdp {
             // pixel.
             dsdx >>= 2;
         }
-        let (x1, y1) = if self.cycle_type() >= 2 { ((xl >> 2) + 1, (yl >> 2) + 1) } else { ((xl + 3) >> 2, (yl + 3) >> 2) };
-        let (x0, y0) = (xh >> 2, yh >> 2);
         self.note_drawn();
-        for y in (self.band_start(y0)..y1).step_by(self.band_n as usize) {
+        self.prepare(rdram);
+        let k = self.k;
+        let (x1, y1) = if self.cycle_type() >= 2 { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { ((xl * k + 3) >> 2, (yl * k + 3) >> 2) };
+        let (x0, y0) = ((xh >> 2) * k, (yh >> 2) * k);
+        // Pas en 1/32 de texel par pixel de la surface : pentes natives (5.10) ÷ k.
+        let step = |d: i32, n: i32| -> i32 { ((d as i64 * n as i64).div_euclid(32 * k as i64)) as i32 };
+        for y in y0..y1 {
+            if !self.owns(y) {
+                continue;
+            }
             for x in x0..x1 {
                 if !self.in_scissor(x, y) {
                     continue;
                 }
                 let (dx, dy) = (x - x0, y - y0);
                 // s, t en 10.5 ; pentes en 5.10.
-                let (mut s, mut t) = (s0 + ((dsdx * dx) >> 5), t0 + ((dtdy * dy) >> 5));
+                let (mut s, mut t) = (s0 + step(dsdx, dx), t0 + step(dtdy, dy));
                 if flip {
-                    s = s0 + ((dsdx * dy) >> 5);
-                    t = t0 + ((dtdy * dx) >> 5);
+                    s = s0 + step(dsdx, dy);
+                    t = t0 + step(dtdy, dx);
                 }
                 let tex0 = self.sample(tile, s, t);
                 if self.dbg_probe == Some((x, y)) {
@@ -922,9 +1240,6 @@ impl Rdp {
                 if copy {
                     if self.modes & 1 != 0 && tex0[3] == 0 {
                         continue;
-                    }
-                    if self.dbg_probe == Some((x, y)) {
-                        eprintln!("probe copy {:?}", tex0);
                     }
                     self.write_color(rdram, x, y, tex0);
                     self.pixels += 1;
@@ -993,13 +1308,21 @@ impl Rdp {
         let (use0, use1) = self.tex_use();
         let y_top = yh.floor();
         let (_, syh, _, syl) = self.scissor;
-        // Lignes dont le centre est dans [yh, yl) : la première est arrondi_sup(yh − ½) (avec arrondi_sup(yh),
-        // la première ligne d'un triangle sautait quand yh tombait dans la moitié haute d'une ligne).
-        let first = ((yh - 0.5).ceil() as i32).max(syh >> 2);
-        let last = ((yl - 0.5).ceil() as i32).min(syl >> 2);
         self.note_drawn();
-        for y in (self.band_start(first)..last).step_by(self.band_n.max(1) as usize) {
-            let yc = y as f64 + 0.5;
+        self.prepare(rdram);
+        let k = self.k;
+        let kf = k as f64;
+        // Lignes (de la surface) dont le centre est dans [yh, yl) : la première est arrondi_sup(yh − ½)
+        // (avec arrondi_sup(yh), la première ligne d'un triangle sautait quand yh tombait dans la moitié
+        // haute d'une ligne).
+        let first = ((yh * kf - 0.5).ceil() as i32).max((syh * k) >> 2);
+        let last = ((yl * kf - 0.5).ceil() as i32).min((syl * k) >> 2);
+        for y in first..last {
+            if !self.owns(y) {
+                continue;
+            }
+            // Centre de la ligne en coordonnées natives.
+            let yc = (y as f64 + 0.5) / kf;
             if yc < yh || yc >= yl {
                 continue;
             }
@@ -1013,8 +1336,8 @@ impl Rdp {
             }
             // Règle de remplissage : pixel couvert si son centre est dans [gauche, droite) ; deux triangles
             // qui partagent un bord se touchent sans trou ni recouvrement.
-            let xs = (left - 0.5).ceil() as i32;
-            let xe = (right - 0.5).ceil() as i32;
+            let xs = (left * kf - 0.5).ceil() as i32;
+            let xe = (right * kf - 0.5).ceil() as i32;
             for x in xs..xe {
                 if !self.in_scissor(x, y) {
                     continue;
@@ -1025,8 +1348,8 @@ impl Rdp {
                 // Bord principal pris à la même hauteur (haut de la ligne) : pris au centre, la texture se
                 // décalait de la moitié de la pente du bord (4 pixels sur un bord très incliné, textes
                 // coupés en deux triangles déformés le long de la diagonale).
-                let dy = y as f64 - y_top;
-                let dx = x as f64 - (xh + dxhdy * dy);
+                let dy = y as f64 / kf - y_top;
+                let dx = x as f64 / kf - (xh + dxhdy * dy);
                 let val = |a: (f64, f64, f64)| a.0 + a.2 * dy + a.1 * dx;
                 let shade_c = if shade { [val(sh[0]), val(sh[1]), val(sh[2]), val(sh[3])].map(|v| (v as i32).clamp(0, 255)) } else { [0; 4] };
                 let (tex0, tex1) = if tex {

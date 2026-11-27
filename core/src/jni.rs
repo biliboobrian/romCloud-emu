@@ -127,6 +127,14 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setFilter(_: Env, _: 
     }
 }
 
+/// setInternalScale(handle, k) : résolution interne (images en 3D), 1 = celle de la console.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setInternalScale(_: Env, _: JObject, h: i64, k: i32) {
+    if let Some(h) = handle(h) {
+        h.machine.set_internal_scale(k.max(1) as u32);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_sampleRate(_: Env, _: JObject, h: i64) -> i32 {
     handle(h).map(|h| h.machine.info().sample_rate as i32).unwrap_or(48000)

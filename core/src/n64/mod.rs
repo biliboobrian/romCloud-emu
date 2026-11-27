@@ -33,6 +33,8 @@ pub struct N64 {
     pub rdp: Rdp,
     /// RDP sur un autre cœur (None : dessin sur place, essais).
     rdp_worker: Option<RdpWorker>,
+    /// Résolution interne (None : celle de la console).
+    hi: Option<std::sync::Arc<rdp::HiStore>>,
     /// Code traduit (None : interpréteur de référence, essais seulement).
     pub jit: Option<Jit>,
     /// Blocs de chaque page de 4 Ko de RDRAM (oubliés quand la page est réécrite).
@@ -234,8 +236,13 @@ extern "C" fn hr_break(r: *mut Rsp) -> u32 {
 /// console continue (les jeux dessinent dans une image pendant qu'une autre est affichée).
 /// Dessin du RDP sur d'autres cœurs : plusieurs fils, chacun ses lignes de l'image (une sur n) ; tous
 /// lisent les mêmes commandes et s'attendent avant de charger une texture prise dans une image dessinée.
+/// Paquet de commandes, avec la résolution interne à employer.
+type RdpBatch = std::sync::Arc<(Option<std::sync::Arc<rdp::HiStore>>, Vec<Vec<u64>>)>;
+
 struct RdpWorker {
-    tx: Vec<std::sync::mpsc::Sender<std::sync::Arc<Vec<Vec<u64>>>>>,
+    tx: Vec<std::sync::mpsc::Sender<RdpBatch>>,
+    /// Résolution interne jointe aux paquets suivants.
+    hi: std::cell::RefCell<Option<std::sync::Arc<rdp::HiStore>>>,
     pending: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
     /// Commandes gardées jusqu'à former un paquet (fin d'image ou 512 commandes) : envoyer chaque petit
     /// morceau réveillait tous les fils (GoldenEye en envoie des milliers par image).
@@ -254,7 +261,7 @@ impl RdpWorker {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(n));
         let mut txs = Vec::new();
         for k in 0..n {
-            let (tx, rx) = std::sync::mpsc::channel::<std::sync::Arc<Vec<Vec<u64>>>>();
+            let (tx, rx) = std::sync::mpsc::channel::<RdpBatch>();
             txs.push(tx);
             let mut rdp = rdp.clone();
             rdp.band_k = k as i32;
@@ -267,8 +274,19 @@ impl RdpWorker {
                 // SAFETY : voir RdramPtr ; les fils écrivent des lignes différentes de chaque image.
                 let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
                 while let Ok(batch) = rx.recv() {
-                    for words in batch.iter() {
-                        if n > 1 && rdp.needs_sync(words) {
+                    let (hi, cmds) = &*batch;
+                    // Résolution interne changée : les images en cours sont d'abord recopiées.
+                    let same = match (&rdp.hi, hi) {
+                        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if !same {
+                        rdp.hi_flush(rdram);
+                        rdp.hi = hi.clone();
+                    }
+                    for words in cmds.iter() {
+                        if rdp.needs_sync(words, rdram) && n > 1 {
                             bar.wait();
                         }
                         rdp.command(words, rdram);
@@ -279,7 +297,7 @@ impl RdpWorker {
                 }
             });
         }
-        RdpWorker { tx: txs, pending, queued: std::cell::RefCell::new(Vec::new()) }
+        RdpWorker { tx: txs, hi: std::cell::RefCell::new(rdp.hi.clone()), pending, queued: std::cell::RefCell::new(Vec::new()) }
     }
 
     /// Commandes à dessiner : envoyées en paquet à la fin d'une liste (« sync full ») ou passé 512.
@@ -301,7 +319,7 @@ impl RdpWorker {
         if batch.is_empty() {
             return;
         }
-        let batch = std::sync::Arc::new(batch);
+        let batch = std::sync::Arc::new((self.hi.borrow().clone(), batch));
         *self.pending.0.lock().unwrap() += self.tx.len();
         for tx in &self.tx {
             if tx.send(batch.clone()).is_err() {
@@ -357,6 +375,7 @@ impl N64 {
             rsp: Rsp::default(),
             rdp: Rdp::default(),
             rdp_worker: None,
+            hi: None,
             jit: None,
             page_blocks: HashMap::new(),
             block_info: HashMap::new(),
@@ -706,6 +725,7 @@ impl N64 {
             Some(w) => w.send(batch),
             None => {
                 for words in &batch {
+                    self.rdp.needs_sync(words, &mut self.bus.rdram);
                     self.rdp.command(words, &mut self.bus.rdram);
                 }
             }
@@ -1103,11 +1123,39 @@ impl N64 {
             self.frame.resize(320 * 240, 0xFF00_0000);
             return;
         }
+        let bpp32 = ctrl & 3 == 3;
+        // Résolution interne : image tirée de la haute résolution qui contient l'origine du VI.
+        if let Some((img, row, col)) = self.hi.as_ref().and_then(|s| s.find(origin, if bpp32 { 4 } else { 2 })) {
+            let k = img.k;
+            if self.frames % 100 == 0 && std::env::var_os("N64_TRACE_HI").is_some() {
+                eprintln!("[{}] VI origine {origin:x} largeur {fb_w} → image {:x} largeur {} ligne {row} colonne {col}", self.frames, img.addr, img.width);
+            }
+            if img.width == fb_w {
+                self.width = w * k;
+                self.height = h * k;
+                self.frame.clear();
+                self.frame.reserve((w * h * k * k) as usize);
+                let e = |v: u32| (v << 3) | (v >> 2);
+                for y in 0..h * k {
+                    for x in 0..w * k {
+                        let c = img.pixel(col * k + x, row * k + y);
+                        let px = if bpp32 {
+                            let (r, g, b) = (c >> 24, (c >> 16) & 0xFF, (c >> 8) & 0xFF);
+                            0xFF00_0000 | b << 16 | g << 8 | r
+                        } else {
+                            let (r, g, b) = ((c >> 11) & 31, (c >> 6) & 31, (c >> 1) & 31);
+                            0xFF00_0000 | e(b) << 16 | e(g) << 8 | e(r)
+                        };
+                        self.frame.push(px);
+                    }
+                }
+                return;
+            }
+        }
         self.width = w;
         self.height = h;
         self.frame.clear();
         self.frame.reserve((w * h) as usize);
-        let bpp32 = ctrl & 3 == 3;
         for y in 0..h {
             for x in 0..w {
                 let i = y * fb_w + x;
@@ -1164,9 +1212,34 @@ impl N64 {
 
 }
 
+impl N64 {
+    /// Résolution interne : k = 1 (console), 2, 4, 6 ou 8.
+    fn set_scale(&mut self, k: u32) {
+        let k = k.clamp(1, 8);
+        if self.hi.as_ref().map(|s| s.k).unwrap_or(1) == k {
+            return;
+        }
+        if let Some(w) = &self.rdp_worker {
+            w.wait_idle();
+        }
+        self.hi = if k > 1 { Some(std::sync::Arc::new(rdp::HiStore::new(k))) } else { None };
+        match &self.rdp_worker {
+            Some(w) => *w.hi.borrow_mut() = self.hi.clone(),
+            None => {
+                self.rdp.hi_flush(&mut self.bus.rdram);
+                self.rdp.hi = self.hi.clone();
+            }
+        }
+    }
+}
+
 impl Machine for N64 {
     fn info(&self) -> SystemInfo {
         SystemInfo { width: self.width, height: self.height, fps: self.fps(), sample_rate: 44_100 }
+    }
+
+    fn set_internal_scale(&mut self, k: u32) {
+        self.set_scale(k);
     }
 
     fn run_frame(&mut self, buttons: u32) {

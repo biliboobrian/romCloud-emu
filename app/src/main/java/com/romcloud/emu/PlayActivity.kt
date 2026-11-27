@@ -56,6 +56,7 @@ class PlayActivity : Activity() {
             return
         }
         Native.setFilter(handle, nativeFilter(filterPref()))
+        if (threeD()) Native.setInternalScale(handle, scalePref())
         val size = Native.size(handle)
         screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
         screen.smooth = filterPref() != 0
@@ -170,8 +171,10 @@ class PlayActivity : Activity() {
         val padShown = pad.visibility == View.VISIBLE
         val choices = filterChoices()
         val filter = choices[filterPref().coerceIn(choices.indices)]
-        val items = arrayOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
-            "Configurer la manette", "Informations", "Lissage des pixels : $filter", "Quitter")
+        val base = listOf("Reprendre", if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle",
+            "Configurer la manette", "Informations", "Lissage des pixels : $filter")
+        val scaleItem = if (threeD()) listOf("Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}") else emptyList()
+        val items = (base + scaleItem + "Quitter").toTypedArray()
         AlertDialog.Builder(this)
             .setTitle(game.title)
             .setItems(items) { _, which ->
@@ -185,7 +188,8 @@ class PlayActivity : Activity() {
                     3 -> AlertDialog.Builder(this).setTitle("Informations").setMessage(Native.stats(handle))
                         .setPositiveButton("OK") { _, _ -> paused = false }.setOnCancelListener { paused = false }.show()
                     4 -> showFilters()
-                    5 -> finish()
+                    items.size - 1 -> finish()
+                    5 -> showScales()
                     else -> paused = false
                 }
             }
@@ -206,6 +210,24 @@ class PlayActivity : Activity() {
      * bilinéaire (écran), ou plus proche voisin ×N (moteur) suivi du bilinéaire de l'écran.
      */
     private fun threeD() = system.id == "n64"
+
+    /** Résolution interne gardée (images en 3D) : facteur 1, 2, 4, 6 ou 8. */
+    private fun scalePref(): Int = prefs().getInt("scale_${system.id}", 1).takeIf { it in SCALES } ?: 1
+
+    /** Dessin de la 3D k fois plus fin (bords et textures plus nets ; k² fois plus de pixels à dessiner). */
+    private fun showScales() {
+        val current = SCALES.indexOf(scalePref()).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Résolution interne")
+            .setSingleChoiceItems(SCALES_LABEL, current) { d, which ->
+                prefs().edit().putInt("scale_${system.id}", SCALES[which]).apply()
+                Native.setInternalScale(handle, SCALES[which])
+                d.dismiss()
+                paused = false
+            }
+            .setOnCancelListener { paused = false }
+            .show()
+    }
 
     /** Choix gardé (bilinéaire par défaut en 3D ; un ancien filtre hors liste devient bilinéaire). */
     private fun filterPref(): Int {
@@ -408,6 +430,9 @@ class PlayActivity : Activity() {
         /** Images d'avance permises à l'émulation sur l'horaire. */
         const val AHEAD = 2
         const val EXTRA_GAME = "game"
+        /** Résolutions internes proposées (facteurs) et leurs noms. */
+        val SCALES = intArrayOf(1, 2, 4, 6, 8)
+        val SCALES_LABEL = arrayOf("×1 (résolution de la console)", "×2", "×4", "×6", "×8")
         /** Images en 3D : indices 0 aucun, 1 bilinéaire (écran), 2 à 6 plus proche voisin ×2 à ×6 + bilinéaire. */
         val FILTERS_3D = arrayOf(
             "Aucun (plus proche voisin)", "Bilinéaire",
