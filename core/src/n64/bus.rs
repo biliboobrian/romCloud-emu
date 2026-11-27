@@ -417,6 +417,25 @@ impl N64Bus {
         let mut mem = self.sp_mem_addr;
         let mut dram = self.sp_dram_addr;
         for _ in 0..count {
+            // Cas courant (pas de débordement) : copie par tranches ; la mémoire de code n'est marquée
+            // changée que si son contenu change (sinon empreinte et table des blocs du RSP refaites).
+            let (m0, d0, l) = ((mem & 0xFFF) as usize, dram as usize, len as usize);
+            if m0 + l <= 0x1000 && d0 + l <= RDRAM_SIZE {
+                let sp = if mem & 0x1000 != 0 { &mut self.imem[m0..m0 + l] } else { &mut self.dmem[m0..m0 + l] };
+                let rd = &mut self.rdram[d0..d0 + l];
+                if to_sp {
+                    if mem & 0x1000 != 0 && *sp != *rd {
+                        self.imem_dirty = true;
+                    }
+                    sp.copy_from_slice(rd);
+                } else {
+                    rd.copy_from_slice(sp);
+                    self.touch_range(dram, len);
+                }
+                mem = (mem & 0x1000) | ((mem + len) & 0xFFF);
+                dram += len + skip;
+                continue;
+            }
             for i in 0..len {
                 let m = ((mem & 0xFFF) + i) & 0xFFF;
                 let d = (dram + i) as usize & (RDRAM_SIZE - 1);
