@@ -1420,8 +1420,10 @@ impl Rdp {
                 words[15 + i * 3] = f(a.1);
                 words[16 + i * 3] = f(a.2);
             }
-            // Rectangle englobant (pixels natifs) : bords aux trois hauteurs.
-            let xs = [xh, xh + dxhdy * (yl - y_top), xm, xm + dxmdy * (ym - y_top), xl, xl + dxldy * (yl - ym)];
+            // Rectangle englobant (pixels natifs) : les trois sommets (haut : XH et XM ; milieu : XL ; bas :
+            // bord principal en YL). Les pentes ne sont pas prolongées : celle d'un bord de hauteur nulle n'a
+            // pas de sens (des centaines de pixels), et la boîte couvrait alors toute la largeur.
+            let xs = [xh, xm, xl, xh + dxhdy * (yl - y_top)];
             let (mut x0, mut x1) = (f64::MAX, f64::MIN);
             for x in xs {
                 x0 = x0.min(x);

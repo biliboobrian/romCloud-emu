@@ -217,8 +217,7 @@ fn sc(s: u32, i: u32) -> vec4<i32> {
     return vec4<i32>(si(s, i), si(s, i + 1u), si(s, i + 2u), si(s, i + 3u));
 }
 
-fn common_in(s: u32, i: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>, ok: ptr<function, bool>) -> vec4<i32> {
-    *ok = true;
+fn common_in(s: u32, i: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>) -> vec4<i32> {
     switch i {
         case 0u: { return combined; }
         case 1u: { return t0; }
@@ -227,7 +226,6 @@ fn common_in(s: u32, i: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i32
         case 4u: { return shade; }
         case 5u: { return sc(s, 24u); }
         default: {
-            *ok = false;
             return vec4<i32>(0);
         }
     }
@@ -256,14 +254,13 @@ fn combine(s: u32, cycle: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i
     let sb_a = su(s, o + 5u);
     let mul_a = su(s, o + 6u);
     let add_a = su(s, o + 7u);
-    var ok: bool;
     var a = vec4<i32>(0);
     if sa_r == 6u {
         a = vec4<i32>(255);
     } else if sa_r != 7u {
-        a = common_in(s, sa_r, combined, shade, t0, t1, &ok);
+        a = common_in(s, sa_r, combined, shade, t0, t1);
     }
-    let b = common_in(s, sb_r, combined, shade, t0, t1, &ok);
+    let b = common_in(s, sb_r, combined, shade, t0, t1);
     var m = vec4<i32>(0);
     switch mul_r {
         case 7u: { m = vec4<i32>(combined.w); }
@@ -274,13 +271,13 @@ fn combine(s: u32, cycle: u32, combined: vec4<i32>, shade: vec4<i32>, t0: vec4<i
         case 12u: { m = vec4<i32>(si(s, 27u)); }
         case 13u: { m = vec4<i32>(255); }
         case 14u: { m = vec4<i32>(si(s, 19u)); }
-        default: { m = common_in(s, mul_r, combined, shade, t0, t1, &ok); }
+        default: { m = common_in(s, mul_r, combined, shade, t0, t1); }
     }
     var d = vec4<i32>(0);
     if add_r == 6u {
         d = vec4<i32>(255);
     } else if add_r != 7u {
-        d = common_in(s, add_r, combined, shade, t0, t1, &ok);
+        d = common_in(s, add_r, combined, shade, t0, t1);
     }
     var am = 0;
     switch mul_a {

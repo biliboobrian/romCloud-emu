@@ -56,6 +56,10 @@ pub struct GpuRdp {
     prof: [std::time::Duration; 4],
     prof_n: [u64; 4],
     t_wait: std::cell::Cell<std::time::Duration>,
+    st_prims: u64,
+    st_entries: u64,
+    st_tiles: u64,
+    st_maxlist: u64,
     t_copy: std::cell::Cell<std::time::Duration>,
 }
 
@@ -145,6 +149,10 @@ impl GpuRdp {
             prof: Default::default(),
             prof_n: [0; 4],
             t_wait: Default::default(),
+            st_prims: 0,
+            st_entries: 0,
+            st_tiles: 0,
+            st_maxlist: 0,
             t_copy: Default::default(),
         })
     }
@@ -367,6 +375,10 @@ impl GpuRdp {
         }
         bins[n] = acc;
         bins.resize(acc as usize, 0);
+        self.st_prims += self.boxes.len() as u64;
+        self.st_entries += (acc as usize - (n + 1)) as u64;
+        self.st_tiles += counts.iter().filter(|&&c| c > 0).count() as u64;
+        self.st_maxlist = self.st_maxlist.max(*counts.iter().max().unwrap_or(&0) as u64);
         let mut fill: Vec<u32> = bins[..n].to_vec();
         for (pi, b) in self.boxes.iter().enumerate() {
             let (x0, y0, x1, y1) = clampb(b);
@@ -428,7 +440,8 @@ impl GpuRdp {
         self.prof[2] += t0.elapsed();
         if self.prof_n[2] % 500 == 0 && std::env::var_os("N64_PROF_GPU").is_some() {
             eprintln!(
-                "GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} en {:.2} s, affichages {} en {:.2} s",
+                "primitives {} ; entrées {} ; tuiles non vides {} (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} en {:.2} s, affichages {} en {:.2} s",
+                self.st_prims, self.st_entries, self.st_tiles, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
                 self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64()
             );
         }
