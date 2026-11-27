@@ -280,8 +280,21 @@ impl GpuRdp {
         })
     }
 
+    /// Statistiques (téléphone, ou N64_PROF_GPU), aussi écrites à la sauvegarde (fin de partie).
+    fn log_stats(&self) {
+        if cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some() {
+            log_line(&format!(
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s{}",
+                self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_launched, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
+                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(),
+                self.tq.as_ref().map(|t| { let v = t.t.borrow(); format!(" ; mesuré sur le processeur graphique : dessin {:.2} s, report {:.2} s, recopie {:.2} s, affichage {:.2} s", v[0], v[1], v[2], v[3]) }).unwrap_or_default()
+            ));
+        }
+    }
+
     /// Programmes compilés nouveaux écrits dans le dossier du jeu.
     pub fn save_cache(&mut self) {
+        self.log_stats();
         if !self.cache_new {
             return;
         }
@@ -787,13 +800,8 @@ impl GpuRdp {
         self.apply_ready(rdram, sync);
         self.resolve_inner(rdram, sync);
         self.prof[2] += t0.elapsed();
-        if self.prof_n[2] % 500 == 0 && (cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some()) {
-            log_line(&format!(
-                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s{}",
-                self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_launched, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
-                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(),
-                self.tq.as_ref().map(|t| { let v = t.t.borrow(); format!(" ; mesuré sur le processeur graphique : dessin {:.2} s, report {:.2} s, recopie {:.2} s, affichage {:.2} s", v[0], v[1], v[2], v[3]) }).unwrap_or_default()
-            ));
+        if self.prof_n[2] % 500 == 0 {
+            self.log_stats();
         }
     }
 

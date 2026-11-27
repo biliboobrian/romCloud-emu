@@ -384,6 +384,20 @@ var<private> zv: u32;
 var<private> ctouch: bool;
 var<private> ztouch: bool;
 var<private> has_z: bool;
+// Pixel lu dans l'arène seulement quand une primitive le couvre (beaucoup de fils n'en ont aucune).
+var<private> loaded: bool;
+var<private> lci: u32;
+var<private> lzi: u32;
+
+fn ld() {
+    if !loaded {
+        loaded = true;
+        col = arena[lci];
+        if has_z {
+            zv = arena[lzi];
+        }
+    }
+}
 
 fn bpp32() -> bool { return par(2u) != 0u; }
 
@@ -580,6 +594,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         if x < xs || x >= xe {
             return;
         }
+        ld();
         let dy = f32(y) / kf - y_top;
         let dx = f32(x) / kf - (xh + dxhdy * dy);
         var z = 0u;
@@ -623,6 +638,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     if x < x0 || x >= x1 || y < y0 || y >= y1 {
         return;
     }
+    ld();
     if kind == 2u {
         // Remplissage.
         if cycle_type(s) == 3u {
@@ -704,24 +720,27 @@ fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg:
     let zoff = par(3u);
     has_z = zoff != NONE;
     let ci = coff + y * stride + x;
-    col = arena[ci];
     ctouch = false;
     ztouch = false;
-    var zi = 0u;
-    if has_z {
-        zi = zoff + y * stride + x;
-        zv = arena[zi];
-    }
+    loaded = false;
+    let zi = zoff + y * stride + x;
+    lci = ci;
+    lzi = zi;
     for (var e = start; e < end; e++) {
         prim(bins[e], i32(x), i32(y), i32(k));
     }
+    // Pixel dessiné : drapeau dans le bit 16 du mot (images de 16 bits : couleur ou profondeur), sans
+    // opération atomique ; images de 32 bits : bits « dessiné » à part.
     if ctouch {
-        arena[ci] = col;
-        mark(ci);
+        if bpp32() {
+            arena[ci] = col;
+            mark(ci);
+        } else {
+            arena[ci] = (col & 0xFFFFu) | 0x10000u;
+        }
     }
     if ztouch {
-        arena[zi] = zv;
-        mark(zi);
+        arena[zi] = (zv & 0xFFFFu) | 0x10000u;
     }
 }
 
@@ -740,6 +759,17 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     let k = par(4u);
     let stride = par(1u);
     let off = par(0u);
+    let tl = off + ny * k * stride + nx * k;
+    if !bpp32() {
+        // 16 bits : drapeau du premier pixel fin (celui dont la valeur est rendue ; un autre pixel fin
+        // dessiné seul laisse celui-ci tel qu'en RDRAM), effacé.
+        let v = arena[tl];
+        if (v & 0x10000u) != 0u {
+            arena[tl] = v & 0xFFFFu;
+        }
+        io[i] = v;
+        return;
+    }
     var hit = false;
     // Les k bits d'une ligne fine testés et effacés d'un coup (atomicAnd rend l'ancienne valeur) : k
     // opérations au lieu de 2k² (elles coûtaient ~10 % du temps à ×4 sur le téléphone).
