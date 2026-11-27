@@ -1,0 +1,32 @@
+[package]
+name = "romcloud-emu-pc"
+version = "0.1.0"
+edition = "2021"
+description = "RomCloud Emu pour PC (Windows) : consoles anciennes, code des jeux recompilé en code x86-64"
+license = "MIT"
+
+[[bin]]
+name = "romcloud-emu"
+path = "src/main.rs"
+
+[dependencies]
+# Moteur de RomCloud Emu (recompilateurs Cranelift, matériel des consoles) : dépôt romcloud-emu, cloné à côté.
+romcloud-emu-core = { path = "../romcloud-emu/core" }
+# Archives .zip (méthode deflate).
+miniz_oxide = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
