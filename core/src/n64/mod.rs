@@ -48,6 +48,11 @@ pub struct N64 {
     /// Blocs oubliés (code réécrit), gardés par clé : repris sans retraduction si le code revient
     /// identique (données voisines écrites, module rechargé).
     retired: HashMap<u32, Vec<(BlockFn, u32, u64)>>,
+    /// Code traduit à garder dans le dossier du jeu (repris d'une partie à l'autre d'après son contenu) :
+    /// VR4300 (clé, longueur, empreinte, code), RSP (adresse, mots lus, code) ; nouveaux depuis l'écriture.
+    code_vr: Vec<(u32, u32, u64, Vec<u8>)>,
+    code_rsp: Vec<(u32, Vec<u32>, Vec<u8>)>,
+    code_unsaved: bool,
     /// Blocs traduits sous le TLB : (adresse virtuelle, physique) → fonction, et l'inverse par clé.
     /// Blocs des adresses traduites par le TLB : (PC, adresse physique | mode FPU, adresse physique du
     /// créneau d'un saut en fin de page ou 0).
@@ -367,6 +372,9 @@ impl N64 {
             page_blocks: HashMap::new(),
             block_info: HashMap::new(),
             retired: HashMap::new(),
+            code_vr: Vec::new(),
+            code_rsp: Vec::new(),
+            code_unsaved: false,
             tlb_blocks: HashMap::new(),
             rsp_by_code: HashMap::new(),
             tlb_keys: HashMap::new(),
@@ -420,6 +428,7 @@ impl N64 {
             // Sans optimisations : blocs courts (registres en mémoire) aussi rapides, traduits bien plus
             // vite (moins d'à-coups quand du code nouveau arrive).
             n.jit = Some(Jit::with_opt(dir, crate::jit::hash(&n.bus.rom), "none")?);
+            n.load_code();
         }
         let h = &mut n.cpu.helpers;
         h[recomp::H_LOAD] = h_load as *const () as usize;
@@ -597,13 +606,15 @@ impl N64 {
                 let built = rsp_recomp::build(&*jit.isa, &code, pc, rsp_recomp::MAX_INSTRUCTIONS);
                 let key = self.next_rsp_key;
                 self.next_rsp_key += 1;
-                let f = match jit.compile_with(key, built.func, false) {
+                let (f, bytes) = match jit.compile_code(key, built.func) {
                     Ok(f) => f,
                     Err(e) => panic!("RSP : bloc {pc:03X} non traduit : {e}"),
                 };
                 self.rsp_blocks.insert((self.imem_hash, pc), f);
                 // Mots lus par le bloc (créneau de retard compris).
                 let words: Vec<u32> = (0..built.instructions as u32 + 1).map(|i| word(&self.bus.imem, pc + 4 * i)).collect();
+                self.code_rsp.push((pc, words.clone(), bytes));
+                self.code_unsaved = true;
                 self.rsp_by_code.entry(pc).or_default().push((words, f));
                 f
             }
@@ -813,7 +824,7 @@ impl N64 {
             k
         };
         let idle = built.idle;
-        let f = match jit.compile_with(key, built.func, false) {
+        let (f, bytes) = match jit.compile_code(key, built.func) {
             Ok(f) => f,
             Err(e) => panic!("VR4300 : bloc {pc:08X} non traduit : {e}"),
         };
@@ -833,6 +844,8 @@ impl N64 {
             if direct && end <= bus::RDRAM_SIZE {
                 let h = crate::jit::hash(&self.bus.rdram[paddr as usize..end]);
                 self.block_info.insert(key, (f, len, h));
+                self.code_vr.push((key, len, h, bytes));
+                self.code_unsaved = true;
             }
             self.mark_code(key, paddr, len);
         }
@@ -846,6 +859,106 @@ impl N64 {
         for line in first..=last {
             self.bus.code_pages[line as usize] = 1;
             self.page_blocks.entry(line).or_default().push(key);
+        }
+    }
+
+    /// Fichier du code traduit, et empreinte de ce qui le produit (sources du recompilateur, version de
+    /// Cranelift) : un fichier fait par un autre moteur est ignoré.
+    fn code_file(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join(format!("n64-code-{}.bin", std::env::consts::ARCH)))
+    }
+
+    fn code_build() -> u64 {
+        let parts: [&str; 7] = [
+            include_str!("recomp.rs"),
+            include_str!("rsp_recomp.rs"),
+            include_str!("vr4300.rs"),
+            include_str!("rsp.rs"),
+            include_str!("mod.rs"),
+            include_str!("../jit/mod.rs"),
+            include_str!("../../Cargo.toml"),
+        ];
+        let mut h = 0u64;
+        for p in parts {
+            h = h.rotate_left(7) ^ crate::jit::hash(p.as_bytes());
+        }
+        h
+    }
+
+    /// Code traduit lors des parties précédentes : rangé avec les blocs retirés (VR4300) et les blocs
+    /// connus par leur contenu (RSP) ; chacun n'est repris que si le code du jeu est le même.
+    fn load_code(&mut self) {
+        let Some(path) = self.code_file() else { return };
+        let Ok(data) = std::fs::read(&path) else { return };
+        let mut at = 0usize;
+        let mut rd = |n: usize| -> Option<&[u8]> {
+            let r = data.get(at..at + n)?;
+            at += n;
+            Some(r)
+        };
+        let u32_ = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        let u64_ = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+        let Some(head) = rd(24) else { return };
+        if u64_(&head[0..8]) != Self::code_build() || u64_(&head[8..16]) != crate::jit::hash(&self.bus.rom) {
+            return;
+        }
+        let (nvr, nrsp) = (u32_(&head[16..20]) as usize, u32_(&head[20..24]) as usize);
+        let jit = self.jit.as_mut().unwrap();
+        let mut vr = Vec::with_capacity(nvr);
+        for _ in 0..nvr {
+            let Some(e) = rd(20) else { return };
+            let (key, len, h, n) = (u32_(&e[0..4]), u32_(&e[4..8]), u64_(&e[8..16]), u32_(&e[16..20]) as usize);
+            let Some(code) = rd(n) else { return };
+            let Ok(f) = jit.place(code) else { return };
+            self.retired.entry(key).or_default().push((f, len, h));
+            vr.push((key, len, h, code.to_vec()));
+        }
+        let mut rsp = Vec::with_capacity(nrsp);
+        for _ in 0..nrsp {
+            let Some(e) = rd(8) else { return };
+            let (pc, nw) = (u32_(&e[0..4]), u32_(&e[4..8]) as usize);
+            let Some(w) = rd(nw * 4) else { return };
+            let words: Vec<u32> = w.chunks_exact(4).map(u32_).collect();
+            let Some(e) = rd(4) else { return };
+            let Some(code) = rd(u32_(e) as usize) else { return };
+            let Ok(f) = jit.place(code) else { return };
+            self.rsp_by_code.entry(pc).or_default().push((words.clone(), f));
+            rsp.push((pc, words, code.to_vec()));
+        }
+        self.code_vr = vr;
+        self.code_rsp = rsp;
+    }
+
+    /// Code traduit écrit dans le dossier du jeu (s'il y en a de nouveau).
+    fn save_code(&mut self) {
+        if !self.code_unsaved {
+            return;
+        }
+        let Some(path) = self.code_file() else { return };
+        let mut out = Vec::new();
+        out.extend_from_slice(&Self::code_build().to_le_bytes());
+        out.extend_from_slice(&crate::jit::hash(&self.bus.rom).to_le_bytes());
+        out.extend_from_slice(&(self.code_vr.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.code_rsp.len() as u32).to_le_bytes());
+        for (key, len, h, code) in &self.code_vr {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        for (pc, words, code) in &self.code_rsp {
+            out.extend_from_slice(&pc.to_le_bytes());
+            out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            self.code_unsaved = false;
         }
     }
 
@@ -1300,6 +1413,7 @@ impl Machine for N64 {
                 }
             }
         }
+        self.save_code();
         // Programmes du processeur graphique compilés pendant la partie : gardés pour la suivante.
         if let Some(g) = &self.gpu {
             if let Some(w) = &self.rdp_worker {

@@ -51,6 +51,9 @@ pub fn make_isa_opt(opt: &str) -> Result<OwnedTargetIsa, String> {
     let opt = std::env::var("JIT_OPT").unwrap_or_else(|_| opt.to_string());
     flags.set("opt_level", &opt).map_err(|e| e.to_string())?;
     flags.set("enable_probestack", "false").map_err(|e| e.to_string())?;
+    if let Ok(ra) = std::env::var("JIT_REGALLOC") {
+        flags.set("regalloc_algorithm", &ra).map_err(|e| e.to_string())?;
+    }
     flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let builder = cranelift_native::builder().map_err(|e| format!("processeur non géré : {e}"))?;
     builder.finish(settings::Flags::new(flags)).map_err(|e| e.to_string())
@@ -130,6 +133,27 @@ impl Jit {
         }
         self.compiled += 1;
         Ok(f)
+    }
+
+    /// Comme `compile_with` (sans le cache générique) ; rend aussi le code, pour un cache propre au
+    /// système (Nintendo 64 : code en mémoire vive, repris d'après son contenu).
+    pub fn compile_code(&mut self, key: u32, func: Function) -> Result<(BlockFn, Vec<u8>), String> {
+        let mut ctx = Context::for_function(func);
+        let code = ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
+        if !code.buffer.relocs().is_empty() {
+            return Err("code avec relocalisations".into());
+        }
+        let bytes = code.code_buffer().to_vec();
+        let f = self.install(key, &bytes)?;
+        self.compiled += 1;
+        Ok((f, bytes))
+    }
+
+    /// Code traduit lors d'une partie précédente placé en mémoire exécutable (sans clé).
+    pub fn place(&mut self, bytes: &[u8]) -> Result<BlockFn, String> {
+        let ptr = self.memory.place(bytes)?;
+        // SAFETY : code produit par Cranelift pour la convention d'appel C de l'appareil.
+        Ok(unsafe { std::mem::transmute::<*const u8, BlockFn>(ptr) })
     }
 
     /// Oublie un bloc (code modifié) ; il sera retraduit à son prochain passage.
