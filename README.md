@@ -1,7 +1,7 @@
 # RomCloud Emu
 
-[![Release](https://img.shields.io/github/v/release/biliboobrian/romcloud-emu?label=Release)](https://github.com/biliboobrian/romcloud-emu/releases/latest)
-[![RomCloud Emu](https://github.com/biliboobrian/romcloud-emu/actions/workflows/release.yml/badge.svg)](https://github.com/biliboobrian/romcloud-emu/actions/workflows/release.yml)
+[![Release](https://img.shields.io/github/v/release/biliboobrian/romCloud-emu?label=Release)](https://github.com/biliboobrian/romCloud-emu/releases/latest)
+[![RomCloud Emu](https://github.com/biliboobrian/romCloud-emu/actions/workflows/release.yml/badge.svg)](https://github.com/biliboobrian/romCloud-emu/actions/workflows/release.yml)
 
 **RomCloud Emu** joue aux jeux des consoles anciennes en **recompilant leur code** pour le processeur de
 l'appareil, au lieu de l'interpréter instruction par instruction. Deux applications, un seul moteur :
