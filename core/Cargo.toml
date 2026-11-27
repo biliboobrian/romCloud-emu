@@ -23,3 +23,7 @@ cranelift-native = "0.137"
 
 [profile.release]
 opt-level = 3
+
+[features]
+# Essais : compte des opérations vectorielles du RSP (profil).
+vu_count = []

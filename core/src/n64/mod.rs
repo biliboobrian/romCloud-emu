@@ -91,6 +91,8 @@ pub struct N64 {
     dbg_no_fast: bool,
     /// Essais : RSP sur l'interpréteur de référence (N64_RSP_INTERP).
     dbg_rsp_interp: bool,
+    /// Essais : chaque bloc du RSP comparé à l'interpréteur (N64_VERIFY_RSP).
+    dbg_verify_rsp: bool,
     dbg_prof: bool,
     t_blocks: std::time::Duration,
     t_rsp_blocks: std::time::Duration,
@@ -352,6 +354,7 @@ impl N64 {
             dbg_task: std::env::var("N64_TRACE_TASK").is_ok(),
             dbg_no_fast: std::env::var("N64_NO_FAST").is_ok(),
             dbg_rsp_interp: std::env::var("N64_RSP_INTERP").is_ok(),
+            dbg_verify_rsp: std::env::var("N64_VERIFY_RSP").is_ok(),
             dbg_prof: std::env::var("N64_PROF").is_ok(),
             t_blocks: Default::default(),
             t_rsp_blocks: Default::default(),
@@ -499,7 +502,7 @@ impl N64 {
         };
         self.rsp_blocks_run += 1;
         self.rsp.dmem_ptr = self.bus.dmem.as_mut_ptr() as usize;
-        if self.verify {
+        if self.verify || self.dbg_verify_rsp {
             return self.run_verified_rsp(f);
         }
         let t0 = if self.dbg_prof { Some(std::time::Instant::now()) } else { None };
@@ -558,7 +561,7 @@ impl N64 {
         if r.vr != j.vr {
             diff.push("vecteurs".into());
         }
-        if r.acc != j.acc || (r.vco_c, r.vco_ne, r.vcc_lo, r.vcc_hi, r.vce) != (j.vco_c, j.vco_ne, j.vcc_lo, j.vcc_hi, j.vce) {
+        if r.acc_hm != j.acc_hm || r.acc_l != j.acc_l || (r.vco_c, r.vco_ne, r.vcc_lo, r.vcc_hi, r.vce) != (j.vco_c, j.vco_ne, j.vcc_lo, j.vcc_hi, j.vce) {
             diff.push("accumulateurs/drapeaux".into());
         }
         if r.pc != j.pc || r.next_pc != j.next_pc {
@@ -569,6 +572,9 @@ impl N64 {
         }
         if !diff.is_empty() {
             self.mismatches += 1;
+            if self.dbg_verify_rsp && self.mismatches <= 30 {
+                eprintln!("RSP bloc {start:03X} ({n} instructions) : {}", diff.join(", "));
+            }
             if self.verify_log.len() < 30 {
                 self.verify_log.push(format!("RSP bloc {start:03X} ({n} instructions) : {}", diff.join(", ")));
             }
@@ -1124,7 +1130,9 @@ VI {:08X?}
                 };
                 let mut hot: Vec<(&u32, &(u64, u64))> = self.prof_hist.iter().collect();
                 hot.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
-                eprintln!("traductions : {} blocs en {:.2} s, {} repris", self.compiled, self.t_compile.as_secs_f64(), self.reused);
+                if self.dbg_prof {
+                    eprintln!("traductions : {} blocs en {:.2} s, {} repris", self.compiled, self.t_compile.as_secs_f64(), self.reused);
+                }
                 for (pc, (n, cy)) in hot.iter().take(20) {
                     eprintln!("bloc {pc:08X} : {n} fois, {cy} cycles");
                 }

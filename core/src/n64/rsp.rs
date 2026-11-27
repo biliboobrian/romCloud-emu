@@ -16,8 +16,10 @@ pub struct Rsp {
     pub delay_slot: u8,
     /// Registres vectoriels : 8 éléments de 16 bits, l'élément 0 en tête (ordre de la mémoire).
     pub vr: [[u16; 8]; 32],
-    /// Accumulateurs de 48 bits (signés, gardés dans 64 bits).
-    pub acc: [i64; 8],
+    /// Accumulateurs de 48 bits, en deux parties par élément (forme commode pour le SIMD) : bits 47-16
+    /// (haut et milieu, signés) et bits 15-0 (bas, 0 à 65535).
+    pub acc_hm: [i32; 8],
+    pub acc_l: [i32; 8],
     /// Drapeaux : bit i = élément i. VCO : retenue (bas), différent (haut) ; VCC : comparaison (bas),
     /// découpe (haut) ; VCE.
     pub vco_c: u8,
@@ -42,7 +44,8 @@ impl Default for Rsp {
             next_pc: 4,
             delay_slot: 0,
             vr: [[0; 8]; 32],
-            acc: [0; 8],
+            acc_hm: [0; 8],
+            acc_l: [0; 8],
             vco_c: 0,
             vco_ne: 0,
             vcc_lo: 0,
@@ -67,6 +70,11 @@ pub mod offsets {
     pub const VR: i32 = offset_of!(Rsp, vr) as i32;
     pub const HELPERS: i32 = offset_of!(Rsp, helpers) as i32;
     pub const DMEM_PTR: i32 = offset_of!(Rsp, dmem_ptr) as i32;
+    pub const ACC_HM: i32 = offset_of!(Rsp, acc_hm) as i32;
+    pub const ACC_L: i32 = offset_of!(Rsp, acc_l) as i32;
+    pub const VCO_C: i32 = offset_of!(Rsp, vco_c) as i32;
+    pub const VCO_NE: i32 = offset_of!(Rsp, vco_ne) as i32;
+    pub const VCC_LO: i32 = offset_of!(Rsp, vcc_lo) as i32;
 }
 
 // --- Tables de l'unité de division (calculées) ---
@@ -204,6 +212,8 @@ const SEL: [[usize; 8]; 16] = {
 /// Runtime du code recompilé : une fonction par opération vectorielle (registres et sélecteur déjà
 /// décodés), spécialisée par le compilateur.
 pub extern "C" fn vu_fn<const F: u32>(r: *mut Rsp, e: u32, vt: u32, vs: u32, vd: u32) -> u32 {
+    #[cfg(feature = "vu_count")]
+    super::VU_OPS[F as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // SAFETY : état du RSP reçu du code recompilé.
     unsafe { (*r).vu_exec(F, e & 15, vt as usize & 31, vs as usize & 31, vd as usize & 31) };
     0
@@ -337,8 +347,8 @@ impl Rsp {
                 macro_rules! run {
                     ($f:expr) => {
                         for i in 0..8 {
-                            let (acc, res) = Self::mul_lane($f, s[i], t[i], self.acc[i], vs);
-                            self.acc[i] = acc;
+                            let (acc, res) = Self::mul_lane($f, s[i], t[i], self.acc(i), vs);
+                            self.set_acc(i, acc);
                             out[i] = res;
                         }
                     };
@@ -410,7 +420,7 @@ impl Rsp {
             }
             29 => {
                 for (i, o) in out.iter_mut().enumerate() {
-                    let a = self.acc[i];
+                    let a = self.acc(i);
                     *o = match e {
                         8 => (a >> 32) as u16,
                         9 => (a >> 16) as u16,
@@ -632,9 +642,21 @@ impl Rsp {
         }
     }
 
+    /// Accumulateur de l'élément `i` (48 bits signés).
+    #[inline]
+    pub fn acc(&self, i: usize) -> i64 {
+        ((self.acc_hm[i] as i64) << 16) | self.acc_l[i] as i64
+    }
+
+    #[inline]
+    fn set_acc(&mut self, i: usize, v: i64) {
+        self.acc_hm[i] = (v >> 16) as i32;
+        self.acc_l[i] = (v & 0xFFFF) as i32;
+    }
+
     #[inline]
     fn set_acc_lo(&mut self, i: usize, v: u16) {
-        self.acc[i] = (self.acc[i] & !0xFFFF) | v as i64;
+        self.acc_l[i] = v as i32;
     }
 
     /// Chargement vectoriel (LWC2) depuis la DMEM. Partagé avec le recompilateur.

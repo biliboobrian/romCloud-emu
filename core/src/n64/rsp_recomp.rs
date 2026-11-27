@@ -8,8 +8,8 @@
 //! Les blocs sont indexés par le contenu de la mémoire de code (empreinte) et l'adresse : chaque microcode
 //! n'est traduit qu'une fois, même quand le jeu les alterne.
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64, I8};
-use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName, Value};
+use cranelift_codegen::ir::types::{I16, I16X8, I32, I32X4, I64, I8, I8X16};
+use cranelift_codegen::ir::{AbiParam, ConstantData, Endianness, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName, Value};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 
@@ -284,6 +284,255 @@ impl Emitter<'_> {
         true
     }
 
+    // --- Unité vectorielle en SIMD ---
+    //
+    // Registres : 8 éléments de 16 bits (I16X8, élément 0 en tête). Accumulateur : bits 47-16 et 15-0
+    // de chaque élément dans deux tableaux de 8 × i32, traités en deux moitiés I32X4 (éléments 0-3 et
+    // 4-7). Mêmes résultats que `Rsp::vu_exec` (vérifiable avec N64_VERIFY_RSP).
+
+    fn vfl() -> MemFlagsData {
+        MemFlagsData::new().with_notrap()
+    }
+    fn load_v(&mut self, reg: u32) -> Value {
+        self.b.ins().load(I16X8, Self::vfl(), self.ctx, o::VR + 16 * reg as i32)
+    }
+    fn store_v(&mut self, reg: u32, v: Value) {
+        self.b.ins().store(Self::vfl(), v, self.ctx, o::VR + 16 * reg as i32);
+    }
+    fn load_pair(&mut self, off: i32) -> [Value; 2] {
+        [self.b.ins().load(I32X4, Self::vfl(), self.ctx, off), self.b.ins().load(I32X4, Self::vfl(), self.ctx, off + 16)]
+    }
+    fn store_pair(&mut self, off: i32, v: [Value; 2]) {
+        self.b.ins().store(Self::vfl(), v[0], self.ctx, off);
+        self.b.ins().store(Self::vfl(), v[1], self.ctx, off + 16);
+    }
+    fn vconst16(&mut self, lanes: [u16; 8]) -> Value {
+        let bytes: Vec<u8> = lanes.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let c = self.b.func.dfg.constants.insert(ConstantData::from(bytes));
+        self.b.ins().vconst(I16X8, c)
+    }
+    fn splat32(&mut self, v: i32) -> Value {
+        let k = self.b.ins().iconst(I32, v as u32 as i64);
+        self.b.ins().splat(I32X4, k)
+    }
+    /// `vt` vu par chaque élément selon le sélecteur `e`.
+    fn sel_t(&mut self, vt: u32, e: u32) -> Value {
+        match e {
+            0 | 1 => self.load_v(vt),
+            8..=15 => {
+                let x = self.b.ins().load(I16, Self::vfl(), self.ctx, o::VR + 16 * vt as i32 + 2 * (e as i32 & 7));
+                self.b.ins().splat(I16X8, x)
+            }
+            _ => {
+                let v = self.b.ins().load(I8X16, Self::vfl(), self.ctx, o::VR + 16 * vt as i32);
+                let mut mask = Vec::with_capacity(16);
+                for i in 0..8usize {
+                    let src = super::rsp::sel(e, i) as u8;
+                    mask.push(2 * src);
+                    mask.push(2 * src + 1);
+                }
+                let imm = self.b.func.dfg.immediates.push(ConstantData::from(mask));
+                let sh = self.b.ins().shuffle(v, v, imm);
+                self.b.ins().bitcast(I16X8, MemFlagsData::new().with_endianness(Endianness::Little), sh)
+            }
+        }
+    }
+    fn widen(&mut self, v: Value, signed: bool) -> [Value; 2] {
+        if signed {
+            [self.b.ins().swiden_low(v), self.b.ins().swiden_high(v)]
+        } else {
+            [self.b.ins().uwiden_low(v), self.b.ins().uwiden_high(v)]
+        }
+    }
+    /// Deux moitiés I32X4 ramenées en I16X8 en gardant les 16 bits bas (sans saturation).
+    fn trunc16(&mut self, v: [Value; 2]) -> Value {
+        let sh = self.k(16);
+        let a = self.b.ins().ishl(v[0], sh);
+        let a = self.b.ins().sshr(a, sh);
+        let b = self.b.ins().ishl(v[1], sh);
+        let b = self.b.ins().sshr(b, sh);
+        self.b.ins().snarrow(a, b)
+    }
+    fn clamp_s(&mut self, hm: [Value; 2]) -> Value {
+        self.b.ins().snarrow(hm[0], hm[1])
+    }
+    fn clamp_u(&mut self, hm: [Value; 2]) -> Value {
+        let lim = self.splat32(0x7FFF);
+        let ff = self.splat32(0xFFFF);
+        let mut h = [hm[0]; 2];
+        for k in 0..2 {
+            let gt = self.b.ins().icmp(IntCC::SignedGreaterThan, hm[k], lim);
+            h[k] = self.b.ins().bitselect(gt, ff, hm[k]);
+        }
+        self.b.ins().unarrow(h[0], h[1])
+    }
+    /// Bas de l'accumulateur, saturé selon le haut (VMADN, VMADL).
+    fn clamp_lo(&mut self, hm: [Value; 2], l: [Value; 2]) -> Value {
+        let lo = self.trunc16(l);
+        let mn = self.splat32(-32768);
+        let mx = self.splat32(32767);
+        let lt = [self.b.ins().icmp(IntCC::SignedLessThan, hm[0], mn), self.b.ins().icmp(IntCC::SignedLessThan, hm[1], mn)];
+        let gt = [self.b.ins().icmp(IntCC::SignedGreaterThan, hm[0], mx), self.b.ins().icmp(IntCC::SignedGreaterThan, hm[1], mx)];
+        let lt16 = self.b.ins().snarrow(lt[0], lt[1]);
+        let gt16 = self.b.ins().snarrow(gt[0], gt[1]);
+        let zero = self.vconst16([0; 8]);
+        let ones = self.vconst16([0xFFFF; 8]);
+        let r = self.b.ins().bitselect(lt16, zero, lo);
+        self.b.ins().bitselect(gt16, ones, r)
+    }
+    /// Masque par élément (-1 ou 0) d'un octet de drapeaux de l'état.
+    fn flag_mask(&mut self, off: i32) -> Value {
+        let f = self.b.ins().uload8(I32, MemFlagsData::trusted(), self.ctx, off);
+        let f16 = self.b.ins().ireduce(I16, f);
+        let v = self.b.ins().splat(I16X8, f16);
+        let bits = self.vconst16([1, 2, 4, 8, 16, 32, 64, 128]);
+        let m = self.b.ins().band(v, bits);
+        let zero = self.vconst16([0; 8]);
+        self.b.ins().icmp(IntCC::NotEqual, m, zero)
+    }
+    fn clear_vco(&mut self) {
+        let z = self.b.ins().iconst(I8, 0);
+        self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, o::VCO_C);
+        self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, o::VCO_NE);
+    }
+    fn set_acc_l16(&mut self, r: Value) {
+        let l = self.widen(r, false);
+        self.store_pair(o::ACC_L, l);
+    }
+
+    /// Opération vectorielle traduite en SIMD ; faux si elle passe par le runtime.
+    fn vu_inline(&mut self, op: u32) -> bool {
+        let f = op & 63;
+        if !matches!(f, 0 | 1 | 4..=9 | 12..=17 | 39..=45) {
+            return false;
+        }
+        let e = (op >> 21) & 15;
+        let vt = (op >> 16) & 31;
+        let vs = (op >> 11) & 31;
+        let vd = (op >> 6) & 31;
+        let s = self.load_v(vs);
+        let t = self.sel_t(vt, e);
+        let out = match f {
+            40..=45 => {
+                let r = match f {
+                    40 => self.b.ins().band(s, t),
+                    41 => {
+                        let x = self.b.ins().band(s, t);
+                        self.b.ins().bnot(x)
+                    }
+                    42 => self.b.ins().bor(s, t),
+                    43 => {
+                        let x = self.b.ins().bor(s, t);
+                        self.b.ins().bnot(x)
+                    }
+                    44 => self.b.ins().bxor(s, t),
+                    _ => {
+                        let x = self.b.ins().bxor(s, t);
+                        self.b.ins().bnot(x)
+                    }
+                };
+                self.set_acc_l16(r);
+                r
+            }
+            39 => {
+                let m = self.flag_mask(o::VCC_LO);
+                let r = self.b.ins().bitselect(m, s, t);
+                self.set_acc_l16(r);
+                self.clear_vco();
+                r
+            }
+            16 | 17 => {
+                let c = self.flag_mask(o::VCO_C);
+                let sw = self.widen(s, true);
+                let tw = self.widen(t, true);
+                let cw = self.widen(c, true);
+                let mut r = [sw[0]; 2];
+                for k in 0..2 {
+                    // c vaut -1 quand la retenue est posée.
+                    r[k] = if f == 16 {
+                        let x = self.b.ins().iadd(sw[k], tw[k]);
+                        self.b.ins().isub(x, cw[k])
+                    } else {
+                        let x = self.b.ins().isub(sw[k], tw[k]);
+                        self.b.ins().iadd(x, cw[k])
+                    };
+                }
+                let ff = self.splat32(0xFFFF);
+                let l = [self.b.ins().band(r[0], ff), self.b.ins().band(r[1], ff)];
+                self.store_pair(o::ACC_L, l);
+                self.clear_vco();
+                self.b.ins().snarrow(r[0], r[1])
+            }
+            _ => {
+                // Multiplications : produit de 32 bits par élément.
+                let (s_signed, t_signed) = match f {
+                    4 | 12 => (false, false),
+                    5 | 13 => (true, false),
+                    6 | 14 => (false, true),
+                    _ => (true, true),
+                };
+                let sw = self.widen(s, s_signed);
+                let tw = self.widen(t, t_signed);
+                let p = [self.b.ins().imul(sw[0], tw[0]), self.b.ins().imul(sw[1], tw[1])];
+                let ff = self.splat32(0xFFFF);
+                let k16 = self.k(16);
+                let k15 = self.k(15);
+                let k1 = self.k(1);
+                let accumulate = matches!(f, 8 | 9 | 12..=15);
+                let (hm0, l0) = if accumulate { (self.load_pair(o::ACC_HM), self.load_pair(o::ACC_L)) } else { ([p[0]; 2], [p[0]; 2]) };
+                let mut hm = [p[0]; 2];
+                let mut l = [p[0]; 2];
+                for k in 0..2 {
+                    let pk = p[k];
+                    let (h, lo) = match f {
+                        0 | 1 => {
+                            let r = self.splat32(16384);
+                            let x = self.b.ins().iadd(pk, r);
+                            let h = self.b.ins().sshr(x, k15);
+                            let d = self.b.ins().ishl(pk, k1);
+                            let r8 = self.splat32(0x8000);
+                            let d = self.b.ins().iadd(d, r8);
+                            (h, self.b.ins().band(d, ff))
+                        }
+                        4 => (self.splat32(0), self.b.ins().ushr(pk, k16)),
+                        5 | 6 => (self.b.ins().sshr(pk, k16), self.b.ins().band(pk, ff)),
+                        7 => (pk, self.splat32(0)),
+                        15 => (self.b.ins().iadd(hm0[k], pk), l0[k]),
+                        _ => {
+                            // Somme sur 48 bits : (haut ajouté, bas ajouté) puis retenue du bas.
+                            let (add_h, add_l) = match f {
+                                8 | 9 => {
+                                    let d = self.b.ins().ishl(pk, k1);
+                                    (self.b.ins().sshr(pk, k15), self.b.ins().band(d, ff))
+                                }
+                                12 => (self.splat32(0), self.b.ins().ushr(pk, k16)),
+                                _ => (self.b.ins().sshr(pk, k16), self.b.ins().band(pk, ff)),
+                            };
+                            let lsum = self.b.ins().iadd(l0[k], add_l);
+                            let carry = self.b.ins().ushr(lsum, k16);
+                            let h = self.b.ins().iadd(hm0[k], add_h);
+                            let h = self.b.ins().iadd(h, carry);
+                            (h, self.b.ins().band(lsum, ff))
+                        }
+                    };
+                    hm[k] = h;
+                    l[k] = lo;
+                }
+                self.store_pair(o::ACC_HM, hm);
+                self.store_pair(o::ACC_L, l);
+                match f {
+                    0 | 7 | 8 | 13 | 15 => self.clamp_s(hm),
+                    1 | 9 => self.clamp_u(hm),
+                    4 | 6 => self.trunc16(l),
+                    5 => self.trunc16(hm),
+                    _ => self.clamp_lo(hm, l),
+                }
+            }
+        };
+        self.store_v(vd, out);
+        true
+    }
+
     fn exit_dyn(&mut self, target: Value, count: u32) {
         let m = self.k(0xFFC);
         let t = self.b.ins().band(target, m);
@@ -415,7 +664,9 @@ impl Emitter<'_> {
                 _ => {}
             },
             18 => {
-                if op & (1 << 25) != 0 {
+                if op & (1 << 25) != 0 && self.vu_inline(op) {
+                    // Opération vectorielle traduite en SIMD.
+                } else if op & (1 << 25) != 0 {
                     // Opération vectorielle : fonction dédiée, champs décodés ici.
                     let a = [(op >> 21) & 15, (op >> 16) & 31, (op >> 11) & 31, (op >> 6) & 31].map(|v| self.k(v));
                     let s = self.sig4;
