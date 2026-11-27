@@ -101,6 +101,13 @@ fn tb(a: u32) -> u32 {
     return (w >> ((3u - (a2 & 3u)) * 8u)) & 0xFFu;
 }
 
+// Demi-mot de la TMEM à une adresse paire (ses deux octets sont dans le même mot : une seule lecture).
+fn th(a: u32) -> u32 {
+    let a2 = a & 0xFFEu;
+    let w = tmems[snap * 1024u + (a2 >> 2u)];
+    return (w >> ((2u - (a2 & 2u)) * 8u)) & 0xFFFFu;
+}
+
 fn from5551(c: u32) -> vec4<i32> {
     let r = (c >> 11u) & 31u;
     let g = (c >> 6u) & 31u;
@@ -115,7 +122,7 @@ fn to5551(c: vec4<i32>) -> u32 {
 
 fn tlut_color(s: u32, idx: u32) -> vec4<i32> {
     let a = (0x800u + idx * 8u) & 0xFFFu;
-    let c = (tb(a) << 8u) | tb(a + 1u);
+    let c = th(a);
     if ((mhi(s) >> 14u) & 1u) != 0u {
         let i = i32(c >> 8u);
         return vec4<i32>(i, i, i, i32(c & 0xFFu));
@@ -139,12 +146,13 @@ fn texel(s: u32, kind: u32, base: u32, line: u32, pal: u32, x: u32, t: u32) -> v
     let row = base + t * line;
     switch kind {
         case 0u: {
-            let o = x * 2u;
-            return from5551((tb(row + (o ^ sw)) << 8u) | tb(row + ((o + 1u) ^ sw)));
+            return from5551(th(row + ((x * 2u) ^ sw)));
         }
         case 1u: {
             let a = (row + ((x * 2u) ^ sw)) & 0x7FFu;
-            return vec4<i32>(i32(tb(a)), i32(tb(a + 1u)), i32(tb(a | 0x800u)), i32(tb((a | 0x800u) + 1u)));
+            let rg = th(a);
+            let ba = th(a | 0x800u);
+            return vec4<i32>(i32(rg >> 8u), i32(rg & 0xFFu), i32(ba >> 8u), i32(ba & 0xFFu));
         }
         case 2u: {
             let b = tb(row + ((x / 2u) ^ sw));
@@ -166,8 +174,7 @@ fn texel(s: u32, kind: u32, base: u32, line: u32, pal: u32, x: u32, t: u32) -> v
             return vec4<i32>(i, i, i, i32((b & 15u) * 17u));
         }
         case 6u: {
-            let o = x * 2u;
-            let c = (tb(row + (o ^ sw)) << 8u) | tb(row + ((o + 1u) ^ sw));
+            let c = th(row + ((x * 2u) ^ sw));
             let i = i32(c >> 8u);
             return vec4<i32>(i, i, i, i32(c & 0xFFu));
         }
