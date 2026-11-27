@@ -61,7 +61,7 @@ pub struct N64 {
     rsp_by_code: HashMap<u32, Vec<(Vec<u32>, BlockFn)>>,
     tlb_keys: HashMap<u32, (u32, u32, u32)>,
     /// Cache direct des blocs des segments directs : (PC, mode FR, fonction) par adresse.
-    fast_blocks: Vec<(u64, bool, usize)>,
+    fast_blocks: Vec<(u32, bool, usize)>,
     /// Cache direct des blocs du RSP pour le microcode courant : fonction par adresse (0 : vide).
     fast_rsp: Vec<usize>,
     /// Blocs qui sont des boucles d'attente (adresse de la fonction).
@@ -379,7 +379,7 @@ impl N64 {
             rsp_by_code: HashMap::new(),
             tlb_keys: HashMap::new(),
             idle_blocks: std::collections::HashSet::new(),
-            fast_blocks: vec![(u64::MAX, false, 0); 1 << 14],
+            fast_blocks: vec![(1, false, 0); 1 << 14],
             fast_rsp: vec![0; 1024],
             next_tlb_key: 0x6000_0000,
             rsp_blocks: HashMap::new(),
@@ -737,13 +737,14 @@ impl N64 {
         let fr_now = self.cpu.cop0[12] & (1 << 26) != 0;
         let slot = ((self.cpu.pc >> 2) as usize) & (self.fast_blocks.len() - 1);
         let (cpc, cfr, cf) = self.fast_blocks[slot];
-        if cpc == self.cpu.pc && cfr == fr_now {
+        // PC de KSEG0/1 (seuls gardés ici) : 32 bits étendus, comparés sur 32 bits ; 1 : case vide.
+        if cpc as i32 as i64 as u64 == self.cpu.pc && cfr == fr_now {
             // SAFETY : fonction d'un bloc traduit encore valide (le cache est vidé avec les blocs).
             return Some(unsafe { std::mem::transmute::<usize, BlockFn>(cf) });
         }
         let f = self.block_slow()?;
         if matches!((self.cpu.pc as u32) >> 29, 4 | 5) {
-            self.fast_blocks[slot] = (self.cpu.pc, fr_now, f as usize);
+            self.fast_blocks[slot] = (self.cpu.pc as u32, fr_now, f as usize);
         }
         Some(f)
     }
@@ -971,10 +972,13 @@ impl N64 {
         if self.bus.dirty_pages.is_empty() {
             return;
         }
-        self.fast_blocks.fill((u64::MAX, false, 0));
+        let mask = self.fast_blocks.len() - 1;
         for page in self.bus.dirty_pages.drain(..) {
             if let Some(keys) = self.page_blocks.remove(&page) {
                 for k in keys {
+                    // Case du bloc dans la table rapide (KSEG0/1 : mêmes bits bas que l'adresse physique)
+                    // vidée ; seule elle peut le désigner (vider toute la table coûtait ~3 %).
+                    self.fast_blocks[((k & 0x3FFF_FFFF) as usize >> 2) & mask] = (1, false, 0);
                     jit.remove(k);
                     if let Some(info) = self.block_info.remove(&k) {
                         let list = self.retired.entry(k).or_default();
