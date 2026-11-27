@@ -574,39 +574,39 @@ impl Emitter<'_> {
 
     /// Condition d'accès direct : segment direct, dans les 8 Mo, aligné, accès directs actifs ; rend
     /// (condition, adresse physique).
-    fn direct_cond(&mut self, va: Value, size: u32) -> (Value, Value) {
+    fn direct_cond(&mut self, va: Value, size: u32) -> (Value, Value, Value) {
+        // y = (va − 0x8000_0000) sans le bit 29 (KSEG1), bits d'alignement manquant reportés en bits
+        // 29-31 : y ≤ 8 Mo − taille ⇔ KSEG0/1, dans la RDRAM et aligné ; y est alors l'adresse physique.
         let base = self.k32(0x8000_0000);
-        let seg = self.b.ins().isub(va, base);
-        let lim = self.k32(0x4000_0000);
-        let in_seg = self.b.ins().icmp(IntCC::UnsignedLessThan, seg, lim);
-        let pm = self.k32(0x1FFF_FFFF);
-        let phys = self.b.ins().band(va, pm);
+        let x = self.b.ins().isub(va, base);
+        let km = self.k32(0xDFFF_FFFF);
+        let mut y = self.b.ins().band(x, km);
+        if size > 1 {
+            let am = self.k32(size - 1);
+            let mis = self.b.ins().band(va, am);
+            let s29 = self.k32(29);
+            let mis = self.b.ins().ishl(mis, s29);
+            y = self.b.ins().bor(y, mis);
+        }
         let maxp = self.k32(0x0080_0000 - size);
-        let in_ram = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, phys, maxp);
-        let am = self.k32(size - 1);
-        let mis = self.b.ins().band(va, am);
-        let z = self.k32(0);
-        let aligned = self.b.ins().icmp(IntCC::Equal, mis, z);
+        let in_ram = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, y, maxp);
         let ptr = self.load_at(o::RDRAM_PTR);
         let z64 = self.k64(0);
         let on = self.b.ins().icmp(IntCC::NotEqual, ptr, z64);
-        let c = self.b.ins().band(in_seg, in_ram);
-        let c = self.b.ins().band(c, aligned);
-        let c = self.b.ins().band(c, on);
-        (c, phys)
+        let c = self.b.ins().band(in_ram, on);
+        (c, y, ptr)
     }
 
     /// Chargement aligné (genre de `Vr4300::load`) : valeur sur 64 bits.
     fn mem_load(&mut self, va: Value, kind: u32, pc: u64, delay: bool, count: u32) -> Value {
         let size = [1, 1, 2, 2, 4, 4, 8][kind as usize];
-        let (ok, phys) = self.direct_cond(va, size);
+        let (ok, phys, ptr) = self.direct_cond(va, size);
         let fast = self.b.create_block();
         let slow = self.b.create_block();
         let done = self.b.create_block();
         self.b.append_block_param(done, I64);
         self.b.ins().brif(ok, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
-        let ptr = self.load_at(o::RDRAM_PTR);
         let p64 = self.b.ins().uextend(I64, phys);
         let p = self.b.ins().iadd(ptr, p64);
         let fl = MemFlagsData::trusted();
@@ -651,7 +651,7 @@ impl Emitter<'_> {
     /// Rangement aligné (genre de `Vr4300::store`) : direct si la page ne porte pas de code traduit.
     fn mem_store(&mut self, va: Value, v: Value, kind: u32, pc: u64, delay: bool, count: u32) {
         let size = [1, 2, 4, 8][kind as usize];
-        let (ok, phys) = self.direct_cond(va, size);
+        let (ok, phys, ptr) = self.direct_cond(va, size);
         let check = self.b.create_block();
         let fast = self.b.create_block();
         let slow = self.b.create_block();
@@ -667,7 +667,6 @@ impl Emitter<'_> {
         let flag = self.b.ins().uload8(I32, MemFlagsData::trusted(), pp, 0);
         self.b.ins().brif(flag, slow, &[], fast, &[]);
         self.b.switch_to_block(fast);
-        let ptr = self.load_at(o::RDRAM_PTR);
         let p64 = self.b.ins().uextend(I64, phys);
         let p = self.b.ins().iadd(ptr, p64);
         let fl = MemFlagsData::trusted();
