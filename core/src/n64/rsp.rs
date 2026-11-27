@@ -101,10 +101,19 @@ fn div_tables() -> &'static DivTables {
             // Indice : bit 8 = parité du décalage de normalisation, bits 7-0 = mantisse (bits 30-23).
             // Décalage pair : 1/√(2M) ; impair : 1/√M (M = 1 + mantisse/256).
             let a: u64 = if i < 256 { 512 + 2 * i } else { i };
-            let mut b: u64 = 1 << 17;
-            while a * (b + 1) * (b + 1) < (1u64 << 44) {
-                b += 1;
+            // Plus petit b ≥ 2^17 tel que a (b + 1)² ≥ 2^44 (recherche par dichotomie : la recherche pas à
+            // pas faisait ~10^8 tours au démarrage).
+            let ok = |b: u64| a * (b + 1) * (b + 1) >= (1u64 << 44);
+            let (mut lo, mut hi) = (1u64 << 17, 1u64 << 20);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if ok(mid) {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
             }
+            let b = lo;
             rsq[i as usize] = (b >> 1).min(0x1FFFF) as u16;
         }
         DivTables { rcp, rsq }

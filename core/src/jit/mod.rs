@@ -242,3 +242,19 @@ pub fn hash(data: &[u8]) -> u64 {
     }
     h
 }
+
+/// Empreinte plus rapide (mots de 8 octets : 8 fois moins de multiplications dépendantes) pour le contenu
+/// du code vérifié pendant le jeu (Nintendo 64) ; `hash` reste celle des caches existants.
+pub fn hash_fast(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF29CE484222325;
+    let mut it = data.chunks_exact(8);
+    for c in &mut it {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h = (h ^ w).wrapping_mul(0x9E3779B97F4A7C15);
+        h ^= h >> 29;
+    }
+    for &b in it.remainder() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001B3);
+    }
+    h ^ data.len() as u64
+}

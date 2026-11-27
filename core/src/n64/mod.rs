@@ -560,7 +560,7 @@ impl N64 {
     fn exec_rsp_block(&mut self) -> u32 {
         if self.bus.imem_dirty {
             self.bus.imem_dirty = false;
-            self.imem_hash = crate::jit::hash(&self.bus.imem);
+            self.imem_hash = crate::jit::hash_fast(&self.bus.imem);
             self.fast_rsp.fill(0);
         }
         let pc = self.rsp.pc & 0xFFC;
@@ -808,7 +808,7 @@ impl N64 {
             if let Some(list) = self.retired.get(&(paddr | mode_bit)) {
                 for &(f, len, h) in list {
                     let end = paddr as usize + len as usize;
-                    if end <= bus::RDRAM_SIZE && crate::jit::hash(&self.bus.rdram[paddr as usize..end]) == h {
+                    if end <= bus::RDRAM_SIZE && crate::jit::hash_fast(&self.bus.rdram[paddr as usize..end]) == h {
                         let key = paddr | mode_bit;
                         jit.insert(key, f);
                         self.block_info.insert(key, (f, len, h));
@@ -887,7 +887,7 @@ impl N64 {
         if (paddr as usize) < bus::RDRAM_SIZE {
             let end = paddr as usize + len as usize;
             if direct && end <= bus::RDRAM_SIZE {
-                let h = crate::jit::hash(&self.bus.rdram[paddr as usize..end]);
+                let h = crate::jit::hash_fast(&self.bus.rdram[paddr as usize..end]);
                 self.block_info.insert(key, (f, len, h));
                 self.code_vr.push((key, len, h, bytes));
                 self.code_unsaved = true;
@@ -906,7 +906,7 @@ impl N64 {
             return None;
         }
         let sw = if slot_paddr != 0 { bus.code_word(slot_paddr) } else { 0 };
-        Some((crate::jit::hash(&bus.rdram[paddr as usize..end]), sw))
+        Some((crate::jit::hash_fast(&bus.rdram[paddr as usize..end]), sw))
     }
 
     /// Lignes de RDRAM couvertes par un bloc : marquées (une écriture les signale) et reliées au bloc.
@@ -1049,7 +1049,17 @@ impl N64 {
     }
 
     /// Blocs des pages de RDRAM réécrites oubliés.
+    /// Blocs des pages de code écrites oubliés (test rapide en ligne : presque toujours rien à faire).
+    #[inline(always)]
     fn forget_dirty_pages(&mut self) {
+        if !self.bus.dirty_pages.is_empty() {
+            self.forget_dirty_pages_slow();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget_dirty_pages_slow(&mut self) {
         let Some(jit) = self.jit.as_mut() else {
             self.bus.dirty_pages.clear();
             return;
@@ -1107,7 +1117,7 @@ impl N64 {
             // Essais : pas de saut d'horloge, la boucle compte pour ses deux instructions.
             return 2;
         }
-        self.forget_dirty_pages();
+        // Pages écrites par ce bloc : oubliées avant le bloc suivant (appel en tête de exec_block).
         n
     }
 
