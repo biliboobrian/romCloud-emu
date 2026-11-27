@@ -211,6 +211,9 @@ pub const FILTERS_3D: &[&str] = &[
     "Plus proche voisin ×6 + bilinéaire",
 ];
 
+/// Où se fait le dessin de la 3D.
+pub const RENDERERS: &[&str] = &["Processeur (logiciel)", "Processeur graphique (Vulkan ou DirectX 12)"];
+
 /// Résolutions internes (images en 3D) : facteurs et noms.
 pub const SCALES: &[(u32, &str)] = &[
     (1, "×1 (résolution de la console)"),
