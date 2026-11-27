@@ -71,7 +71,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u64) -> u32, start: u64, limit: 
     let sig_load = mk(&mut b, &[I64, I32, I32], I64);
     let sig_store = mk(&mut b, &[I64, I32, I64, I32], I32);
     let sig_op = mk(&mut b, &[I64, I32], I32);
-    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr, rc: [None; 32] };
+    let mut e = Emitter { b, ctx, sig_load, sig_store, sig_op, fr, rc: [None; 32], fc: Vec::new(), fpu_ok: false };
     let zero8 = e.b.ins().iconst(I8, 0);
     e.b.ins().store(MemFlagsData::trusted(), zero8, ctx, o::FAULT);
 
@@ -173,6 +173,10 @@ struct Emitter<'a> {
     /// Registres généraux gardés pendant le bloc (valeur, changée) : écrits dans l'état à chaque sortie
     /// (exceptions comprises : état exact) et avant une routine du runtime qui les lit ou les change.
     rc: [Option<(Value, bool)>; 32],
+    /// Registres de la FPU gardés (position dans l'état, type, valeur, changé) : mêmes règles.
+    fc: Vec<(i32, Type, Value, bool)>,
+    /// FPU déjà reconnue utilisable dans ce bloc (Status ne change que par le runtime).
+    fpu_ok: bool,
 }
 
 impl Emitter<'_> {
@@ -209,6 +213,50 @@ impl Emitter<'_> {
                 }
             }
         }
+        for i in 0..self.fc.len() {
+            let (off, _, v, dirty) = self.fc[i];
+            if dirty {
+                self.b.ins().store(MemFlagsData::trusted(), v, self.ctx, off);
+                if mark {
+                    self.fc[i].3 = false;
+                }
+            }
+        }
+    }
+    fn tsize(t: Type) -> i32 {
+        t.bytes() as i32
+    }
+    /// Registres de la FPU gardés qui recouvrent [off, off + n) : les changés écrits (sauf `covered` :
+    /// entièrement remplacés par une écriture), puis oubliés.
+    fn fpr_drop_overlap(&mut self, off: i32, n: i32, covered: bool) {
+        let mut i = 0;
+        while i < self.fc.len() {
+            let (o2, t2, v2, d2) = self.fc[i];
+            let n2 = Self::tsize(t2);
+            if o2 < off + n && off < o2 + n2 {
+                let inside = o2 >= off && o2 + n2 <= off + n;
+                if d2 && !(covered && inside) {
+                    self.b.ins().store(MemFlagsData::trusted(), v2, self.ctx, o2);
+                }
+                self.fc.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    fn fload(&mut self, off: i32, ty: Type) -> Value {
+        if let Some(e) = self.fc.iter().find(|e| e.0 == off && e.1 == ty) {
+            return e.2;
+        }
+        self.fpr_drop_overlap(off, Self::tsize(ty), false);
+        let v = self.b.ins().load(ty, MemFlagsData::trusted(), self.ctx, off);
+        self.fc.push((off, ty, v, false));
+        v
+    }
+    fn fstore(&mut self, off: i32, v: Value) {
+        let ty = self.b.func.dfg.value_type(v);
+        self.fpr_drop_overlap(off, Self::tsize(ty), true);
+        self.fc.push((off, ty, v, true));
     }
     fn load_at(&mut self, off: i32) -> Value {
         self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, off)
@@ -293,6 +341,8 @@ impl Emitter<'_> {
         self.flush(true);
         let r = self.call(s, H_RUNTIME, &[ctx, opv]);
         self.rc = [None; 32];
+        self.fc.clear();
+        self.fpu_ok = false;
         let one = self.k32(1);
         let f = self.b.ins().band(r, one);
         self.exit_if(f, count);
@@ -558,22 +608,22 @@ impl Emitter<'_> {
                         let v = self.mem_load(va, 5, pc, delay, count);
                         let v32 = self.lo32(v);
                         let off = self.single_off(rt);
-                        self.b.ins().store(MemFlagsData::trusted(), v32, self.ctx, off);
+                        self.fstore(off, v32);
                     }
                     53 => {
                         let v = self.mem_load(va, 6, pc, delay, count);
                         let off = self.double_off(rt);
-                        self.store_at(off, v);
+                        self.fstore(off, v);
                     }
                     57 => {
                         let off = self.single_off(rt);
-                        let v32 = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, off);
+                        let v32 = self.fload(off, I32);
                         let v = self.b.ins().uextend(I64, v32);
                         self.mem_store(va, v, 2, pc, delay, count);
                     }
                     _ => {
                         let off = self.double_off(rt);
-                        let v = self.load_at(off);
+                        let v = self.fload(off, I64);
                         self.mem_store(va, v, 3, pc, delay, count);
                     }
                 }
@@ -759,6 +809,10 @@ impl Emitter<'_> {
     /// FPU non utilisable (Status.CU1 à 0) : l'instruction passe par le runtime, qui lève l'exception
     /// (le système l'utilise pour changer de contexte).
     fn fpu_usable_check(&mut self, op: u32, pc: u64, delay: bool, count: u32) {
+        if self.fpu_ok {
+            return;
+        }
+        self.fpu_ok = true;
         let st = self.load_at(o::COP0 + 8 * 12);
         let bit = self.k64(1 << 29);
         let u = self.b.ins().band(st, bit);
@@ -795,35 +849,35 @@ impl Emitter<'_> {
         match fmt {
             0 => {
                 let off = self.single_off(fs);
-                let v = self.b.ins().load(I32, fl, self.ctx, off);
+                let v = self.fload(off, I32);
                 let v = self.sext32(v);
                 self.set_gpr(ft, v);
             }
             1 => {
                 let off = self.double_off(fs);
-                let v = self.load_at(off);
+                let v = self.fload(off, I64);
                 self.set_gpr(ft, v);
             }
             4 => {
                 let v = self.gpr(ft);
                 let v = self.lo32(v);
                 let off = self.single_off(fs);
-                self.b.ins().store(fl, v, self.ctx, off);
+                self.fstore(off, v);
             }
             5 => {
                 let v = self.gpr(ft);
                 let off = self.double_off(fs);
-                self.store_at(off, v);
+                self.fstore(off, v);
             }
             16 | 17 => {
                 let single = fmt == 16;
                 let (ty, offs) = if single { (F32, [self.single_off(fs), self.single_off(ft), self.single_off(fd)]) } else { (F64, [self.double_off(fs), self.double_off(ft), self.double_off(fd)]) };
-                let a = self.b.ins().load(ty, fl, self.ctx, offs[0]);
+                let a = self.fload(offs[0], ty);
                 match func {
                     0..=7 => {
                         let r = match func {
                             0..=3 => {
-                                let b = self.b.ins().load(ty, fl, self.ctx, offs[1]);
+                                let b = self.fload(offs[1], ty);
                                 match func {
                                     0 => self.b.ins().fadd(a, b),
                                     1 => self.b.ins().fsub(a, b),
@@ -836,7 +890,7 @@ impl Emitter<'_> {
                             6 => a,
                             _ => self.b.ins().fneg(a),
                         };
-                        self.b.ins().store(fl, r, self.ctx, offs[2]);
+                        self.fstore(offs[2], r);
                     }
                     13 => {
                         // TRUNC.W : vers zéro, saturé comme l'interpréteur (i64 puis 32 bits).
@@ -844,23 +898,23 @@ impl Emitter<'_> {
                         let i = self.b.ins().fcvt_to_sint_sat(I64, d);
                         let w = self.lo32(i);
                         let off = self.single_off(fd);
-                        self.b.ins().store(fl, w, self.ctx, off);
+                        self.fstore(off, w);
                     }
                     32 => {
                         // CVT.S (depuis D ; depuis S : copie arrondie à la simple précision).
                         let r = if single { a } else { self.b.ins().fdemote(F32, a) };
                         let off = self.single_off(fd);
-                        self.b.ins().store(fl, r, self.ctx, off);
+                        self.fstore(off, r);
                     }
                     33 => {
                         let r = if single { self.b.ins().fpromote(F64, a) } else { a };
                         let off = self.double_off(fd);
-                        self.b.ins().store(fl, r, self.ctx, off);
+                        self.fstore(off, r);
                     }
                     _ => {
                         // C.cond : moins, égal, non ordonné selon les bits de la condition.
                         use cranelift_codegen::ir::condcodes::FloatCC;
-                        let b = self.b.ins().load(ty, fl, self.ctx, offs[1]);
+                        let b = self.fload(offs[1], ty);
                         let cond = func & 15;
                         let mut c = self.b.ins().iconst(I8, 0);
                         if cond & 4 != 0 {
@@ -889,17 +943,17 @@ impl Emitter<'_> {
             _ => {
                 // CVT.S.W, CVT.D.W
                 let off = self.single_off(fs);
-                let w = self.b.ins().load(I32, fl, self.ctx, off);
+                let w = self.fload(off, I32);
                 if func == 32 {
                     // Comme l'interpréteur : entier → double → simple.
                     let d = self.b.ins().fcvt_from_sint(F64, w);
                     let r = self.b.ins().fdemote(F32, d);
                     let off = self.single_off(fd);
-                    self.b.ins().store(fl, r, self.ctx, off);
+                    self.fstore(off, r);
                 } else {
                     let r = self.b.ins().fcvt_from_sint(F64, w);
                     let off = self.double_off(fd);
-                    self.b.ins().store(fl, r, self.ctx, off);
+                    self.fstore(off, r);
                 }
             }
         }
@@ -1000,12 +1054,12 @@ impl Emitter<'_> {
                 let no = self.b.create_block();
                 self.b.ins().brif(c, yes, &[], no, &[]);
                 self.b.switch_to_block(yes);
-                let saved = self.rc;
+                let saved = (self.rc, self.fc.clone(), self.fpu_ok);
                 if let Flow::Next | Flow::EndAfter = self.instr(slot, pc + 4, true, slot_count) {
                     go(self, &target);
                 }
                 // Chemin non pris : registres gardés tels qu'avant le créneau.
-                self.rc = saved;
+                (self.rc, self.fc, self.fpu_ok) = saved;
                 self.b.switch_to_block(no);
                 self.exit_const(after, count);
             }
