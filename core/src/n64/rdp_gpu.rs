@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 
 /// Mots d'une primitive et d'un état (voir le nuanceur).
-pub const PW: usize = 48;
+pub const PW: usize = 52;
 pub const SW: usize = 180;
 const TILE: u32 = 8;
 const NONE: u32 = 0xFFFF_FFFF;
@@ -678,6 +678,20 @@ impl GpuRdp {
             self.t_compile += tc.elapsed();
             // Tampons gardés d'un envoi à l'autre (agrandis au besoin) : en créer à chaque envoi coûtait
             // cher sur le téléphone.
+            // Rectangle de chaque primitive en pixels fins (mots 48 à 51) : découpe exacte (comme le
+            // nuanceur la calculait, état lu à chaque pixel) ∩ largeur de l'image ∩ rectangle englobant.
+            let ki = k as i32;
+            for i in 0..n {
+                let si = self.prims[i * PW + 2] as usize;
+                let st = &self.states[si * SW..(si + 1) * SW];
+                let (xh, yh, xl, yl) = (st[40] as i32, st[41] as i32, st[42] as i32, st[43] as i32);
+                let b = self.boxes[i];
+                let x0 = ((xh * ki) >> 2).max(b.0 * ki);
+                let y0 = ((yh * ki) >> 2).max(b.1 * ki);
+                let x1 = ((xl * ki) >> 2).min(st[38] as i32 * ki).min(b.2 * ki);
+                let y1 = ((yl * ki) >> 2).min(b.3 * ki);
+                self.prims[i * PW + 48..i * PW + 52].copy_from_slice(&[x0 as u32, y0 as u32, x1 as u32, y1 as u32]);
+            }
             let prims = std::mem::take(&mut self.prims);
             let states = std::mem::take(&mut self.states);
             let tmems = std::mem::take(&mut self.tmems);

@@ -6,7 +6,7 @@
 // octets grand-boutistes), listes des tuiles, et l'arène des images (une valeur au format de la console
 // par pixel) avec un bit « dessiné » par pixel.
 
-const PW: u32 = 48u;
+const PW: u32 = 52u;
 const SW: u32 = 180u;
 const TILE_BASE: u32 = 44u;
 const NONE: u32 = 0xFFFFFFFFu;
@@ -507,14 +507,6 @@ fn tex_use(s: u32) -> vec2<bool> {
     return vec2<bool>(t0, t1);
 }
 
-fn in_scissor(s: u32, x: i32, y: i32, k: i32) -> bool {
-    let xh = si(s, 40u);
-    let yh = si(s, 41u);
-    let xl = si(s, 42u);
-    let yl = si(s, 43u);
-    return x >= ((xh * k) >> 2u) && x < ((xl * k) >> 2u) && y >= ((yh * k) >> 2u) && y < ((yl * k) >> 2u) && u32(x) < su(s, 38u) * u32(k);
-}
-
 // Attribut i (0-3 couleur, 4-6 s t w, 7 z) : (valeur, pente en x, pente le long du bord).
 fn attr(p: u32, i: u32, dx: f32, dy: f32) -> f32 {
     let o = 14u + i * 3u;
@@ -533,11 +525,12 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     let kind = PKIND;
     // Drapeaux du programme (couleur, texture, profondeur) ; côté gauche et tuile de la primitive.
     let flags = (pu(p, 1u) & ~7u) | PFLAGS;
-    let s = pu(p, 2u);
-    snap = pu(p, 3u);
-    if !in_scissor(s, x, y, k) {
+    // Découpe ∩ rectangle englobant, en pixels fins (calculés une fois par envoi).
+    if x < pi(p, 48u) || y < pi(p, 49u) || x >= pi(p, 50u) || y >= pi(p, 51u) {
         return;
     }
+    let s = pu(p, 2u);
+    snap = pu(p, 3u);
     if kind == 0u {
         // Triangle.
         let kf = f32(k);
