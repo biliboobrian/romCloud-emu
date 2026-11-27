@@ -90,6 +90,9 @@ pub struct Vr4300 {
     pub ll_bit: u8,
     pub cop0: [u64; 32],
     pub tlb: [TlbEntry; 32],
+    /// Changé à chaque écriture du TLB ou de l'ASID : les blocs trouvés par le TLB et gardés dans la table
+    /// rapide sont alors recherchés à nouveau.
+    pub tlb_gen: u32,
     /// Cycles exécutés (horloge du processeur).
     pub cycles: u64,
     /// Fonctions du runtime appelées par le code recompilé.
@@ -119,6 +122,7 @@ impl Default for Vr4300 {
             ll_bit: 0,
             cop0: [0; 32],
             tlb: [TlbEntry::default(); 32],
+            tlb_gen: 0,
             cycles: 0,
             helpers: [0; 32],
             fault: 0,
@@ -321,7 +325,10 @@ impl Vr4300 {
             C0_INDEX => self.cop0[r] = (self.cop0[r] & 0x8000_0000) | (v & 0x3F),
             C0_ENTRYLO0 | C0_ENTRYLO1 => self.cop0[r] = v & 0x3FFF_FFFF,
             C0_PAGEMASK => self.cop0[r] = v & 0x01FF_E000,
-            C0_ENTRYHI => self.cop0[r] = v & 0xFFFF_FFFF_FFFF_E0FF,
+            C0_ENTRYHI => {
+                self.cop0[r] = v & 0xFFFF_FFFF_FFFF_E0FF;
+                self.tlb_gen = self.tlb_gen.wrapping_add(1);
+            }
             _ => self.cop0[r] = v,
         }
     }
@@ -339,6 +346,7 @@ impl Vr4300 {
 
     pub fn tlb_write(&mut self, i: usize) {
         let i = i & 31;
+        self.tlb_gen = self.tlb_gen.wrapping_add(1);
         self.tlb[i] = TlbEntry {
             mask: self.cop0[C0_PAGEMASK] as u32,
             hi: self.cop0[C0_ENTRYHI] as u32 & !(self.cop0[C0_PAGEMASK] as u32),

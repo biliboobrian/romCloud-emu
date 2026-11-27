@@ -756,7 +756,10 @@ impl GpuRdp {
     /// (au plus tard à la recopie suivante ou à l'image suivante du VI). Fin de liste : la console continue
     /// pendant que le processeur graphique dessine (attendre coûtait ~4 ms par liste sur le téléphone).
     pub fn resolve_async(&mut self, rdram: &mut [u8]) {
-        self.resolve_mode(rdram, false);
+        // Essais (N64_RESOLVE_SYNC) : recopie attendue, résultat indépendant du temps réel.
+        static SYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let sync = *SYNC.get_or_init(|| std::env::var_os("N64_RESOLVE_SYNC").is_some());
+        self.resolve_mode(rdram, sync);
     }
 
     fn resolve_mode(&mut self, rdram: &mut [u8], sync: bool) {

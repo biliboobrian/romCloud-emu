@@ -62,6 +62,12 @@ pub struct N64 {
     tlb_keys: HashMap<u32, (u32, u32, u32)>,
     /// Cache direct des blocs des segments directs : (PC, mode FR, fonction) par adresse.
     fast_blocks: Vec<(u32, bool, usize)>,
+    /// Même table pour les blocs trouvés par le TLB, valables pour une génération du TLB.
+    fast_tlb: Vec<(u32, bool, usize, u32)>,
+    /// Blocs du TLB connus par leur contenu (PC, adresse physique | mode, créneau) → (fonction, longueur,
+    /// empreinte, mot du créneau) : repris sans retraduction (même partie ou partie précédente).
+    tlb_retired: HashMap<(u32, u32, u32), Vec<(BlockFn, u32, u64, u32)>>,
+    code_tlb: Vec<((u32, u32, u32), u32, u64, u32, Vec<u8>)>,
     /// Cache direct des blocs du RSP pour le microcode courant : fonction par adresse (0 : vide).
     fast_rsp: Vec<usize>,
     /// Blocs qui sont des boucles d'attente (adresse de la fonction).
@@ -380,6 +386,9 @@ impl N64 {
             tlb_keys: HashMap::new(),
             idle_blocks: std::collections::HashSet::new(),
             fast_blocks: vec![(1, false, 0); 1 << 14],
+            fast_tlb: vec![(1, false, 0, 0); 1 << 12],
+            tlb_retired: HashMap::new(),
+            code_tlb: Vec::new(),
             fast_rsp: vec![0; 1024],
             next_tlb_key: 0x6000_0000,
             rsp_blocks: HashMap::new(),
@@ -742,9 +751,18 @@ impl N64 {
             // SAFETY : fonction d'un bloc traduit encore valide (le cache est vidé avec les blocs).
             return Some(unsafe { std::mem::transmute::<usize, BlockFn>(cf) });
         }
+        let tslot = ((self.cpu.pc >> 2) as usize) & (self.fast_tlb.len() - 1);
+        let (tpc, tfr, tf, tg) = self.fast_tlb[tslot];
+        if tpc as i32 as i64 as u64 == self.cpu.pc && tfr == fr_now && tg == self.cpu.tlb_gen {
+            // SAFETY : comme plus haut ; même génération du TLB, donc même adresse physique.
+            return Some(unsafe { std::mem::transmute::<usize, BlockFn>(tf) });
+        }
+        let gen = self.cpu.tlb_gen;
         let f = self.block_slow()?;
         if matches!((self.cpu.pc as u32) >> 29, 4 | 5) {
             self.fast_blocks[slot] = (self.cpu.pc as u32, fr_now, f as usize);
+        } else if self.cpu.pc as u32 as i32 as i64 as u64 == self.cpu.pc && gen == self.cpu.tlb_gen {
+            self.fast_tlb[tslot] = (self.cpu.pc as u32, fr_now, f as usize, gen);
         }
         Some(f)
     }
@@ -802,6 +820,24 @@ impl N64 {
             }
         } else if let Some(&f) = self.tlb_blocks.get(&(pc, paddr | mode_bit, slot_paddr)) {
             return Some(f);
+        } else if let Some(list) = self.tlb_retired.get(&(pc, paddr | mode_bit, slot_paddr)).cloned() {
+            // Bloc du TLB déjà traduit pour ce même code (cette partie ou une précédente) : repris.
+            for (f, len, h, sw) in list {
+                if Self::tlb_content(&self.bus, paddr, slot_paddr, len) == Some((h, sw)) {
+                    let key = self.next_tlb_key;
+                    self.next_tlb_key += 1;
+                    let tk = (pc, paddr | mode_bit, slot_paddr);
+                    jit.insert(key, f);
+                    self.tlb_blocks.insert(tk, f);
+                    self.tlb_keys.insert(key, tk);
+                    if slot_paddr != 0 && (slot_paddr as usize) < bus::RDRAM_SIZE {
+                        self.mark_code(key, slot_paddr, 4);
+                    }
+                    self.mark_code(key, paddr, if slot_paddr != 0 { 4 } else { len });
+                    self.reused += 1;
+                    return Some(f);
+                }
+            }
         }
         let t_c = std::time::Instant::now();
         let built = {
@@ -840,6 +876,14 @@ impl N64 {
             }
         }
         let len = (built.end.wrapping_sub(self.cpu.pc) as u32).max(4);
+        if !direct {
+            if let Some((h, sw)) = Self::tlb_content(&self.bus, paddr, slot_paddr, len) {
+                let tk = (pc, paddr | mode_bit, slot_paddr);
+                self.tlb_retired.entry(tk).or_default().push((f, len, h, sw));
+                self.code_tlb.push((tk, len, h, sw, bytes.clone()));
+                self.code_unsaved = true;
+            }
+        }
         if (paddr as usize) < bus::RDRAM_SIZE {
             let end = paddr as usize + len as usize;
             if direct && end <= bus::RDRAM_SIZE {
@@ -851,6 +895,18 @@ impl N64 {
             self.mark_code(key, paddr, len);
         }
         Some(f)
+    }
+
+    /// Contenu d'un bloc du TLB (empreinte des mots en RDRAM, mot du créneau de retard s'il est sur la page
+    /// suivante) ; None hors de la RDRAM (pas gardé).
+    fn tlb_content(bus: &N64Bus, paddr: u32, slot_paddr: u32, len: u32) -> Option<(u64, u32)> {
+        let n = if slot_paddr != 0 { 4 } else { len } as usize;
+        let end = paddr as usize + n;
+        if end > bus::RDRAM_SIZE || (slot_paddr != 0 && slot_paddr as usize + 4 > bus::RDRAM_SIZE) {
+            return None;
+        }
+        let sw = if slot_paddr != 0 { bus.code_word(slot_paddr) } else { 0 };
+        Some((crate::jit::hash(&bus.rdram[paddr as usize..end]), sw))
     }
 
     /// Lignes de RDRAM couvertes par un bloc : marquées (une écriture les signale) et reliées au bloc.
@@ -899,11 +955,13 @@ impl N64 {
         };
         let u32_ = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
         let u64_ = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
-        let Some(head) = rd(24) else { return };
+        let Some(head) = rd(28) else { return };
         if u64_(&head[0..8]) != Self::code_build() || u64_(&head[8..16]) != crate::jit::hash(&self.bus.rom) {
             return;
         }
-        let (nvr, nrsp) = (u32_(&head[16..20]) as usize, u32_(&head[20..24]) as usize);
+        let (nvr, nrsp, ntlb) = (u32_(&head[16..20]) as usize, u32_(&head[20..24]) as usize, u32_(&head[24..28]) as usize);
+        // Essais : N64_CODE_SKIP=vr,rsp,tlb ignore ces blocs gardés.
+        let skip = std::env::var("N64_CODE_SKIP").unwrap_or_default();
         let jit = self.jit.as_mut().unwrap();
         let mut vr = Vec::with_capacity(nvr);
         for _ in 0..nvr {
@@ -911,7 +969,9 @@ impl N64 {
             let (key, len, h, n) = (u32_(&e[0..4]), u32_(&e[4..8]), u64_(&e[8..16]), u32_(&e[16..20]) as usize);
             let Some(code) = rd(n) else { return };
             let Ok(f) = jit.place(code) else { return };
-            self.retired.entry(key).or_default().push((f, len, h));
+            if !skip.contains("vr") {
+                self.retired.entry(key).or_default().push((f, len, h));
+            }
             vr.push((key, len, h, code.to_vec()));
         }
         let mut rsp = Vec::with_capacity(nrsp);
@@ -923,11 +983,26 @@ impl N64 {
             let Some(e) = rd(4) else { return };
             let Some(code) = rd(u32_(e) as usize) else { return };
             let Ok(f) = jit.place(code) else { return };
-            self.rsp_by_code.entry(pc).or_default().push((words.clone(), f));
+            if !skip.contains("rsp") {
+                self.rsp_by_code.entry(pc).or_default().push((words.clone(), f));
+            }
             rsp.push((pc, words, code.to_vec()));
+        }
+        let mut tlb = Vec::with_capacity(ntlb);
+        for _ in 0..ntlb {
+            let Some(e) = rd(32) else { return };
+            let tk = (u32_(&e[0..4]), u32_(&e[4..8]), u32_(&e[8..12]));
+            let (len, h, sw, n) = (u32_(&e[12..16]), u64_(&e[16..24]), u32_(&e[24..28]), u32_(&e[28..32]) as usize);
+            let Some(code) = rd(n) else { return };
+            let Ok(f) = jit.place(code) else { return };
+            if !skip.contains("tlb") {
+                self.tlb_retired.entry(tk).or_default().push((f, len, h, sw));
+            }
+            tlb.push((tk, len, h, sw, code.to_vec()));
         }
         self.code_vr = vr;
         self.code_rsp = rsp;
+        self.code_tlb = tlb;
     }
 
     /// Code traduit écrit dans le dossier du jeu (s'il y en a de nouveau).
@@ -941,6 +1016,7 @@ impl N64 {
         out.extend_from_slice(&crate::jit::hash(&self.bus.rom).to_le_bytes());
         out.extend_from_slice(&(self.code_vr.len() as u32).to_le_bytes());
         out.extend_from_slice(&(self.code_rsp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.code_tlb.len() as u32).to_le_bytes());
         for (key, len, h, code) in &self.code_vr {
             out.extend_from_slice(&key.to_le_bytes());
             out.extend_from_slice(&len.to_le_bytes());
@@ -954,6 +1030,15 @@ impl N64 {
             for w in words {
                 out.extend_from_slice(&w.to_le_bytes());
             }
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        for (tk, len, h, sw, code) in &self.code_tlb {
+            for v in [tk.0, tk.1, tk.2, *len] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&sw.to_le_bytes());
             out.extend_from_slice(&(code.len() as u32).to_le_bytes());
             out.extend_from_slice(code);
         }
@@ -987,6 +1072,8 @@ impl N64 {
                         }
                     }
                     if let Some(vp) = self.tlb_keys.remove(&k) {
+                        let tm = self.fast_tlb.len() - 1;
+                        self.fast_tlb[(vp.0 as usize >> 2) & tm] = (1, false, 0, 0);
                         self.tlb_blocks.remove(&vp);
                     }
                 }
