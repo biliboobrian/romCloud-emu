@@ -70,8 +70,6 @@ enum Event {
     Command(usize),
     Drop(String),
     FocusLost,
-    /// Fenêtre redimensionnée.
-    Resized,
     Close,
 }
 
@@ -201,7 +199,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             0
         }
         WM_SIZE => {
-            push(Event::Resized);
             InvalidateRect(hwnd, std::ptr::null(), 0);
             0
         }
@@ -346,7 +343,7 @@ impl App {
         let layers = self.game.as_ref().is_some_and(|g| g.sys.layers);
         let current = if has_game { self.filter_pref() } else { -1 };
         let three_d = self.game.as_ref().is_some_and(|g| g.sys.id == "n64");
-        let list = if three_d { systems::SMOOTH_ONLY } else { systems::FILTERS };
+        let list = if three_d { systems::FILTERS_3D } else { systems::FILTERS };
         for (i, f) in list.iter().enumerate() {
             add(filters, ID_FILTER + i, f, gray(has_game) | check(current == i as i32));
         }
@@ -456,33 +453,23 @@ impl App {
         Ok(())
     }
 
-    /// Choix gardé pour le système du jeu (en 3D : lissé par défaut, un ancien filtre devient « lissé »).
+    /// Choix gardé pour le système du jeu (en 3D : bilinéaire par défaut, un choix hors liste aussi).
     fn filter_pref(&self) -> i32 {
         let Some(g) = &self.game else { return 0 };
         if g.sys.id == "n64" {
             let v = self.settings.int(&format!("filtre.{}", g.sys.id), 1);
-            if v > 2 { 1 } else { v }
+            if v >= systems::FILTERS_3D.len() as i32 { 1 } else { v }
         } else {
             self.settings.int(&format!("filtre.{}", g.sys.id), 0)
         }
     }
 
-    /// Hauteur de l'image dans la fenêtre (même calcul que `paint`).
-    fn view_height(&self) -> i32 {
-        let aspect = self.game.as_ref().map(|g| g.sys.aspect).unwrap_or(4.0 / 3.0);
-        let mut rc: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetClientRect(self.hwnd, &mut rc) };
-        let (cw, ch) = (rc.right, rc.bottom);
-        ((cw as f32 / aspect) as i32).min(ch).max(1)
-    }
-
     fn apply_filter(&mut self) {
         let i = self.filter_pref();
-        let vh = self.view_height();
         let Some(g) = &mut self.game else { return };
         let i = if !g.sys.layers && g.sys.id != "n64" && i >= systems::FILTERS.len() as i32 { 0 } else { i };
         self.filter = if g.sys.id == "n64" {
-            if i == 2 { Filter::Sharp(vh.clamp(1, 8000) as u16) } else { Filter::None }
+            if i >= 2 { Filter::Nearest(i as u8) } else { Filter::None }
         } else {
             Filter::from_index(i)
         };
@@ -728,13 +715,6 @@ impl App {
 
     fn handle(&mut self, e: Event) {
         match e {
-            Event::Resized => {
-                // Lissage net : facteur selon la nouvelle taille de l'image.
-                if self.game.is_some() && matches!(self.filter, Filter::Sharp(_)) {
-                    self.apply_filter();
-                    self.present();
-                }
-            }
             Event::Close => {
                 self.close_game();
                 self.quit = true;
