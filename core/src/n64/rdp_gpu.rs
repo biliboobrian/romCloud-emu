@@ -28,9 +28,19 @@ struct Resolved {
 
 /// Recopie lancée sans attendre : tampon de lecture et images, prête quand le processeur graphique a fini.
 struct Pending {
-    buf: wgpu::Buffer,
     items: Vec<Resolved>,
-    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Octets relus, déposés par le fil de lecture.
+    data: std::sync::Arc<(std::sync::Mutex<Option<Vec<u8>>>, std::sync::Condvar)>,
+}
+
+/// Travail du fil de lecture : attendre l'envoi, recopier le tampon (mémoire lente à lire pour le
+/// processeur sur le téléphone, ~1 ms par recopie) en mémoire ordinaire, hors du fil de l'émulation.
+struct ReadJob {
+    buf: wgpu::Buffer,
+    cap: u64,
+    bytes: u64,
+    index: wgpu::SubmissionIndex,
+    data: std::sync::Arc<(std::sync::Mutex<Option<Vec<u8>>>, std::sync::Condvar)>,
 }
 
 struct GImg {
@@ -114,6 +124,10 @@ pub struct GpuRdp {
     cache_new: bool,
     readback: std::cell::RefCell<(wgpu::Buffer, u64)>,
     pending: std::collections::VecDeque<Pending>,
+    /// Tampons de lecture des recopies, réutilisés : créés en cours de partie, ils tombaient sur le
+    /// téléphone dans une mémoire que le processeur ne met pas en cache (lecture ~10 % du temps).
+    rb_pool: std::sync::Arc<std::sync::Mutex<Vec<(wgpu::Buffer, u64)>>>,
+    reader: std::sync::mpsc::Sender<ReadJob>,
     /// Image demandée à la trame précédente (tampon de lecture, envoi, taille).
     shown: Option<(wgpu::Buffer, wgpu::SubmissionIndex, u32, u32)>,
     n_sync: u64,
@@ -220,6 +234,35 @@ impl GpuRdp {
         let arena_px = (max / 4) as u32 & !31;
         let arena = device.create_buffer(&wgpu::BufferDescriptor { label: Some("arène"), size: arena_px as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         // Lecture : créée en premier, 8 Mo (agrandie au besoin).
+        // Créés au démarrage, comme le tampon de lecture immédiate (mémoire mise en cache).
+        let rb_pool = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(wgpu::Buffer, u64)>::new()));
+        let (reader, jobs) = std::sync::mpsc::channel::<ReadJob>();
+        {
+            let device = device.clone();
+            let pool = rb_pool.clone();
+            std::thread::Builder::new()
+                .name("lecture n64".into())
+                .spawn(move || {
+                    for j in jobs {
+                        let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(j.index), timeout: None });
+                        let slice = j.buf.slice(..j.bytes);
+                        let v = match slice.get_mapped_range() {
+                            Ok(view) => view.to_vec(),
+                            Err(_) => vec![0; j.bytes as usize],
+                        };
+                        j.buf.unmap();
+                        {
+                            let mut p = pool.lock().unwrap();
+                            if p.len() < 8 {
+                                p.push((j.buf, j.cap));
+                            }
+                        }
+                        *j.data.0.lock().unwrap() = Some(v);
+                        j.data.1.notify_all();
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
         let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: 8 << 20, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let touched = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dessinés"), size: (arena_px as u64 / 32) * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let tq = time_ok.then(|| Tq {
@@ -276,6 +319,8 @@ impl GpuRdp {
             cache_new: false,
             readback: std::cell::RefCell::new((readback, 8 << 20)),
             pending: std::collections::VecDeque::new(),
+            rb_pool,
+            reader,
             shown: None,
             n_sync: 0,
             shown_key: None,
@@ -872,13 +917,23 @@ impl GpuRdp {
             let out = self.read(&iob, total, enc);
             self.apply(&items, bytemuck::cast_slice(&out), rdram);
         } else {
-            let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let pooled = {
+                let mut p = self.rb_pool.lock().unwrap();
+                p.iter().position(|b| b.1 >= total).map(|i| p.swap_remove(i))
+            };
+            let (dst, cap) = match pooled {
+                Some(b) => b,
+                None => {
+                    let cap = total.next_power_of_two().max(1 << 16);
+                    (self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: cap, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), cap)
+                }
+            };
             enc.copy_buffer_to_buffer(&iob, 0, &dst, 0, total);
-            self.queue.submit([enc.finish()]);
-            let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let r2 = ready.clone();
-            dst.slice(..).map_async(wgpu::MapMode::Read, move |_| r2.store(true, std::sync::atomic::Ordering::Release));
-            self.pending.push_back(Pending { buf: dst, items, ready });
+            let index = self.queue.submit([enc.finish()]);
+            dst.slice(..total).map_async(wgpu::MapMode::Read, |_| {});
+            let data = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            let _ = self.reader.send(ReadJob { buf: dst, cap, bytes: total, index, data: data.clone() });
+            self.pending.push_back(Pending { items, data });
         }
         self.tq_collect(2);
     }
@@ -954,21 +1009,25 @@ impl GpuRdp {
         if self.pending.is_empty() {
             return;
         }
-        let t0 = std::time::Instant::now();
-        let _ = self.device.poll(if wait { wgpu::PollType::wait_indefinitely() } else { wgpu::PollType::Poll });
-        self.t_wait.set(self.t_wait.get() + t0.elapsed());
+        let _ = self.device.poll(wgpu::PollType::Poll);
         while let Some(p) = self.pending.front() {
-            if !p.ready.load(std::sync::atomic::Ordering::Acquire) {
-                break;
-            }
+            let data = {
+                let t0 = std::time::Instant::now();
+                let mut g = p.data.0.lock().unwrap();
+                if wait {
+                    while g.is_none() {
+                        g = p.data.1.wait(g).unwrap();
+                    }
+                }
+                self.t_wait.set(self.t_wait.get() + t0.elapsed());
+                match g.take() {
+                    Some(d) => d,
+                    None => break,
+                }
+            };
             let p = self.pending.pop_front().unwrap();
             let t1 = std::time::Instant::now();
-            if let Ok(view) = p.buf.slice(..).get_mapped_range() {
-                let data = view.to_vec();
-                drop(view);
-                self.apply(&p.items, &data, rdram);
-            }
-            p.buf.unmap();
+            self.apply(&p.items, &data, rdram);
             self.t_copy.set(self.t_copy.get() + t1.elapsed());
         }
     }
