@@ -1,0 +1,387 @@
+//! Affichage sur le processeur graphique : l'image du jeu ne revient pas au processeur.
+//!
+//! Le moteur écrit chaque image dans `cur` (le RDP de la Nintendo 64 y dessine directement ; une image
+//! faite par le processeur y est copiée). L'application la range dans un emplacement (`capture`), puis
+//! la montre à son heure (`show`) : rendu dans la surface de la fenêtre (Android : SurfaceView ; PC :
+//! fenêtre), filtre compris (plus proche voisin, bilinéaire, ou plus proche voisin ×k suivi du bilinéaire).
+//! Les fils de l'émulation et de l'affichage s'en servent en même temps : tout passe par un verrou, et la
+//! file unique du processeur graphique garde l'ordre (une image rangée est montrée après avoir été faite).
+
+use std::sync::Mutex;
+
+/// Nombre d'emplacements d'images (ceux de l'application).
+pub const SLOTS: usize = 6;
+
+const SHADER: &str = r#"
+struct U { w: u32, h: u32, mode: u32, k: u32, vx: f32, vy: f32, vw: f32, vh: f32 }
+@group(0) @binding(0) var<storage, read> img: array<u32>;
+@group(0) @binding(1) var<uniform> u: U;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u);
+    let y = f32(i & 2u);
+    return vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+fn px(x: i32, y: i32) -> vec4<f32> {
+    let cx = clamp(x, 0, i32(u.w) - 1);
+    let cy = clamp(y, 0, i32(u.h) - 1);
+    let v = img[u32(cy) * u.w + u32(cx)];
+    return vec4<f32>(f32(v & 255u), f32((v >> 8u) & 255u), f32((v >> 16u) & 255u), 255.0) / 255.0;
+}
+
+@fragment
+fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let uv = (p.xy - vec2<f32>(u.vx, u.vy)) / vec2<f32>(u.vw, u.vh);
+    if uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0 || u.w == 0u {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+    let size = vec2<f32>(f32(u.w), f32(u.h));
+    if u.mode == 0u {
+        let t = vec2<i32>(floor(uv * size));
+        return px(t.x, t.y);
+    }
+    // Bilinéaire sur l'image agrandie k fois au plus proche voisin (k = 1 : bilinéaire simple).
+    let kf = f32(max(u.k, 1u));
+    let q = uv * size * kf - 0.5;
+    let f0 = floor(q);
+    let fr = q - f0;
+    let a = vec2<i32>(floor(f0 / kf));
+    let b = vec2<i32>(floor((f0 + 1.0) / kf));
+    return mix(mix(px(a.x, a.y), px(b.x, a.y), fr.x), mix(px(a.x, b.y), px(b.x, b.y), fr.x), fr.y);
+}
+"#;
+
+/// Fenêtre où l'on montre les images.
+pub enum Window {
+    /// ANativeWindow d'Android (référence prise par l'appelant, rendue par `release` à la fin).
+    Android(*mut std::ffi::c_void),
+    /// HWND de Windows.
+    Win32(isize),
+}
+
+struct Surf {
+    surface: wgpu::Surface<'static>,
+    config: wgpu::SurfaceConfiguration,
+    pipe: wgpu::RenderPipeline,
+    uni: wgpu::Buffer,
+    release: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct Inner {
+    /// Image courante (0xAABBGGRR) et sa taille ; emplacements (tampon, capacité, taille).
+    cur: Option<(wgpu::Buffer, u64)>,
+    cur_wh: (u32, u32),
+    slots: Vec<(Option<(wgpu::Buffer, u64)>, u32, u32)>,
+    /// Images rangées pas encore finies par le processeur graphique (au plus `IN_FLIGHT`).
+    flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+}
+
+/// Images d'avance permises au processeur sur le processeur graphique : au-delà, il attend (sinon le
+/// travail en file grossirait sans fin quand le dessin est plus lent que l'émulation).
+const IN_FLIGHT: usize = 2;
+
+pub struct GpuView {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    module: wgpu::ShaderModule,
+    bgl: wgpu::BindGroupLayout,
+    layout: wgpu::PipelineLayout,
+    inner: Mutex<Inner>,
+    /// Surface à part : une présentation qui attend l'écran ne bloque pas l'émulation.
+    surf: Mutex<Option<Surf>>,
+}
+
+// SAFETY : les objets de wgpu sont partageables entre fils ; `release` est Send.
+unsafe impl Send for GpuView {}
+unsafe impl Sync for GpuView {}
+
+impl GpuView {
+    pub fn new(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> GpuView {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("affichage"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("affichage"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("affichage"), bind_group_layouts: &[Some(&bgl)], ..Default::default() });
+        GpuView {
+            instance,
+            adapter,
+            device,
+            queue,
+            module,
+            bgl,
+            layout,
+            inner: Mutex::new(Inner { cur: None, cur_wh: (0, 0), slots: (0..SLOTS).map(|_| (None, 0, 0)).collect(), flight: Default::default() }),
+            surf: Mutex::new(None),
+        }
+    }
+
+    fn grow(device: &wgpu::Device, b: &mut Option<(wgpu::Buffer, u64)>, bytes: u64, usage: wgpu::BufferUsages) {
+        if b.as_ref().is_none_or(|(_, cap)| *cap < bytes) {
+            let cap = bytes.next_power_of_two().max(1 << 16);
+            *b = Some((device.create_buffer(&wgpu::BufferDescriptor { label: Some("image"), size: cap, usage, mapped_at_creation: false }), cap));
+        }
+    }
+
+    /// Tampon de l'image courante, d'au moins `w × h` pixels (le moteur y écrit) ; taille notée.
+    pub fn target(&self, w: u32, h: u32) -> wgpu::Buffer {
+        let mut i = self.inner.lock().unwrap();
+        Self::grow(&self.device, &mut i.cur, (w * h).max(1) as u64 * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
+        i.cur_wh = (w, h);
+        i.cur.as_ref().unwrap().0.clone()
+    }
+
+    /// Image faite par le processeur (0xAABBGGRR) : devient l'image courante.
+    pub fn upload(&self, px: &[u32], w: u32, h: u32) {
+        let b = self.target(w, h);
+        let n = ((w * h) as usize).min(px.len());
+        if n > 0 {
+            self.queue.write_buffer(&b, 0, bytemuck::cast_slice(&px[..n]));
+        }
+    }
+
+    /// Taille de l'image courante.
+    pub fn size(&self) -> (u32, u32) {
+        self.inner.lock().unwrap().cur_wh
+    }
+
+    /// Image courante rangée dans l'emplacement `slot` (copie sur le processeur graphique).
+    pub fn capture(&self, slot: usize) {
+        let mut g = self.inner.lock().unwrap();
+        let i = &mut *g;
+        let Some((cur, _)) = &i.cur else { return };
+        let (w, h) = i.cur_wh;
+        let bytes = (w * h) as u64 * 4;
+        let s = &mut i.slots[slot % SLOTS];
+        Self::grow(&self.device, &mut s.0, bytes.max(4), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+        s.1 = w;
+        s.2 = h;
+        if bytes > 0 {
+            let mut enc = self.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(cur, 0, &s.0.as_ref().unwrap().0, 0, bytes);
+            let idx = self.queue.submit([enc.finish()]);
+            i.flight.push_back(idx);
+        }
+        let old = if i.flight.len() > IN_FLIGHT { i.flight.pop_front() } else { None };
+        drop(g);
+        if let Some(idx) = old {
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None });
+        }
+    }
+
+    /// Surface de la fenêtre (remplace la précédente) ; faux si le processeur graphique ne peut pas y montrer.
+    ///
+    /// # Safety
+    /// La fenêtre doit rester valable jusqu'à `detach` (ou un autre `attach`).
+    pub unsafe fn attach(&self, win: Window, w: u32, h: u32, release: Option<Box<dyn FnOnce() + Send>>) -> Result<(), String> {
+        self.detach();
+        use wgpu::rwh;
+        let (display, window) = match win {
+            Window::Android(p) => {
+                let nn = std::ptr::NonNull::new(p).ok_or("fenêtre nulle")?;
+                (rwh::RawDisplayHandle::Android(rwh::AndroidDisplayHandle::new()), rwh::RawWindowHandle::AndroidNdk(rwh::AndroidNdkWindowHandle::new(nn)))
+            }
+            Window::Win32(hwnd) => {
+                let nz = std::num::NonZeroIsize::new(hwnd).ok_or("fenêtre nulle")?;
+                (rwh::RawDisplayHandle::Windows(rwh::WindowsDisplayHandle::new()), rwh::RawWindowHandle::Win32(rwh::Win32WindowHandle::new(nz)))
+            }
+        };
+        let surface = match self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window }) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(r) = release {
+                    r();
+                }
+                return Err(format!("surface : {e}"));
+            }
+        };
+        let caps = surface.get_capabilities(&self.adapter);
+        if caps.formats.is_empty() {
+            drop(surface);
+            if let Some(r) = release {
+                r();
+            }
+            return Err("le processeur graphique ne peut pas montrer dans cette fenêtre".into());
+        }
+        let format = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm]
+            .into_iter()
+            .find(|f| caps.formats.contains(f))
+            .unwrap_or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]));
+        let mut config = surface.get_default_config(&self.adapter, w.max(1), h.max(1)).ok_or("surface sans réglage")?;
+        config.format = format;
+        config.view_formats = vec![];
+        // Sans attente de l'écran quand c'est possible (l'application choisit déjà l'heure de chaque image).
+        config.present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) { wgpu::PresentMode::Mailbox } else { wgpu::PresentMode::Fifo };
+        config.desired_maximum_frame_latency = 2;
+        config.alpha_mode = caps.alpha_modes[0];
+        surface.configure(&self.device, &config);
+        let pipe = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("affichage"),
+            layout: Some(&self.layout),
+            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uni = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("affichage"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        // SAFETY : la surface ne vit pas plus longtemps que la fenêtre (voir plus haut).
+        let surface: wgpu::Surface<'static> = std::mem::transmute(surface);
+        *self.surf.lock().unwrap() = Some(Surf { surface, config, pipe, uni, release });
+        Ok(())
+    }
+
+    /// Nouvelle taille de la fenêtre.
+    pub fn resize(&self, w: u32, h: u32) {
+        let mut i = self.surf.lock().unwrap();
+        if let Some(s) = &mut *i {
+            if (s.config.width, s.config.height) != (w.max(1), h.max(1)) {
+                s.config.width = w.max(1);
+                s.config.height = h.max(1);
+                s.surface.configure(&self.device, &s.config);
+            }
+        }
+    }
+
+    /// Plus de fenêtre (elle va disparaître).
+    pub fn detach(&self) {
+        let s = self.surf.lock().unwrap().take();
+        if let Some(mut s) = s {
+            let r = s.release.take();
+            drop(s);
+            if let Some(r) = r {
+                r();
+            }
+        }
+    }
+
+    pub fn attached(&self) -> bool {
+        self.surf.lock().unwrap().is_some()
+    }
+
+    /// Emplacement `slot` montré dans le rectangle (x, y, largeur, hauteur) de la fenêtre, noir autour.
+    /// `filter` : 0 plus proche voisin, 1 bilinéaire, k ≥ 2 plus proche voisin ×k + bilinéaire.
+    /// Faux si rien n'a été montré (pas de fenêtre, fenêtre cachée).
+    pub fn show(&self, slot: usize, filter: u32, rect: [f32; 4]) -> bool {
+        let mut g = self.surf.lock().unwrap();
+        let Some(s) = &mut *g else { return false };
+        let frame = match s.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => t,
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                s.surface.configure(&self.device, &s.config);
+                return false;
+            }
+            _ => return false,
+        };
+        let (buf, w, h) = {
+            let i = self.inner.lock().unwrap();
+            let sl = &i.slots[slot % SLOTS];
+            match &sl.0 {
+                Some((b, _)) if sl.1 > 0 => (Some(b.clone()), sl.1, sl.2),
+                _ => (None, 0, 0),
+            }
+        };
+        let (mode, k) = match filter {
+            0 => (0u32, 1u32),
+            1 => (1, 1),
+            k => (1, k),
+        };
+        let mut u = [0u32; 8];
+        u[0] = w;
+        u[1] = h;
+        u[2] = mode;
+        u[3] = k;
+        for j in 0..4 {
+            u[4 + j] = rect[j].to_bits();
+        }
+        self.queue.write_buffer(&s.uni, 0, bytemuck::cast_slice(&u));
+        let dummy;
+        let img = match &buf {
+            Some(b) => b,
+            None => {
+                dummy = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+                &dummy
+            }
+        };
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: img.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: s.uni.as_entire_binding() }],
+        });
+        let view = frame.texture.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&s.pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+        self.queue.present(frame);
+        true
+    }
+
+    /// Pixels d'un emplacement relus (rare : image figée sous un texte, capture d'écran).
+    pub fn read(&self, slot: usize) -> Option<(Vec<u32>, u32, u32)> {
+        let (b, w, h) = {
+            let i = self.inner.lock().unwrap();
+            let s = &i.slots[slot % SLOTS];
+            (s.0.as_ref()?.0.clone(), s.1, s.2)
+        };
+        let bytes = (w * h) as u64 * 4;
+        if bytes == 0 {
+            return None;
+        }
+        let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&b, 0, &dst, 0, bytes);
+        self.queue.submit([enc.finish()]);
+        dst.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let out = bytemuck::cast_slice::<u8, u32>(&dst.slice(..).get_mapped_range().ok()?).to_vec();
+        Some((out, w, h))
+    }
+}
+
+impl Drop for GpuView {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}

@@ -108,13 +108,7 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         if v.w == 0 || !v.center.is_empty() {
             FillRect(hdc, &rc, black);
         } else {
-            // Image la plus grande possible au rapport du système, bandes noires autour.
-            let (mut dw, mut dh) = (cw, (cw as f32 / v.aspect) as i32);
-            if dh > ch {
-                dh = ch;
-                dw = (ch as f32 * v.aspect) as i32;
-            }
-            let (x, y) = ((cw - dw) / 2, (ch - dh) / 2);
+            let (x, y, dw, dh) = image_rect(cw, ch, v.aspect);
             for r in [
                 RECT { left: 0, top: 0, right: cw, bottom: y },
                 RECT { left: 0, top: y + dh, right: cw, bottom: ch },
@@ -154,6 +148,31 @@ unsafe fn paint(hwnd: HWND, hdc: HDC) {
         }
         SelectObject(hdc, old);
     });
+}
+
+/// Image la plus grande possible au rapport du système dans la zone cliente, bandes noires autour.
+fn image_rect(cw: i32, ch: i32, aspect: f32) -> (i32, i32, i32, i32) {
+    let (mut dw, mut dh) = (cw, (cw as f32 / aspect) as i32);
+    if dh > ch {
+        dh = ch;
+        dw = (ch as f32 * aspect) as i32;
+    }
+    ((cw - dw) / 2, (ch - dh) / 2, dw, dh)
+}
+
+/// Fenêtre enfant de l'affichage sur le processeur graphique : ne dessine rien elle-même, ne prend ni
+/// clavier ni souris (désactivée : tout va à la fenêtre principale).
+unsafe extern "system" fn gpu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
 }
 
 unsafe fn repaint(hwnd: HWND) {
@@ -225,8 +244,21 @@ struct Game {
     dir: PathBuf,
 }
 
+/// Affichage sur le processeur graphique (Nintendo 64) : fenêtre enfant où il montre les images, taille
+/// de celle-ci, emplacement de la dernière image, montrée ou non (sinon : image relue, peinte par GDI).
+struct GpuOut {
+    view: std::sync::Arc<romcloud_emu::gpu_view::GpuView>,
+    child: HWND,
+    size: (i32, i32),
+    slot: usize,
+    visible: bool,
+    /// Filtre : 0 plus proche voisin, 1 bilinéaire, k ≥ 2 plus proche voisin ×k + bilinéaire.
+    filter: u32,
+}
+
 struct App {
     hwnd: HWND,
+    gpu: Option<GpuOut>,
     menu: HMENU,
     settings: Settings,
     input: Input,
@@ -257,12 +289,13 @@ impl App {
         self.game.is_some() && !self.paused && self.capture.is_none()
     }
 
-    fn set_center(&self, text: &str) {
+    fn set_center(&mut self, text: &str) {
         VIEW.with(|v| v.borrow_mut().center = text.to_string());
         unsafe { repaint(self.hwnd) };
+        self.show_gpu();
     }
 
-    fn update_banner(&self) {
+    fn update_banner(&mut self) {
         let text = if let (Some(i), Some(g)) = (self.capture, &self.game) {
             let b = &g.sys.buttons[i];
             let now: Vec<String> = self.keys.iter().filter(|(_, id)| id == b.id).map(|(c, _)| input::name(*c)).collect();
@@ -281,6 +314,7 @@ impl App {
         };
         VIEW.with(|v| v.borrow_mut().banner = text);
         unsafe { repaint(self.hwnd) };
+        self.show_gpu();
     }
 
     fn update_title(&self) {
@@ -395,6 +429,10 @@ impl App {
     // --- jeux --------------------------------------------------------------------------------------
 
     fn close_game(&mut self) {
+        if let Some(o) = self.gpu.take() {
+            o.view.detach();
+            unsafe { DestroyWindow(o.child) };
+        }
         if let Some(mut g) = self.game.take() {
             let _ = catch_unwind(AssertUnwindSafe(|| g.machine.flush()));
         }
@@ -452,6 +490,21 @@ impl App {
             a.push(&vec![0i16; (info.sample_rate as f64 * AUDIO_LATENCY) as usize * 2]);
         }
         self.keys = self.settings.keys(sys);
+        // Nintendo 64 : images montrées par le processeur graphique, sans relecture.
+        if let Some(view) = machine.gpu_view() {
+            unsafe {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(self.hwnd, &mut rc);
+                let class = wide("RomCloudEmuGpu");
+                let child = CreateWindowExW(0, class.as_ptr(), std::ptr::null(), WS_CHILD | WS_DISABLED, 0, 0, rc.right.max(1), rc.bottom.max(1), self.hwnd, std::ptr::null_mut(), GetModuleHandleW(std::ptr::null()), std::ptr::null());
+                if !child.is_null() {
+                    if let Err(e) = view.attach(romcloud_emu::gpu_view::Window::Win32(child as isize), rc.right.max(1) as u32, rc.bottom.max(1) as u32, None) {
+                        eprintln!("affichage sur le processeur graphique : {e} (images relues)");
+                    }
+                }
+                self.gpu = Some(GpuOut { view, child, size: (rc.right, rc.bottom), slot: 0, visible: false, filter: 1 });
+            }
+        }
         self.game = Some(Game { sys, machine, name: stem, path: path.to_string(), dir });
         self.apply_filter();
         self.settings.add_recent(path);
@@ -488,7 +541,12 @@ impl App {
         }
         let Some(g) = &mut self.game else { return };
         let i = if !g.sys.layers && g.sys.id != "n64" && i >= systems::FILTERS.len() as i32 { 0 } else { i };
-        self.filter = if g.sys.id == "n64" {
+        if let Some(o) = &mut self.gpu {
+            o.filter = i.max(0) as u32;
+        }
+        self.filter = if self.gpu.is_some() {
+            Filter::None
+        } else if g.sys.id == "n64" {
             if i >= 2 { Filter::Nearest(i as u8) } else { Filter::None }
         } else {
             Filter::from_index(i)
@@ -564,7 +622,58 @@ impl App {
         }
     }
 
+    /// Image sur le processeur graphique : rangée, puis montrée dans la fenêtre enfant ; relue et peinte
+    /// par GDI quand un texte la recouvre (pause, réglage des touches) ou sans surface.
+    fn present_gpu(&mut self) {
+        let Some(o) = &mut self.gpu else { return };
+        o.slot = (o.slot + 1) % romcloud_emu::gpu_view::SLOTS;
+        o.view.capture(o.slot);
+        self.show_gpu();
+    }
+
+    fn show_gpu(&mut self) {
+        let Some(o) = &mut self.gpu else { return };
+        let (text, aspect) = VIEW.with(|v| {
+            let v = v.borrow();
+            (!v.center.is_empty() || !v.banner.is_empty(), v.aspect)
+        });
+        let direct = !text && o.view.attached();
+        unsafe {
+            if direct != o.visible {
+                ShowWindow(o.child, if direct { SW_SHOWNA } else { SW_HIDE });
+                o.visible = direct;
+            }
+            if direct {
+                let mut rc: RECT = std::mem::zeroed();
+                GetClientRect(self.hwnd, &mut rc);
+                let (cw, ch) = (rc.right.max(1), rc.bottom.max(1));
+                if (cw, ch) != o.size {
+                    MoveWindow(o.child, 0, 0, cw, ch, 0);
+                    o.view.resize(cw as u32, ch as u32);
+                    o.size = (cw, ch);
+                }
+                let (x, y, dw, dh) = image_rect(cw, ch, aspect);
+                o.view.show(o.slot, o.filter, [x as f32, y as f32, dw as f32, dh as f32]);
+                return;
+            }
+        }
+        // Image relue pour GDI (lissée par celui-ci si un filtre est choisi).
+        if let Some((px, w, h)) = o.view.read(o.slot) {
+            VIEW.with(|v| {
+                let mut v = v.borrow_mut();
+                v.w = w as usize;
+                v.h = h as usize;
+                v.pixels.clear();
+                v.pixels.extend(px.iter().map(|&p| ((p & 0xFF) << 16) | (p & 0xFF00) | ((p >> 16) & 0xFF)));
+            });
+        }
+        unsafe { repaint(self.hwnd) };
+    }
+
     fn present(&mut self) {
+        if self.gpu.is_some() {
+            return self.present_gpu();
+        }
         let Some(g) = &mut self.game else { return };
         let info = g.machine.info();
         let (w, h) = (info.width as usize, info.height as usize);
@@ -899,6 +1008,9 @@ fn main() {
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
+        let gclass = wide("RomCloudEmuGpu");
+        let gwc = WNDCLASSW { lpfnWndProc: Some(gpu_wndproc), hInstance: hinst, lpszClassName: gclass.as_ptr(), ..std::mem::zeroed() };
+        RegisterClassW(&gwc);
         let settings = Settings::load();
         let k = settings.int("taille", 3).clamp(1, 5);
         let mut rc = RECT { left: 0, top: 0, right: 320 * k, bottom: 240 * k };
@@ -907,7 +1019,7 @@ fn main() {
             0,
             class.as_ptr(),
             wide(APP).as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             rc.right - rc.left,
@@ -929,6 +1041,7 @@ fn main() {
         });
         let mut app = App {
             hwnd,
+            gpu: None,
             menu: std::ptr::null_mut(),
             settings,
             input: Input::new(),

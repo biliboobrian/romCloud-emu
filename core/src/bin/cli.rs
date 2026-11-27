@@ -32,6 +32,7 @@ fn main() {
     let mut wav: Option<String> = None;
     let mut filter = romcloud_emu::filter::Filter::None;
     let mut scale: u32 = 1;
+    let mut view = false;
     let mut i = 2;
     while i < args.len() {
         match args[i].as_str() {
@@ -40,6 +41,8 @@ fn main() {
                 i += 1;
             }
             "--interp" => interp = true,
+            // Affichage sur le processeur graphique (comme les applications) : images jamais relues.
+            "--view" => view = true,
             "--verify" => verify = true,
             "--precompile" => precompile = true,
             "--cache" => {
@@ -84,7 +87,7 @@ fn main() {
     inputs.sort();
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
-        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale);
+        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
         return;
     }
     if let Some(dir) = &cache {
@@ -137,7 +140,7 @@ fn main() {
 }
 
 /// Autres systèmes : par l'interface commune des machines.
-fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32) {
+fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, view: bool) {
     if let Some(d) = dir {
         std::fs::create_dir_all(d).unwrap();
     }
@@ -145,6 +148,17 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     m.set_verify(verify);
     m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     m.set_internal_scale(scale);
+    let gv = if view { m.gpu_view() } else { None };
+    // Image courante : relue de l'affichage sur le processeur graphique s'il y en a un.
+    let shot = |m: &dyn romcloud_emu::system::Machine, slot: usize| -> (Vec<u32>, usize, usize) {
+        match gv.as_ref().and_then(|v| v.read(slot)) {
+            Some((px, w, h)) => (px, w as usize, h as usize),
+            None => {
+                let i = m.info();
+                (m.frame().to_vec(), i.width as usize, i.height as usize)
+            }
+        }
+    };
     if precompile {
         let t = Instant::now();
         let n = m.precompile();
@@ -163,6 +177,9 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
         }
         let tf = Instant::now();
         m.run_frame(buttons);
+        if let Some(v) = &gv {
+            v.capture(f as usize % romcloud_emu::gpu_view::SLOTS);
+        }
         let dt = tf.elapsed().as_secs_f64() * 1000.0;
         if dt > 1000.0 / info.fps {
             slow.push((f, dt));
@@ -171,8 +188,8 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
         if let Some((every, d)) = &png_every {
             if f % every == 0 {
                 std::fs::create_dir_all(d).unwrap();
-                let i = m.info();
-                write_png(&d.join(format!("{f:05}.png")), m.frame(), i.width as usize, i.height as usize);
+                let (px, w, h) = shot(&*m, f as usize % romcloud_emu::gpu_view::SLOTS);
+                write_png(&d.join(format!("{f:05}.png")), &px, w, h);
             }
         }
     }
@@ -216,7 +233,7 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     if let Some(p) = png {
         let (mut out, mut tmp) = (Vec::new(), Vec::new());
         let t = Instant::now();
-        let i = m.info();
+        let (px, iw, ih) = shot(&*m, (frames as usize + romcloud_emu::gpu_view::SLOTS - 1) % romcloud_emu::gpu_view::SLOTS);
         // Rendu par plans : premier appel (préparation), puis durée d'un appel courant.
         let layered = match filter {
             romcloud_emu::filter::Filter::XbrzLayers(n) => {
@@ -230,7 +247,7 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
         };
         let (fw, fh) = match layered {
             Some(size) => size,
-            None => romcloud_emu::filter::apply(filter, m.frame(), i.width as usize, i.height as usize, &mut out, &mut tmp),
+            None => romcloud_emu::filter::apply(filter, &px, iw, ih, &mut out, &mut tmp),
         };
         println!("filtre {filter:?} : {fw} × {fh} en {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         write_png(std::path::Path::new(&p), &out, fw, fh);

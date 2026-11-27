@@ -49,6 +49,11 @@ struct GImg {
 }
 
 pub struct GpuRdp {
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
+    /// Affichage sur le processeur graphique (créé à la demande de l'application) : l'image affichée
+    /// n'est plus relue.
+    pub view: Option<std::sync::Arc<crate::gpu_view::GpuView>>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
@@ -201,6 +206,9 @@ impl GpuRdp {
         let readback = device.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: 8 << 20, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let touched = device.create_buffer(&wgpu::BufferDescriptor { label: Some("dessinés"), size: (arena_px as u64 / 32) * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         Ok(GpuRdp {
+            instance,
+            adapter,
+            view: None,
             device,
             queue,
             layout,
@@ -864,6 +872,53 @@ impl GpuRdp {
             p.buf.unmap();
             self.t_copy.set(self.t_copy.get() + t1.elapsed());
         }
+    }
+
+    /// Affichage sur le processeur graphique (le même pour toute la partie).
+    pub fn view(&mut self) -> std::sync::Arc<crate::gpu_view::GpuView> {
+        if self.view.is_none() {
+            self.view = Some(std::sync::Arc::new(crate::gpu_view::GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+        }
+        self.view.clone().unwrap()
+    }
+
+    /// Image courante de l'affichage à refaire (le processeur en a écrit une autre).
+    pub fn forget_shown(&mut self) {
+        self.shown_key = None;
+    }
+
+    /// Comme `present`, mais l'image va dans celle de l'affichage, sans relecture ; rend sa taille.
+    pub fn present_view(&mut self, origin: u32, bpp: u32, fb_w: u32, w: u32, h: u32) -> Option<(u32, u32)> {
+        self.flush();
+        let t0 = std::time::Instant::now();
+        let view = self.view.clone()?;
+        let (&addr, img) = self.images.iter().filter(|(a, i)| i.bpp == bpp && i.width == fb_w && origin >= **a && origin < **a + i.width * ROWS * i.bpp).max_by_key(|(a, _)| **a)?;
+        let k = self.k;
+        let (ow, oh) = (w * k, h * k);
+        let key = (addr, img.version, origin, w, h, k);
+        if self.shown_key == Some(key) {
+            return Some((ow, oh));
+        }
+        self.shown_key = Some(key);
+        let off_px = (origin - addr) / bpp;
+        let (row, colm) = (off_px / img.width, off_px % img.width);
+        let n = (ow * oh) as u64;
+        let (gx, gy, line) = Self::groups(n as u32);
+        let params = self.params([img.off, img.width * k, (bpp == 4) as u32, NONE, k, img.width, ROWS, 0, ow, oh, row, colm, line, 0, 0, 0]);
+        let iob = view.target(ow, oh);
+        let empty = self.buf(&[], wgpu::BufferUsages::STORAGE);
+        let bg = self.bind([&empty, &empty, &empty, &empty, &empty], &params, &iob);
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.present);
+            pass.set_bind_group(0, &bg, &[0]);
+            pass.dispatch_workgroups(gx, gy, 1);
+        }
+        self.queue.submit([enc.finish()]);
+        self.prof[3] += t0.elapsed();
+        self.prof_n[3] += 1;
+        Some((ow, oh))
     }
 
     /// Image affichée par le VI (origine, octets par pixel, largeur de l'image, taille montrée) ; None si

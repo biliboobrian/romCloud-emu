@@ -30,6 +30,9 @@ class PlayActivity : Activity() {
     private lateinit var system: EmuSystem
     private lateinit var controllers: Controllers
     private lateinit var screen: GameScreen
+    /** Nintendo 64 : image montrée par le processeur graphique (sinon [screen]). */
+    private var gpu: GpuScreen? = null
+    private var gview = 0L
     private lateinit var pad: VirtualPad
     private var handle = 0L
     private var thread: EmuThread? = null
@@ -55,16 +58,25 @@ class PlayActivity : Activity() {
             finish()
             return
         }
-        Native.setFilter(handle, nativeFilter(filterPref()))
         if (threeD()) Native.setInternalScale(handle, scalePref())
+        gview = if (threeD()) Native.gpuView(handle) else 0L
+        Native.setFilter(handle, if (gview != 0L) 0 else nativeFilter(filterPref()))
         val size = Native.size(handle)
         screen = GameScreen(this, size ushr 16, size and 0xFFFF, system.aspect)
         screen.smooth = filterPref() != 0
         pad = VirtualPad(this, system) { padMask = it }
         pad.visibility = if (Controllers.gamepadConnected(this) || !prefs().getBoolean("pad_visible", true)) View.GONE else View.VISIBLE
-        screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
         val root = FrameLayout(this)
-        root.addView(screen, FrameLayout.LayoutParams(-1, -1))
+        if (gview != 0L) {
+            val g = GpuScreen(this, gview, system.aspect)
+            g.filter = filterPref()
+            g.onLayoutGame = { bottom -> pad.gameBottom = bottom }
+            gpu = g
+            root.addView(g, FrameLayout.LayoutParams(-1, -1))
+        } else {
+            screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
+            root.addView(screen, FrameLayout.LayoutParams(-1, -1))
+        }
         root.addView(pad, FrameLayout.LayoutParams(-1, -1))
         setContentView(root)
         hideSystemBars()
@@ -115,6 +127,11 @@ class PlayActivity : Activity() {
     override fun onDestroy() {
         super.onDestroy()
         stopThread()
+        gpu?.release()
+        if (gview != 0L) {
+            Native.viewRelease(gview)
+            gview = 0L
+        }
         if (handle != 0L) {
             Native.close(handle)
             handle = 0L
@@ -251,7 +268,7 @@ class PlayActivity : Activity() {
             .setTitle("Lissage des pixels")
             .setSingleChoiceItems(choices, current) { d, which ->
                 prefs().edit().putInt("filter_${system.id}", which).apply()
-                Native.setFilter(handle, nativeFilter(which))
+                gpu?.let { it.filter = which } ?: Native.setFilter(handle, nativeFilter(which))
                 screen.smooth = which != 0
                 d.dismiss()
                 paused = false
@@ -317,8 +334,9 @@ class PlayActivity : Activity() {
         override fun run() {
             // Priorité haute : garde l'émulation sur les cœurs rapides.
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            val gpu = gpu
             var size = Native.size(handle)
-            var frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
+            var frame: ByteBuffer? = if (gpu != null) null else ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
             val rate = Native.sampleRate(handle)
             val audioBuf = ByteBuffer.allocateDirect(rate * 2 * 2 / 10).order(ByteOrder.nativeOrder())
             val shorts = ShortArray(audioBuf.capacity() / 2)
@@ -359,7 +377,7 @@ class PlayActivity : Activity() {
                     }
                     // Filtre changé : image d'une autre taille.
                     val now = Native.size(handle)
-                    if (now != size) {
+                    if (gpu == null && now != size) {
                         size = now
                         frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
                         screen.resize(size ushr 16, size and 0xFFFF)
@@ -367,7 +385,7 @@ class PlayActivity : Activity() {
                     val t0 = System.nanoTime()
                     Native.runFrame(handle, buttons(), frame)
                     val t1 = System.nanoTime()
-                    frame.rewind()
+                    frame?.rewind()
                     // Son de l'image, puis image montrée quand ce son sera joué (images et son ensemble ;
                     // l'avance prise sur les images légères couvre les lourdes).
                     audioBuf.clear()
@@ -382,7 +400,7 @@ class PlayActivity : Activity() {
                     }
                     val lead = if (track != null) written - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) else 0L
                     val showAt = if (track != null) System.nanoTime() + lead.coerceAtLeast(0) * 1_000_000_000L / rate else next + period
-                    screen.submit(frame, showAt)
+                    if (gpu != null) gpu.submit(showAt) else screen.submit(frame!!, showAt)
                     // Mesure (journal) : durée de l'émulation et de l'affichage, tampon du son vidé.
                     statFrames++
                     statEmu += t1 - t0

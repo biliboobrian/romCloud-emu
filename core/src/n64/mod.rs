@@ -36,6 +36,8 @@ pub struct N64 {
     rdp_worker: Option<RdpWorker>,
     /// Processeur graphique qui dessine (None : indisponible, avec la raison).
     gpu: Option<GpuShared>,
+    /// Affichage sur le processeur graphique (demandé par l'application) : images jamais relues.
+    view: Option<std::sync::Arc<crate::gpu_view::GpuView>>,
     gpu_error: Option<String>,
     /// Code traduit (None : interpréteur de référence, essais seulement).
     pub jit: Option<Jit>,
@@ -359,6 +361,7 @@ impl N64 {
             rdp: Rdp::default(),
             rdp_worker: None,
             gpu: None,
+            view: None,
             gpu_error: None,
             jit: None,
             page_blocks: HashMap::new(),
@@ -1106,9 +1109,19 @@ impl N64 {
             self.height = 240;
             self.frame.clear();
             self.frame.resize(320 * 240, 0xFF00_0000);
+            self.to_view();
             return;
         }
         let bpp32 = ctrl & 3 == 3;
+        if let (Some(g), Some(_)) = (&self.gpu, &self.view) {
+            let mut g = g.lock().unwrap();
+            g.apply_ready(&mut self.bus.rdram, false);
+            if let Some((ow, oh)) = g.present_view(origin, if bpp32 { 4 } else { 2 }, fb_w, w, h) {
+                self.width = ow;
+                self.height = oh;
+                return;
+            }
+        } else
         // Processeur graphique : recopies terminées appliquées, puis image (en résolution interne) qu'il a
         // dessinée.
         if let Some(g) = &self.gpu {
@@ -1141,6 +1154,15 @@ impl N64 {
                 };
                 self.frame.push(px);
             }
+        }
+        self.to_view();
+    }
+
+    /// Image faite par le processeur envoyée à l'affichage sur le processeur graphique (s'il y en a un).
+    fn to_view(&mut self) {
+        if let (Some(v), Some(g)) = (&self.view, &self.gpu) {
+            v.upload(&self.frame, self.width, self.height);
+            g.lock().unwrap().forget_shown();
         }
     }
 }
@@ -1217,6 +1239,15 @@ impl Machine for N64 {
 
     fn set_internal_scale(&mut self, k: u32) {
         self.set_scale(k);
+    }
+
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        if let Some(w) = &self.rdp_worker {
+            w.wait_idle();
+        }
+        let v = self.gpu.as_ref()?.lock().unwrap().view();
+        self.view = Some(v.clone());
+        Some(v)
     }
 
 

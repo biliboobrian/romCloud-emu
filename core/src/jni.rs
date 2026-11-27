@@ -219,3 +219,82 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_close(_: Env, _: JObj
         guard((), || b.machine.flush());
     }
 }
+
+// --- Affichage sur le processeur graphique (Nintendo 64) ---------------------------------------------
+// Désigné par son propre entier : le fil de l'affichage s'en sert pendant que celui de l'émulation fait
+// tourner la machine.
+
+type View = std::sync::Arc<crate::gpu_view::GpuView>;
+unsafe fn view<'a>(v: i64) -> Option<&'a View> {
+    (v as *const View).as_ref()
+}
+
+#[link(name = "android")]
+extern "C" {
+    fn ANativeWindow_fromSurface(env: Env, surface: JObject) -> *mut c_void;
+    fn ANativeWindow_release(window: *mut c_void);
+}
+
+/// gpuView(handle) : affichage sur le processeur graphique (les images n'en reviennent plus), ou 0.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_gpuView(_: Env, _: JObject, h: i64) -> i64 {
+    let Some(h) = handle(h) else { return 0 };
+    guard(0, || match h.machine.gpu_view() {
+        Some(v) => {
+            h.filter = crate::filter::Filter::None;
+            Box::into_raw(Box::new(v)) as i64
+        }
+        None => 0,
+    })
+}
+/// viewAttach(view, surface, largeur, hauteur) : images montrées dans cette surface ; faux (lastError) sinon.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_viewAttach(env: Env, _: JObject, v: i64, surface: JObject, w: i32, h: i32) -> u8 {
+    let Some(v) = view(v) else { return 0 };
+    let win = ANativeWindow_fromSurface(env, surface);
+    if win.is_null() {
+        set_error("surface sans fenêtre".into());
+        return 0;
+    }
+    let addr = win as usize;
+    guard(0, || match v.attach(crate::gpu_view::Window::Android(win), w.max(1) as u32, h.max(1) as u32, Some(Box::new(move || ANativeWindow_release(addr as *mut c_void)))) {
+        Ok(()) => 1,
+        Err(e) => {
+            set_error(e);
+            0
+        }
+    })
+}
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_viewResize(_: Env, _: JObject, v: i64, w: i32, h: i32) {
+    if let Some(v) = view(v) {
+        guard((), || v.resize(w.max(1) as u32, h.max(1) as u32));
+    }
+}
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_viewDetach(_: Env, _: JObject, v: i64) {
+    if let Some(v) = view(v) {
+        guard((), || v.detach());
+    }
+}
+/// viewCapture(view, emplacement) : dernière image rangée (fil de l'émulation, après runFrame).
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_viewCapture(_: Env, _: JObject, v: i64, slot: i32) {
+    if let Some(v) = view(v) {
+        guard((), || v.capture(slot.max(0) as usize));
+    }
+}
+/// viewShow(view, emplacement, filtre, x, y, largeur, hauteur) : image montrée (fil de l'affichage).
+/// Filtre : 0 plus proche voisin, 1 bilinéaire, k ≥ 2 plus proche voisin ×k + bilinéaire.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_viewShow(_: Env, _: JObject, v: i64, slot: i32, filter: i32, x: f32, y: f32, w: f32, h: f32) -> u8 {
+    let Some(v) = view(v) else { return 0 };
+    guard(0, || v.show(slot.max(0) as usize, filter.max(0) as u32, [x, y, w, h]) as u8)
+}
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_viewRelease(_: Env, _: JObject, v: i64) {
+    if v != 0 {
+        let b = Box::from_raw(v as *mut View);
+        b.detach();
+    }
+}

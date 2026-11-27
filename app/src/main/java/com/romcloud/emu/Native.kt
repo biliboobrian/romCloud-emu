@@ -23,11 +23,24 @@ object Native {
     /** Traduction d'avance du code atteignable ; rend le nombre de blocs. */
     @JvmStatic external fun precompile(handle: Long): Int
     /** Une image, copiée dans [frame] (ByteBuffer direct, RGBA). */
-    @JvmStatic external fun runFrame(handle: Long, buttons: Int, frame: ByteBuffer): Boolean
+    @JvmStatic external fun runFrame(handle: Long, buttons: Int, frame: ByteBuffer?): Boolean
     /** Son accumulé copié dans [out] (ByteBuffer direct d'entiers 16 bits) ; rend le nombre d'échantillons. */
     @JvmStatic external fun audio(handle: Long, out: ByteBuffer): Int
     /** Code traduit et sauvegarde de la cartouche écrits dans le dossier du jeu. */
     @JvmStatic external fun flush(handle: Long)
     @JvmStatic external fun stats(handle: Long): String
     @JvmStatic external fun close(handle: Long)
+
+    // Affichage sur le processeur graphique (Nintendo 64) : les images y restent ; désigné par son entier.
+    /** Affichage de la machine, ou 0 (le système ne le permet pas). runFrame n'écrit plus d'image. */
+    @JvmStatic external fun gpuView(handle: Long): Long
+    /** Images montrées dans [surface] ; faux en cas d'erreur ([lastError]). */
+    @JvmStatic external fun viewAttach(view: Long, surface: android.view.Surface, w: Int, h: Int): Boolean
+    @JvmStatic external fun viewResize(view: Long, w: Int, h: Int)
+    @JvmStatic external fun viewDetach(view: Long)
+    /** Dernière image rangée dans l'emplacement [slot] (après runFrame). */
+    @JvmStatic external fun viewCapture(view: Long, slot: Int)
+    /** Emplacement [slot] montré dans le rectangle ; [filter] : 0 plus proche voisin, 1 bilinéaire, k ≥ 2 plus proche voisin ×k + bilinéaire. */
+    @JvmStatic external fun viewShow(view: Long, slot: Int, filter: Int, x: Float, y: Float, w: Float, h: Float): Boolean
+    @JvmStatic external fun viewRelease(view: Long)
 }
