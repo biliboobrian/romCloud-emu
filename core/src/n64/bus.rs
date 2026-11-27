@@ -66,6 +66,8 @@ pub struct N64Bus {
     pub ai_bitrate: u32,
     pub ai_control: u32,
     pub ai_fifo: Vec<(u32, u32)>,
+    /// Octets déjà joués du tampon en tête (AI_LEN rend ce qui reste, comme le compteur de la console).
+    pub ai_played: u32,
     // PI
     pub pi: [u32; 13],
     // SI
@@ -127,6 +129,7 @@ impl N64Bus {
             ai_bitrate: 0,
             ai_control: 0,
             ai_fifo: Vec::new(),
+            ai_played: 0,
             pi: [0; 13],
             si_dram: 0,
             si_status: 0,
@@ -264,7 +267,7 @@ impl N64Bus {
             0x0430_000C => self.mi_mask,
             0x0440_0010 => (self.vi_line << 1) & 0x3FE,
             0x0440_0000..=0x0440_0034 => self.vi[((a - 0x0440_0000) >> 2) as usize],
-            0x0450_0004 => self.ai_fifo.first().map(|b| b.1).unwrap_or(0),
+            0x0450_0004 => self.ai_fifo.first().map(|b| b.1.saturating_sub(self.ai_played) & !7).unwrap_or(0),
             0x0450_000C => {
                 let full = self.ai_fifo.len() >= 2;
                 let busy = !self.ai_fifo.is_empty();

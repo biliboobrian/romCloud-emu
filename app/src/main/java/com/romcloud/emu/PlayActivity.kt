@@ -291,6 +291,15 @@ class PlayActivity : Activity() {
             val fps = Native.fpsMilli(handle).takeIf { it > 0 }?.div(1000.0) ?: 60.0
             val period = (1_000_000_000.0 / fps).toLong()
             var next = System.nanoTime()
+            // Échantillons (stéréo) confiés au son, et perdus faute de place.
+            var written = 0L
+            var dropped = 0L
+            // Avance du son visée : trois images ; l'émulation attend au-delà (horloge du son).
+            val targetLead = (rate * 3 / fps).toLong()
+            // Lecture lancée dès l'avance visée (par défaut : tampon plein, jamais atteint ici).
+            if (track != null && android.os.Build.VERSION.SDK_INT >= 31) {
+                runCatching { track.setStartThresholdInFrames(targetLead.toInt()) }
+            }
             var statFrames = 0
             var statEmu = 0L
             var statMax = 0L
@@ -313,26 +322,45 @@ class PlayActivity : Activity() {
                     Native.runFrame(handle, buttons(), frame)
                     val t1 = System.nanoTime()
                     frame.rewind()
-                    // Affichée une période après son heure prévue : l'avance prise sur les images légères
-                    // couvre les lourdes.
-                    screen.submit(frame, next + period)
+                    // Son de l'image, puis image montrée quand ce son sera joué (images et son ensemble ;
+                    // l'avance prise sur les images légères couvre les lourdes).
+                    audioBuf.clear()
+                    val n = Native.audio(handle, audioBuf)
+                    if (n > 0 && track != null) {
+                        audioBuf.asShortBuffer().get(shorts, 0, n)
+                        val w = track.write(shorts, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+                        if (w >= 0) {
+                            written += w / 2
+                            dropped += (n - w) / 2
+                        }
+                    }
+                    val lead = if (track != null) written - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) else 0L
+                    val showAt = if (track != null) System.nanoTime() + lead.coerceAtLeast(0) * 1_000_000_000L / rate else next + period
+                    screen.submit(frame, showAt)
                     // Mesure (journal) : durée de l'émulation et de l'affichage, tampon du son vidé.
                     statFrames++
                     statEmu += t1 - t0
                     statMax = maxOf(statMax, t1 - t0)
                     statShow += System.nanoTime() - t1
                     if (statFrames == 100) {
-                        android.util.Log.i("romcloud-emu", "100 images : émulation %.1f ms (max %.1f), affichage %.1f ms, sous-alimentations du son %d".format(statEmu / 1e8, statMax / 1e6, statShow / 1e8, track?.underrunCount ?: -1))
+                        android.util.Log.i("romcloud-emu", "100 images : émulation %.1f ms (max %.1f), affichage %.1f ms, sous-alimentations du son %d, échantillons perdus %d".format(statEmu / 1e8, statMax / 1e6, statShow / 1e8, track?.underrunCount ?: -1, dropped))
                         statFrames = 0
                         statEmu = 0
                         statMax = 0
                         statShow = 0
                     }
-                    audioBuf.clear()
-                    val n = Native.audio(handle, audioBuf)
-                    if (n > 0 && track != null) {
-                        audioBuf.asShortBuffer().get(shorts, 0, n)
-                        track.write(shorts, 0, n, AudioTrack.WRITE_NON_BLOCKING)
+                    if (track != null) {
+                        // Horloge du son : on attend que le son en réserve redescende à l'avance visée.
+                        // Garde-fou : son arrêté (lecture pas encore lancée, appareil occupé) ; au plus
+                        // deux périodes d'attente.
+                        val limit = System.nanoTime() + 2 * period
+                        while (running && !paused && System.nanoTime() < limit) {
+                            val ahead = written - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL)
+                            if (ahead <= targetLead) break
+                            val ms = ((ahead - targetLead) * 1000 / rate).coerceIn(1, 20)
+                            sleep(ms)
+                        }
+                        continue
                     }
                     next += period
                     // Jusqu'à deux images d'avance sur l'horaire.

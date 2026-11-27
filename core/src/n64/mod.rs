@@ -1000,15 +1000,34 @@ impl N64 {
             };
             let frames = (len / 4) as f64;
             let i = self.ai_pos as u32;
-            let a = (addr + i * 4) as usize & (bus::RDRAM_SIZE - 1);
-            let l = i16::from_be_bytes([self.bus.rdram[a], self.bus.rdram[(a + 1) & (bus::RDRAM_SIZE - 1)]]);
-            let r = i16::from_be_bytes([self.bus.rdram[(a + 2) & (bus::RDRAM_SIZE - 1)], self.bus.rdram[(a + 3) & (bus::RDRAM_SIZE - 1)]]);
-            self.audio.push(l);
-            self.audio.push(r);
+            let m = bus::RDRAM_SIZE - 1;
+            let at = |rd: &[u8], a: u32| -> (i32, i32) {
+                let a = a as usize & m;
+                (
+                    i16::from_be_bytes([rd[a], rd[(a + 1) & m]]) as i32,
+                    i16::from_be_bytes([rd[(a + 2) & m], rd[(a + 3) & m]]) as i32,
+                )
+            };
+            // Interpolation linéaire entre deux échantillons (le suivant : même tampon, ou début du
+            // suivant) : répéter les échantillons d'un son à 22 ou 32 kHz le rendait grinçant.
+            let (l0, r0) = at(&self.bus.rdram, addr + i * 4);
+            let (l1, r1) = if i + 1 < len / 4 {
+                at(&self.bus.rdram, addr + (i + 1) * 4)
+            } else if let Some(&(a2, _)) = self.bus.ai_fifo.get(1) {
+                at(&self.bus.rdram, a2)
+            } else {
+                (l0, r0)
+            };
+            let f = self.ai_pos - i as f64;
+            let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * f).round() as i16;
+            self.audio.push(lerp(l0, l1));
+            self.audio.push(lerp(r0, r1));
             self.ai_pos += step;
+            self.bus.ai_played = (self.ai_pos.min(frames) as u32) * 4;
             if self.ai_pos >= frames {
                 self.ai_pos -= frames;
                 self.bus.ai_fifo.remove(0);
+                self.bus.ai_played = (self.ai_pos as u32) * 4;
                 if !self.bus.ai_fifo.is_empty() {
                     self.bus.raise(bus::MI_AI);
                 } else {
