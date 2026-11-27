@@ -34,6 +34,9 @@ pub struct Rsp {
     pub helpers: [usize; 80],
     /// Adresse de la DMEM (accès directs du code recompilé), mise à jour avant chaque bloc.
     pub dmem_ptr: usize,
+    /// Table rapide des blocs du microcode courant (une adresse par mot d'IMEM, 0 : pas traduit) : un
+    /// bloc y trouve son suivant et l'enchaîne sans repasser par la boucle.
+    pub fast_ptr: usize,
 }
 
 impl Default for Rsp {
@@ -56,6 +59,7 @@ impl Default for Rsp {
             div_dp: false,
             helpers: [0; 80],
             dmem_ptr: 0,
+            fast_ptr: 0,
         }
     }
 }
@@ -70,6 +74,7 @@ pub mod offsets {
     pub const VR: i32 = offset_of!(Rsp, vr) as i32;
     pub const HELPERS: i32 = offset_of!(Rsp, helpers) as i32;
     pub const DMEM_PTR: i32 = offset_of!(Rsp, dmem_ptr) as i32;
+    pub const FAST_PTR: i32 = offset_of!(Rsp, fast_ptr) as i32;
     pub const ACC_HM: i32 = offset_of!(Rsp, acc_hm) as i32;
     pub const ACC_L: i32 = offset_of!(Rsp, acc_l) as i32;
     pub const VCO_C: i32 = offset_of!(Rsp, vco_c) as i32;

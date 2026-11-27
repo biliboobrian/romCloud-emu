@@ -77,6 +77,8 @@ pub struct N64 {
     rsp_blocks: HashMap<(u64, u32), BlockFn>,
     imem_hash: u64,
     next_rsp_key: u32,
+    /// Entrée des blocs du RSP depuis Rust (convention C → convention des blocs), traduite au début.
+    rsp_entry: Option<unsafe extern "C" fn(*mut u8, usize) -> u32>,
     pub rsp_blocks_run: u64,
     pub blocks_run: u64,
     /// Essais : chaque bloc est refait par l'interpréteur de référence et comparé.
@@ -394,6 +396,7 @@ impl N64 {
             rsp_blocks: HashMap::new(),
             imem_hash: 0,
             next_rsp_key: 0x2000_0000,
+            rsp_entry: None,
             rsp_blocks_run: 0,
             blocks_run: 0,
             verify: false,
@@ -575,16 +578,39 @@ impl N64 {
         };
         self.rsp_blocks_run += 1;
         self.rsp.dmem_ptr = self.bus.dmem.as_mut_ptr() as usize;
+        self.rsp.fast_ptr = self.fast_rsp.as_ptr() as usize;
         if self.verify || self.dbg_verify_rsp {
             return self.run_verified_rsp(f);
         }
         let t0 = if self.dbg_prof { Some(std::time::Instant::now()) } else { None };
         // SAFETY : bloc traduit pour ce RSP ; le runtime retrouve la machine depuis son adresse.
-        let n = unsafe { f(&mut self.rsp as *mut Rsp as *mut u8) };
+        let n = unsafe { self.call_rsp(f) };
         if let Some(t0) = t0 {
             self.t_rsp_blocks += t0.elapsed();
         }
         n
+    }
+
+    /// Appel d'un bloc du RSP (et de ceux qu'il enchaîne) par l'entrée traduite.
+    ///
+    /// # Safety
+    /// `f` : bloc du RSP traduit pour le microcode courant.
+    unsafe fn call_rsp(&mut self, f: BlockFn) -> u32 {
+        let entry = match self.rsp_entry {
+            Some(e) => e,
+            None => {
+                let jit = self.jit.as_mut().unwrap();
+                let func = rsp_recomp::build_entry(&*jit.isa);
+                let key = self.next_rsp_key;
+                self.next_rsp_key += 1;
+                let (g, _) = jit.compile_code(key, func).expect("RSP : entrée non traduite");
+                // SAFETY : fonction (RSP, bloc) → u32 en convention C, produite ci-dessus.
+                let e = unsafe { std::mem::transmute::<BlockFn, unsafe extern "C" fn(*mut u8, usize) -> u32>(g) };
+                self.rsp_entry = Some(e);
+                e
+            }
+        };
+        unsafe { entry(&mut self.rsp as *mut Rsp as *mut u8, f as usize) }
     }
 
     fn rsp_block_slow(&mut self, pc: u32) -> BlockFn {
@@ -636,7 +662,7 @@ impl N64 {
         let regs = |b: &N64Bus| (b.sp_mem_addr, b.sp_dram_addr, b.sp_status, b.sp_semaphore, b.dp_start, b.dp_end, b.dp_current, b.dp_status, b.dp_pending, b.mi_intr);
         let (r0, dmem0, imem0, regs0) = (self.rsp.clone(), self.bus.dmem.clone(), self.bus.imem.clone(), regs(&self.bus));
         let start = self.rsp.pc;
-        let n = unsafe { f(&mut self.rsp as *mut Rsp as *mut u8) };
+        let n = unsafe { self.call_rsp(f) };
         let (rj, dmem_j) = (self.rsp.clone(), self.bus.dmem.clone());
         self.rsp = r0;
         self.bus.dmem = dmem0;

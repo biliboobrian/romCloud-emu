@@ -51,6 +51,8 @@ pub fn make_isa_opt(opt: &str) -> Result<OwnedTargetIsa, String> {
     let opt = std::env::var("JIT_OPT").unwrap_or_else(|_| opt.to_string());
     flags.set("opt_level", &opt).map_err(|e| e.to_string())?;
     flags.set("enable_probestack", "false").map_err(|e| e.to_string())?;
+    // Appels terminaux (blocs du RSP enchaînés) : Cranelift les veut avec pointeur de cadre.
+    flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     if let Ok(ra) = std::env::var("JIT_REGALLOC") {
         flags.set("regalloc_algorithm", &ra).map_err(|e| e.to_string())?;
     }

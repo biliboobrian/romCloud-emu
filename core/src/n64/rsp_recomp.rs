@@ -16,6 +16,42 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use super::rsp::offsets as o;
 
 pub const MAX_INSTRUCTIONS: usize = 64;
+/// Instructions au plus par appel depuis la boucle : au-delà, un bloc rend la main au lieu d'enchaîner
+/// (le RDP et les autres composants avancent dans la boucle).
+const CHAIN_BUDGET: i64 = 2048;
+
+/// Signature des blocs : (RSP, instructions déjà faites dans l'appel) → instructions faites ; convention
+/// « tail » (un bloc saute au suivant par un appel terminal).
+fn block_sig() -> Signature {
+    let mut sig = Signature::new(cranelift_codegen::isa::CallConv::Tail);
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(I32));
+    sig.returns.push(AbiParam::new(I32));
+    sig
+}
+
+/// Entrée appelée depuis Rust (convention C) : (RSP, bloc) → instructions faites.
+pub fn build_entry(isa: &dyn TargetIsa) -> Function {
+    let mut sig = Signature::new(isa.default_call_conv());
+    sig.params.push(AbiParam::new(I64));
+    sig.params.push(AbiParam::new(I64));
+    sig.returns.push(AbiParam::new(I32));
+    let mut func = Function::with_name_signature(UserFuncName::default(), sig);
+    let mut fctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut func, &mut fctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let (ctx, f) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+    let ts = b.import_signature(block_sig());
+    let zero = b.ins().iconst(I32, 0);
+    let c = b.ins().call_indirect(ts, f, &[ctx, zero]);
+    let r = b.inst_results(c)[0];
+    b.ins().return_(&[r]);
+    b.seal_all_blocks();
+    b.finalize(isa.frontend_config());
+    func
+}
 
 /// (RSP, adresse, genre : 0 LB, 1 LBU, 2 LH, 3 LHU, 4 LW) → valeur.
 pub const H_LOAD: usize = 0;
@@ -50,16 +86,15 @@ enum Flow {
 /// Traduit le bloc qui commence en `start` ; `code` lit un mot de la mémoire de code.
 pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: usize) -> Built {
     let call_conv = isa.default_call_conv();
-    let mut sig = Signature::new(call_conv);
-    sig.params.push(AbiParam::new(I64));
-    sig.returns.push(AbiParam::new(I32));
-    let mut func = Function::with_name_signature(UserFuncName::default(), sig);
+    let mut func = Function::with_name_signature(UserFuncName::default(), block_sig());
     let mut fctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut func, &mut fctx);
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     let ctx = b.block_params(entry)[0];
+    let acc = b.block_params(entry)[1];
+    let tail_sig = b.import_signature(block_sig());
     let mk = |b: &mut FunctionBuilder, params: &[Type]| -> SigRef {
         let mut s = Signature::new(call_conv);
         s.params.extend(params.iter().map(|&t| AbiParam::new(t)));
@@ -71,12 +106,12 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: 
     let sig2 = mk(&mut b, &[I64, I32, I32]);
     let sig3 = mk(&mut b, &[I64, I32, I32, I32]);
     let sig4 = mk(&mut b, &[I64, I32, I32, I32, I32]);
-    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4, rc: [None; 32], vc: [None; 32], ac: [None; 2] };
+    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4, rc: [None; 32], vc: [None; 32], ac: [None; 2], acc, tail_sig };
     let mut pc = start & 0xFFC;
     let mut count: u32 = 0;
     loop {
         if count as usize >= limit || (count > 0 && pc == 0) {
-            e.exit_const(pc, count);
+            e.exit_const(pc, count, true);
             break;
         }
         let op = code(pc);
@@ -89,11 +124,11 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: 
         match e.instr(op) {
             Flow::Next => pc = (pc + 4) & 0xFFC,
             Flow::EndAfter => {
-                e.exit_const((pc + 4) & 0xFFC, count);
+                e.exit_const((pc + 4) & 0xFFC, count, false);
                 break;
             }
             Flow::Ended => {
-                e.exit_const((pc + 4) & 0xFFC, count);
+                e.exit_const((pc + 4) & 0xFFC, count, false);
                 break;
             }
         }
@@ -126,6 +161,9 @@ struct Emitter<'a> {
     rc: [Option<(Value, bool)>; 32],
     vc: [Option<(Value, bool)>; 32],
     ac: [Option<([Value; 2], bool)>; 2],
+    /// Instructions déjà faites dans cet appel (blocs enchaînés).
+    acc: Value,
+    tail_sig: SigRef,
 }
 
 impl Emitter<'_> {
@@ -771,7 +809,9 @@ impl Emitter<'_> {
         true
     }
 
-    fn exit_dyn(&mut self, target: Value, count: u32) {
+    /// Sortie du bloc vers `target` ; `chain` : le suivant peut être enchaîné (faux après une écriture du
+    /// COP0 ou BREAK : arrêt, DMA, RDP à faire avancer par la boucle).
+    fn exit_dyn(&mut self, target: Value, count: u32, chain: bool) {
         self.flush_all(false);
         let m = self.k(0xFFC);
         let t = self.b.ins().band(target, m);
@@ -784,11 +824,38 @@ impl Emitter<'_> {
         let z = self.b.ins().iconst(I8, 0);
         self.b.ins().store(fl, z, self.ctx, o::DELAY_SLOT);
         let c = self.k(count);
-        self.b.ins().return_(&[c]);
+        let total = self.b.ins().iadd(self.acc, c);
+        if !chain {
+            self.b.ins().return_(&[total]);
+            return;
+        }
+        // Bloc suivant déjà traduit (table rapide) et budget pas épuisé : enchaîné par un appel terminal.
+        let lim = self.b.ins().iconst(I32, CHAIN_BUDGET);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, total, lim);
+        let look = self.b.create_block();
+        let go = self.b.create_block();
+        let out = self.b.create_block();
+        self.b.ins().brif(more, look, &[], out, &[]);
+        self.b.switch_to_block(look);
+        let fp = self.b.ins().load(I64, fl, self.ctx, o::FAST_PTR);
+        let t64 = self.b.ins().uextend(I64, t);
+        let one = self.b.ins().iconst(I64, 1);
+        let off = self.b.ins().ishl(t64, one);
+        let a = self.b.ins().iadd(fp, off);
+        let f = self.b.ins().load(I64, fl, a, 0);
+        let zero = self.b.ins().iconst(I64, 0);
+        let nz = self.b.ins().icmp(IntCC::NotEqual, f, zero);
+        self.b.ins().brif(nz, go, &[], out, &[]);
+        self.b.switch_to_block(go);
+        let ts = self.tail_sig;
+        let ctx = self.ctx;
+        self.b.ins().return_call_indirect(ts, f, &[ctx, total]);
+        self.b.switch_to_block(out);
+        self.b.ins().return_(&[total]);
     }
-    fn exit_const(&mut self, target: u32, count: u32) {
+    fn exit_const(&mut self, target: u32, count: u32, chain: bool) {
         let t = self.k(target);
-        self.exit_dyn(t, count);
+        self.exit_dyn(t, count, chain);
     }
 
     fn instr(&mut self, op: u32) -> Flow {
@@ -994,9 +1061,10 @@ impl Emitter<'_> {
         if let Flow::Ended = flow {
             // BREAK dans le créneau : le RSP s'arrête ; on range quand même la suite.
         }
+        let chain = matches!(flow, Flow::Next);
         let go = |e: &mut Self| match (target, dyn_target) {
-            (Some(t), _) => e.exit_const(t, slot_count),
-            (None, Some(v)) => e.exit_dyn(v, slot_count),
+            (Some(t), _) => e.exit_const(t, slot_count, chain),
+            (None, Some(v)) => e.exit_dyn(v, slot_count, chain),
             _ => unreachable!(),
         };
         match cond {
@@ -1008,7 +1076,7 @@ impl Emitter<'_> {
                 self.b.switch_to_block(yes);
                 go(self);
                 self.b.switch_to_block(no);
-                self.exit_const(link, slot_count);
+                self.exit_const(link, slot_count, chain);
             }
         }
     }
