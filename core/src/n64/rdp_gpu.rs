@@ -669,7 +669,7 @@ impl GpuRdp {
                 for (i, (rw, rh, _)) in dispatch.iter().enumerate() {
                     pass.set_pipeline(&pipes[i]);
                     pass.set_bind_group(0, &bg, &[(i * 256) as u32]);
-                    pass.dispatch_workgroups(*rw, *rh, 1);
+                    pass.dispatch_workgroups(*rw * k, *rh * k, 1);
                 }
             }
             self.queue.submit([enc.finish()]);

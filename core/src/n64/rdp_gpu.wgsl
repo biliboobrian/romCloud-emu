@@ -655,48 +655,43 @@ fn mark(i: u32) {
 // en tuiles : paramètres 13 et 14, largeur : 7) ; listes des tuiles à partir du mot 15 de `bins`.
 @compute @workgroup_size(8, 8)
 fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
-    let g = vec2<u32>((wg.x + par(13u)) * 8u + l.x, (wg.y + par(14u)) * 8u + l.y);
-    let w = par(5u);
-    let rows = par(6u);
-    if g.x >= w || g.y >= rows {
+    // Un fil par pixel fin : une tuile de 8 × 8 pixels natifs fait k × k groupes de 8 × 8 pixels fins
+    // (des fils voisins touchent des pixels voisins : accès groupés à la mémoire).
+    let k = par(4u);
+    let x = (wg.x + par(13u) * k) * 8u + l.x;
+    let y = (wg.y + par(14u) * k) * 8u + l.y;
+    let stride = par(1u);
+    if x >= par(5u) * k || y >= par(6u) * k {
         return;
     }
-    let tile = par(15u) + wg.y * par(7u) + wg.x;
+    let tile = par(15u) + (wg.y / k) * par(7u) + wg.x / k;
     let start = bins[tile];
     let end = bins[tile + 1u];
     if start == end {
         return;
     }
-    let k = par(4u);
-    let stride = par(1u);
     let coff = par(0u);
     let zoff = par(3u);
     has_z = zoff != NONE;
-    for (var sy = 0u; sy < k; sy++) {
-        for (var sx = 0u; sx < k; sx++) {
-            let x = g.x * k + sx;
-            let y = g.y * k + sy;
-            let ci = coff + y * stride + x;
-            col = arena[ci];
-            ctouch = false;
-            ztouch = false;
-            var zi = 0u;
-            if has_z {
-                zi = zoff + y * stride + x;
-                zv = arena[zi];
-            }
-            for (var e = start; e < end; e++) {
-                prim(bins[e], i32(x), i32(y), i32(k));
-            }
-            if ctouch {
-                arena[ci] = col;
-                mark(ci);
-            }
-            if ztouch {
-                arena[zi] = zv;
-                mark(zi);
-            }
-        }
+    let ci = coff + y * stride + x;
+    col = arena[ci];
+    ctouch = false;
+    ztouch = false;
+    var zi = 0u;
+    if has_z {
+        zi = zoff + y * stride + x;
+        zv = arena[zi];
+    }
+    for (var e = start; e < end; e++) {
+        prim(bins[e], i32(x), i32(y), i32(k));
+    }
+    if ctouch {
+        arena[ci] = col;
+        mark(ci);
+    }
+    if ztouch {
+        arena[zi] = zv;
+        mark(zi);
     }
 }
 
