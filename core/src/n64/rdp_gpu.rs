@@ -44,6 +44,8 @@ struct GImg {
     dirty: bool,
     /// Lignes natives dessinées depuis [début, fin) : seules relues.
     rows: (u32, u32),
+    /// Changée à chaque dessin ou report : l'image affichée n'est relue que si elle a changé.
+    version: u64,
 }
 
 pub struct GpuRdp {
@@ -93,6 +95,10 @@ pub struct GpuRdp {
     pending: std::collections::VecDeque<Pending>,
     /// Image demandée à la trame précédente (tampon de lecture, envoi, taille).
     shown: Option<(wgpu::Buffer, wgpu::SubmissionIndex, u32, u32)>,
+    n_sync: u64,
+    /// Dernière image affichée demandée (adresse, version, origine, taille, facteur) et dernière lue.
+    shown_key: Option<(u32, u64, u32, u32, u32, u32)>,
+    last_frame: Option<(Vec<u32>, u32, u32)>,
     t_compile: std::time::Duration,
     t_copy: std::cell::Cell<std::time::Duration>,
 }
@@ -234,6 +240,9 @@ impl GpuRdp {
             readback: std::cell::RefCell::new((readback, 8 << 20)),
             pending: std::collections::VecDeque::new(),
             shown: None,
+            n_sync: 0,
+            shown_key: None,
+            last_frame: None,
             t_compile: Default::default(),
             t_copy: Default::default(),
         })
@@ -397,7 +406,7 @@ impl GpuRdp {
         }
         let off = self.next_off;
         self.next_off += size;
-        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0) });
+        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0), version: 0 });
         off
     }
 
@@ -438,6 +447,9 @@ impl GpuRdp {
         if io.is_empty() {
             return;
         }
+        if let Some(im) = self.images.get_mut(&addr) {
+            im.version += 1;
+        }
         let k = self.k;
         let (gx, gy, line) = Self::groups(width * ROWS);
         let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, ROWS, 0, 0, 0, 0, 0, line, 0, 0, 0]);
@@ -469,6 +481,7 @@ impl GpuRdp {
         }
         if let Some(i) = self.images.get_mut(&color.0) {
             i.dirty = true;
+            i.version += 1;
         }
         if let Some(za) = z {
             if let Some(i) = self.images.get_mut(&za) {
@@ -711,6 +724,9 @@ impl GpuRdp {
 
     fn resolve_mode(&mut self, rdram: &mut [u8], sync: bool) {
         self.flush();
+        if sync {
+            self.n_sync += 1;
+        }
         let t0 = std::time::Instant::now();
         self.prof_n[2] += 1;
         // Les recopies en attente passent d'abord (dans l'ordre) ; toutes si celle-ci doit être immédiate.
@@ -719,9 +735,9 @@ impl GpuRdp {
         self.prof[2] += t0.elapsed();
         if self.prof_n[2] % 500 == 0 && (cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some()) {
             log_line(&format!(
-                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} en {:.2} s, affichages {} en {:.2} s",
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s",
                 self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
-                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64()
+                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64()
             ));
         }
     }
@@ -863,6 +879,22 @@ impl GpuRdp {
 
     fn present_inner(&mut self, origin: u32, bpp: u32, fb_w: u32, w: u32, h: u32) -> Option<(Vec<u32>, u32, u32)> {
         let (&addr, img) = self.images.iter().filter(|(a, i)| i.bpp == bpp && i.width == fb_w && origin >= **a && origin < **a + i.width * ROWS * i.bpp).max_by_key(|(a, _)| **a)?;
+        // Même image, pas redessinée : la dernière copie sert (Zelda calcule une image toutes les deux ou
+        // trois trames du VI ; la relire à chaque trame coûtait autant que de la dessiner).
+        let key = (addr, img.version, origin, w, h, self.k);
+        if self.shown_key == Some(key) {
+            if let Some((buf, pidx, pw, ph)) = self.shown.take() {
+                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(pidx), timeout: None });
+                if let Ok(v) = buf.slice(..).get_mapped_range() {
+                    self.last_frame = Some((bytemuck::cast_slice::<u8, u32>(&v).to_vec(), pw, ph));
+                }
+                buf.unmap();
+            }
+            if let Some(f) = &self.last_frame {
+                return Some(f.clone());
+            }
+        }
+        self.shown_key = Some(key);
         let off_px = (origin - addr) / bpp;
         let (row, colm) = (off_px / img.width, off_px % img.width);
         let k = self.k;
@@ -890,7 +922,9 @@ impl GpuRdp {
         let idx = self.queue.submit([enc.finish()]);
         dst.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let prev = self.shown.replace((dst, idx, ow, oh));
-        let (buf, pidx, pw, ph) = prev?;
+        let Some((buf, pidx, pw, ph)) = prev else {
+            return self.last_frame.clone();
+        };
         let t0 = std::time::Instant::now();
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(pidx), timeout: None });
         self.t_wait.set(self.t_wait.get() + t0.elapsed());
@@ -901,6 +935,7 @@ impl GpuRdp {
         };
         buf.unmap();
         self.t_copy.set(self.t_copy.get() + t1.elapsed());
+        self.last_frame = Some((out.clone(), pw, ph));
         Some((out, pw, ph))
     }
 }

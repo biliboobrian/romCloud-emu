@@ -54,7 +54,7 @@ pub struct Rdp {
     scissor: (i32, i32, i32, i32),
     /// RDRAM dessinée depuis la dernière recopie [début, fin) : une texture chargée de là exige que
     /// l'image native soit d'abord tirée de celle du processeur graphique.
-    drawn: (u32, u32),
+    drawn: Vec<(u32, u32)>,
     /// Dessin sur le processeur graphique.
     pub gpu: Option<std::sync::Arc<std::sync::Mutex<super::rdp_gpu::GpuRdp>>>,
     /// Générations de l'état et de la TMEM (le processeur graphique n'en note une copie qu'au changement).
@@ -81,7 +81,7 @@ impl Default for Rdp {
             prim_lod_frac: 0,
             prim_z: 0,
             scissor: (0, 0, 320 << 2, 240 << 2),
-            drawn: (u32::MAX, 0),
+            drawn: Vec::new(),
             gpu: None,
             state_gen: 1,
             tmem_gen: 1,
@@ -233,32 +233,53 @@ impl Rdp {
     fn note_drawn(&mut self) {
         let img = &self.color_image;
         let bpp = if img.size == 3 { 4 } else { 2 };
-        let end = img.addr + img.width * bpp * ((self.scissor.3 as u32 >> 2) + 1);
-        self.drawn = (self.drawn.0.min(img.addr), self.drawn.1.max(end));
+        let r = (img.addr, img.addr + img.width * bpp * ((self.scissor.3 as u32 >> 2) + 1));
+        // Une zone par image (une seule zone pour toutes couvrait, chez Zelda, des mégaoctets entre la
+        // profondeur et l'image, où sont les textures : presque chaque chargement imposait une recopie).
+        match self.drawn.iter_mut().find(|d| d.0 == r.0) {
+            Some(d) => d.1 = d.1.max(r.1),
+            None => self.drawn.push(r),
+        }
     }
 
-    /// La commande (chargement de texture) lit-elle de la RDRAM dessinée depuis la dernière
-    /// synchronisation ? Si oui, la zone est oubliée : l'appelant synchronise les fils avant.
+    /// La commande (chargement de texture) lit-elle de la RDRAM dessinée depuis la dernière recopie ? Si
+    /// oui, l'image native est d'abord tirée de celle du processeur graphique (recopie immédiate).
     pub fn needs_sync(&mut self, w: &[u64], rdram: &mut [u8]) -> bool {
         let cmd = ((w[0] >> 56) & 0x3F) as u32;
-        if !matches!(cmd, 0x30 | 0x33 | 0x34) || self.drawn.0 >= self.drawn.1 {
+        if !matches!(cmd, 0x30 | 0x33 | 0x34) || self.drawn.is_empty() {
             return false;
         }
+        let w0 = w[0];
         let img = &self.tex_image;
-        let bpp = [1u32, 1, 2, 4][img.size as usize];
-        // Étendue lue (large) : 1024 lignes d'au plus la largeur de l'image.
-        let start = img.addr;
-        let end = start + (img.width * bpp).max(8) * 1024;
-        if start < self.drawn.1 && end > self.drawn.0 {
-            self.drawn = (u32::MAX, 0);
-            // L'image native est d'abord tirée de celle du processeur graphique.
-            if let Some(g) = &self.gpu {
-                g.lock().unwrap().resolve(rdram);
+        let bpp_x2 = [1u32, 2, 4, 8][img.size as usize];
+        let sl = ((w0 >> 44) & 0xFFF) as u32;
+        let tl = ((w0 >> 32) & 0xFFF) as u32;
+        let sh = ((w0 >> 12) & 0xFFF) as u32;
+        let th = (w0 & 0xFFF) as u32;
+        // Octets lus par le chargement.
+        let (start, end) = match cmd {
+            0x30 => {
+                let (a, b) = (sl >> 2, sh >> 2);
+                (img.addr + a * 2, img.addr + (b + 1) * 2)
             }
-            true
-        } else {
-            false
+            0x33 => {
+                let texels = sh.saturating_sub(sl) + 1;
+                let s0 = img.addr + (tl * img.width + sl) * bpp_x2 / 2;
+                (s0, s0 + (texels * bpp_x2).div_ceil(2).max(8))
+            }
+            _ => {
+                let (sl, tl, sh, th) = (sl >> 2, tl >> 2, sh >> 2, th >> 2);
+                (img.addr + (tl * img.width + sl) * bpp_x2 / 2, img.addr + (th * img.width + sh + 1) * bpp_x2 / 2)
+            }
+        };
+        if !self.drawn.iter().any(|d| start < d.1 && end > d.0) {
+            return false;
         }
+        self.drawn.clear();
+        if let Some(g) = &self.gpu {
+            g.lock().unwrap().resolve(rdram);
+        }
+        true
     }
 
     fn cycle_type(&self) -> u32 {
