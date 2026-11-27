@@ -16,6 +16,10 @@ pub enum Filter {
     /// xBRZ appliqué à chaque plan séparément (sprites, décors) puis recomposé, si le système le permet
     /// (Super Nintendo) ; sinon comme `Xbrz`.
     XbrzLayers(u8),
+    /// « Lissage net » (images en 3D) : chaque pixel répété k × k fois, k entier le plus grand qui tient
+    /// dans la hauteur d'affichage donnée ; l'écran ne lisse plus que le petit reste de l'agrandissement
+    /// (au lieu d'étirer l'image entière en la floutant).
+    Sharp(u16),
 }
 
 impl Filter {
@@ -26,7 +30,17 @@ impl Filter {
             3 => Filter::Scale4x,
             4..=8 => Filter::Xbrz((i - 2) as u8),
             9..=13 => Filter::XbrzLayers((i - 7) as u8),
+            // 1000 + hauteur d'affichage en pixels.
+            1000..=9000 => Filter::Sharp((i - 1000) as u16),
             _ => Filter::None,
+        }
+    }
+
+    /// Facteur d'agrandissement pour une image de hauteur `h`.
+    pub fn factor_for(self, h: usize) -> usize {
+        match self {
+            Filter::Sharp(t) => (t as usize / h.max(1)).clamp(1, 8),
+            f => f.factor(),
         }
     }
     pub fn factor(self) -> usize {
@@ -36,6 +50,7 @@ impl Filter {
             Filter::Scale3x => 3,
             Filter::Scale4x => 4,
             Filter::Xbrz(n) | Filter::XbrzLayers(n) => n as usize,
+            Filter::Sharp(_) => 1,
         }
     }
 }
@@ -65,6 +80,30 @@ pub fn apply(filter: Filter, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>
             let n = (n as usize).clamp(2, 6);
             crate::xbrz::scale(n, &src[..w * h], w, h, out);
             (w * n, h * n)
+        }
+        Filter::Sharp(_) => {
+            let k = filter.factor_for(h);
+            nearest(src, w, h, k, out);
+            (w * k, h * k)
+        }
+    }
+}
+
+/// Chaque pixel répété k × k fois (lignes recopiées entières).
+fn nearest(src: &[u32], w: usize, h: usize, k: usize, out: &mut Vec<u32>) {
+    let ow = w * k;
+    out.resize(ow * h * k, 0);
+    for y in 0..h {
+        let row = &src[y * w..(y + 1) * w];
+        let first = y * k * ow;
+        {
+            let dst = &mut out[first..first + ow];
+            for (x, &p) in row.iter().enumerate() {
+                dst[x * k..(x + 1) * k].fill(p);
+            }
+        }
+        for r in 1..k {
+            out.copy_within(first..first + ow, first + r * ow);
         }
     }
 }

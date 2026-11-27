@@ -113,7 +113,7 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_lastError(env: Env, _
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_size(_: Env, _: JObject, h: i64) -> i32 {
     handle(h).map(|h| {
         let i = h.machine.info();
-        let f = h.filter.factor() as u32;
+        let f = h.filter.factor_for(i.height as usize) as u32;
         (((i.width * f) << 16) | (i.height * f)) as i32
     }).unwrap_or(0)
 }

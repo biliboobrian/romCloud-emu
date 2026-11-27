@@ -61,7 +61,11 @@ class PlayActivity : Activity() {
         screen.smooth = filterPref() != 0
         pad = VirtualPad(this, system) { padMask = it }
         pad.visibility = if (Controllers.gamepadConnected(this) || !prefs().getBoolean("pad_visible", true)) View.GONE else View.VISIBLE
-        screen.onLayoutGame = { bottom -> pad.gameBottom = bottom }
+        screen.onLayoutGame = { bottom ->
+            pad.gameBottom = bottom
+            // Lissage net : facteur selon la place de l'image (rotation, taille de la fenêtre).
+            if (handle != 0L) Native.setFilter(handle, nativeFilter(filterPref()))
+        }
         val root = FrameLayout(this)
         root.addView(screen, FrameLayout.LayoutParams(-1, -1))
         root.addView(pad, FrameLayout.LayoutParams(-1, -1))
@@ -210,11 +214,16 @@ class PlayActivity : Activity() {
     /** Choix gardé (lissé par défaut en 3D ; un ancien filtre devient « lissé »). */
     private fun filterPref(): Int {
         val v = prefs().getInt("filter_${system.id}", if (threeD()) 1 else 0)
-        return if (threeD()) minOf(v, 1) else v
+        return if (threeD()) (if (v > 2) 1 else v) else v
     }
 
     /** Filtre du moteur pour un choix du menu. */
-    private fun nativeFilter(choice: Int) = if (threeD()) 0 else choice
+    private fun nativeFilter(choice: Int) = when {
+        !threeD() -> choice
+        // Lissage net : pixels répétés jusqu'à la hauteur affichée (moteur : 1000 + hauteur).
+        choice == 2 && ::screen.isInitialized && screen.gameHeight > 0 -> 1000 + screen.gameHeight
+        else -> 0
+    }
 
     /** Agrandissement de l'image (Scale2x à Scale4x, xBRZ ×2 à ×6, par plans), gardé par système. */
     private fun showFilters() {
@@ -403,7 +412,7 @@ class PlayActivity : Activity() {
         /** Images d'avance permises à l'émulation sur l'horaire. */
         const val AHEAD = 2
         const val EXTRA_GAME = "game"
-        val SMOOTH_ONLY = arrayOf("Aucun (pixels nets)", "Lissé (écran)")
+        val SMOOTH_ONLY = arrayOf("Aucun (pixels nets)", "Lissé (écran)", "Lissé net")
         val FILTERS = arrayOf("Aucun (pixels nets)", "Scale2x", "Scale3x", "Scale4x", "xBRZ ×2", "xBRZ ×3", "xBRZ ×4", "xBRZ ×5", "xBRZ ×6")
         /** xBRZ sur chaque plan (sprites et décors séparés), indices 9 à 13 du moteur. */
         val LAYER_FILTERS = arrayOf("xBRZ ×2 par plans", "xBRZ ×3 par plans", "xBRZ ×4 par plans", "xBRZ ×5 par plans", "xBRZ ×6 par plans")
@@ -444,6 +453,9 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
         }
     private val dst = RectF()
     var onLayoutGame: ((Float) -> Unit)? = null
+    /** Hauteur de l'image à l'écran, en pixels. */
+    var gameHeight = 0
+        private set
 
     /** Nouvelle image (thread de l'émulation), à montrer à `at` (System.nanoTime) ; attend une place libre. */
     fun submit(frame: ByteBuffer, at: Long) {
@@ -471,6 +483,7 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
         val left = (w - dw) / 2
         val top = if (portrait) h * 0.04f else (h - dh) / 2
         dst.set(left, top, left + dw, top + dh)
+        gameHeight = dh.toInt()
         onLayoutGame?.invoke(if (portrait) dst.bottom else 0f)
     }
 
