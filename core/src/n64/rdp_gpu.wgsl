@@ -711,13 +711,20 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     let stride = par(1u);
     let off = par(0u);
     var hit = false;
+    // Les k bits d'une ligne fine testés et effacés d'un coup (atomicAnd rend l'ancienne valeur) : k
+    // opérations au lieu de 2k² (elles coûtaient ~10 % du temps à ×4 sur le téléphone).
     for (var sy = 0u; sy < k; sy++) {
-        for (var sx = 0u; sx < k; sx++) {
-            let b = off + (ny * k + sy) * stride + nx * k + sx;
-            let bit = 1u << (b & 31u);
-            if (atomicLoad(&touched[b >> 5u]) & bit) != 0u {
+        let b = off + (ny * k + sy) * stride + nx * k;
+        let o = b & 31u;
+        let n0 = min(k, 32u - o);
+        let m0 = select((1u << n0) - 1u, 0xFFFFFFFFu, n0 == 32u) << o;
+        if (atomicAnd(&touched[b >> 5u], ~m0) & m0) != 0u {
+            hit = true;
+        }
+        if n0 < k {
+            let m1 = (1u << (k - n0)) - 1u;
+            if (atomicAnd(&touched[(b >> 5u) + 1u], ~m1) & m1) != 0u {
                 hit = true;
-                atomicAnd(&touched[b >> 5u], ~bit);
             }
         }
     }

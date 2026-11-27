@@ -89,6 +89,7 @@ pub struct GpuRdp {
     st_tiles: u64,
     st_maxlist: u64,
     st_runs: u64,
+    st_launched: u64,
     /// Tampons gardés : primitives, états, TMEM, listes, paramètres ; et leur groupe de liaisons.
     pool: [Option<(wgpu::Buffer, u64)>; 5],
     pool_bg: Option<wgpu::BindGroup>,
@@ -239,6 +240,7 @@ impl GpuRdp {
             st_entries: 0,
             st_tiles: 0,
             st_maxlist: 0,
+            st_launched: 0,
             st_runs: 0,
             pool: Default::default(),
             pool_bg: None,
@@ -604,6 +606,7 @@ impl GpuRdp {
                 continue;
             }
             let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+            self.st_launched += (rw * rh) as u64;
             let nt = (rw * rh) as usize;
             let mut counts = vec![0u32; nt];
             for bx in &self.boxes[*a..*b] {
@@ -743,8 +746,8 @@ impl GpuRdp {
         self.prof[2] += t0.elapsed();
         if self.prof_n[2] % 500 == 0 && (cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some()) {
             log_line(&format!(
-                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s",
-                self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s",
+                self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_launched, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
                 self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64()
             ));
         }
