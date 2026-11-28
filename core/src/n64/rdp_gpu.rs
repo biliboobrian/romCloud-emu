@@ -699,6 +699,8 @@ impl GpuRdp {
         let mut bins: Vec<u32> = Vec::new();
         let mut params: Vec<u32> = Vec::new();
         let mut dispatch: Vec<(u32, u32, [u32; 22])> = Vec::new();
+        let mut tiles: Vec<u32> = Vec::new();
+        let mut tstart: Vec<usize> = Vec::new();
         for (a, b, key) in &runs {
             let (mut rx0, mut ry0, mut rx1, mut ry1) = (u32::MAX, u32::MAX, 0, 0);
             for bx in &self.boxes[*a..*b] {
@@ -717,14 +719,29 @@ impl GpuRdp {
             self.st_launched += (rw * rh) as u64;
             let nt = (rw * rh) as usize;
             let mut counts = vec![0u32; nt];
-            for bx in &self.boxes[*a..*b] {
-                let (x0, y0, x1, y1) = clampb(bx);
+            // Tuiles de chaque primitive : celles de son rectangle englobant, sauf (triangles) celles que
+            // le triangle ne peut pas toucher (grands triangles : beaucoup de tuiles de la boîte hors du
+            // triangle, dont chaque fil calculait les bords pour rien). Gardées pour le remplissage.
+            tiles.clear();
+            tstart.clear();
+            for pi in *a..*b {
+                tstart.push(tiles.len());
+                let (x0, y0, x1, y1) = clampb(&self.boxes[pi]);
+                let pw = &self.prims[pi * PW..(pi + 1) * PW];
+                let tri = pw[0] == 0 && (x1 - x0) * (y1 - y0) > 2;
                 for ty in y0..y1 {
+                    let span = if tri { tri_rows(pw, (ty * TILE) as f32, ((ty + 1) * TILE) as f32) } else { Some((f32::MIN, f32::MAX)) };
+                    let Some((lo, hi)) = span else { continue };
                     for tx in x0..x1 {
-                        counts[((ty - ry0) * rw + tx - rx0) as usize] += 1;
+                        if lo < ((tx + 1) * TILE) as f32 + 1.0 && hi > (tx * TILE) as f32 - 1.0 {
+                            let t = (ty - ry0) * rw + tx - rx0;
+                            counts[t as usize] += 1;
+                            tiles.push(t);
+                        }
                     }
                 }
             }
+            tstart.push(tiles.len());
             let base = bins.len();
             let mut acc = (base + nt + 1) as u32;
             bins.resize(base + nt + 1, 0);
@@ -735,14 +752,11 @@ impl GpuRdp {
             bins[base + nt] = acc;
             let mut fill: Vec<u32> = bins[base..base + nt].to_vec();
             bins.resize(acc as usize, 0);
-            for pi in *a..*b {
-                let (x0, y0, x1, y1) = clampb(&self.boxes[pi]);
-                for ty in y0..y1 {
-                    for tx in x0..x1 {
-                        let t = ((ty - ry0) * rw + tx - rx0) as usize;
-                        bins[fill[t] as usize] = pi as u32;
-                        fill[t] += 1;
-                    }
+            for (j, pi) in (*a..*b).enumerate() {
+                for &t in &tiles[tstart[j]..tstart[j + 1]] {
+                    let t = t as usize;
+                    bins[fill[t] as usize] = pi as u32;
+                    fill[t] += 1;
                 }
             }
             self.st_entries += (acc as usize - (base + nt + 1)) as u64;
@@ -1222,4 +1236,39 @@ impl GpuRdp {
         self.last_frame = Some((out.clone(), pw, ph));
         Some((out, pw, ph))
     }
+}
+
+/// Étendue en x (pixels natifs) d'un triangle (mots de la primitive) sur les lignes [y0, y1] : min et
+/// max de ses bords aux extrémités de chaque morceau (bords linéaires : extrêmes aux extrémités), ou None
+/// s'il n'a aucune ligne là. Prudente : le nuanceur ne garde que les pixels entre les bords.
+fn tri_rows(w: &[u32], y0: f32, y1: f32) -> Option<(f32, f32)> {
+    let f = |i: usize| f32::from_bits(w[i]);
+    let (yh, ym, yl, y_top) = (f(4), f(5), f(6), f(7));
+    let (xh, dxhdy, xm, dxmdy, xl, dxldy) = (f(8), f(9), f(10), f(11), f(12), f(13));
+    let ya = y0.max(yh) - 0.5;
+    let yb = y1.min(yl) + 0.5;
+    if y1 < yh || y0 >= yl {
+        return None;
+    }
+    let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+    let mut at = |x: f32| {
+        lo = lo.min(x);
+        hi = hi.max(x);
+    };
+    for y in [ya, yb] {
+        at(xh + dxhdy * (y - y_top));
+    }
+    // Bord court du haut sur [ya, min(yb, ym)], du bas sur [max(ya, ym), yb] (les deux à ym).
+    if ya < ym {
+        at(xm + dxmdy * (ya - y_top));
+        at(xm + dxmdy * (yb.min(ym) - y_top));
+    }
+    if yb >= ym {
+        at(xl + dxldy * (ya.max(ym) - ym));
+        at(xl + dxldy * (yb - ym));
+    }
+    if !(lo.is_finite() && hi.is_finite()) {
+        return Some((f32::MIN, f32::MAX));
+    }
+    Some((lo, hi))
 }
