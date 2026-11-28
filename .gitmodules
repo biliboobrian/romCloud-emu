@@ -1,0 +1,3 @@
+[submodule "app/third_party/libadrenotools"]
+	path = app/third_party/libadrenotools
+	url = https://github.com/bylaws/libadrenotools

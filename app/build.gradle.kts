@@ -32,6 +32,16 @@ android {
         ndk { abiFilters += "arm64-v8a" }
     }
 
+    // libadrenotools (pilote Vulkan fourni : Turnip), voir src/main/cpp/CMakeLists.txt.
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+    // Bibliothèques extraites de l'APK (nativeLibraryDir) : libadrenotools y charge ses relais.
+    packaging { jniLibs.useLegacyPackaging = true }
+
     signingConfigs {
         if (releaseStoreFile != null) {
             create("release") {

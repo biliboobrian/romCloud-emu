@@ -51,7 +51,16 @@ pub fn instance(path: &str) -> Result<wgpu::Instance, String> {
         let mut gipa: *const c_void = std::ptr::null();
         // Par libadrenotools (dossier de libadrenotools.so et de ses relais : RCE_ADRENOTOOLS_DIR) : le
         // chargeur Vulkan d'Android ouvert avec le pilote glissé dessous, surfaces Android comprises.
-        if let Some(dir) = std::env::var("RCE_ADRENOTOOLS_DIR").ok().filter(|d| !d.is_empty()) {
+        // Une seule fois par processus (espace de noms et relais installés pour de bon) : le chargeur
+        // ouvert est gardé, pour ce pilote seulement.
+        static OPENED: std::sync::Mutex<Option<(String, usize)>> = std::sync::Mutex::new(None);
+        let mut opened = OPENED.lock().unwrap();
+        if let Some((p, g)) = opened.as_ref() {
+            if p != path {
+                return Err("autre pilote déjà chargé : relancer l'application".into());
+            }
+            gipa = *g as *const c_void;
+        } else if let Some(dir) = std::env::var("RCE_ADRENOTOOLS_DIR").ok().filter(|d| !d.is_empty()) {
             let dir = if dir.ends_with('/') { dir } else { format!("{dir}/") };
             let lib = libc::dlopen(CString::new(format!("{dir}libadrenotools.so")).unwrap().as_ptr(), libc::RTLD_NOW);
             if lib.is_null() {
@@ -74,7 +83,11 @@ pub fn instance(path: &str) -> Result<wgpu::Instance, String> {
                 return Err(format!("adrenotools_open_libvulkan : {}", dl_error()));
             }
             gipa = libc::dlsym(loader, c"vkGetInstanceProcAddr".as_ptr());
+            if !gipa.is_null() {
+                *opened = Some((path.to_string(), gipa as usize));
+            }
         }
+        drop(opened);
         let c = CString::new(path).map_err(|e| e.to_string())?;
         let lib = if gipa.is_null() { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) } else { std::ptr::null_mut() };
         if gipa.is_null() && lib.is_null() {
@@ -244,7 +257,7 @@ mod kgsl {
                         unsafe {
                             let w: vk::PFN_vkWaitForFences = real(&WAIT);
                             let f = vk::Fence::from_raw(f);
-                            w(vk::Device::from_raw(dev), 1, &f, vk::TRUE, u64::MAX);
+                            let _ = w(vk::Device::from_raw(dev), 1, &f, vk::TRUE, u64::MAX);
                         }
                         let mut d = DONE.lock().unwrap();
                         *d = (*d).max(seq);

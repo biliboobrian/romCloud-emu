@@ -52,6 +52,7 @@ class PlayActivity : Activity() {
         game = g
         system = s
         controllers = Controllers(this, system)
+        VulkanDrivers.applyEnv(this)
         handle = Native.open(system.id, game.rom.absolutePath, game.dir.absolutePath, true)
         if (handle == 0L) {
             Toast.makeText(this, "Lancement impossible : ${Native.lastError()}", Toast.LENGTH_LONG).show()

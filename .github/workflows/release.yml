@@ -26,6 +26,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # libadrenotools (app/third_party) et liblinkernsbypass.
+          submodules: recursive
 
       - uses: actions/setup-java@v6
         with:

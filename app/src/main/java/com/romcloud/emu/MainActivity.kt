@@ -24,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
@@ -31,6 +32,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -56,6 +59,7 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        VulkanDrivers.applyEnv(this)
         val library = GameLibrary(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF9BBC0F), secondary = Color(0xFFB0305C))) {
@@ -88,6 +92,7 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
     var message by remember { mutableStateOf<String?>(null) }
     var menuFor by remember { mutableStateOf<Game?>(null) }
     var changeSystemFor by remember { mutableStateOf<Game?>(null) }
+    var drivers by remember { mutableStateOf(false) }
 
     fun refresh() {
         games = library.list()
@@ -120,7 +125,12 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
     }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("RomCloud Emu") }) },
+        topBar = {
+            TopAppBar(
+                title = { Text("RomCloud Emu") },
+                actions = { IconButton(onClick = { drivers = true }) { Icon(Icons.Default.Memory, "Pilote Vulkan") } },
+            )
+        },
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = { picker.launch(arrayOf("*/*")) },
@@ -211,6 +221,7 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
             onDismiss = { changeSystemFor = null },
         )
     }
+    if (drivers) DriverDialog(onDismiss = { drivers = false })
     busy?.let { text ->
         AlertDialog(
             onDismissRequest = {},
@@ -239,5 +250,59 @@ private fun SystemChoice(title: String, text: String, systems: List<EmuSystem>, 
             }
         },
         confirmButton = { TextButton(onClick = onDismiss) { Text("Annuler") } },
+    )
+}
+
+/** Pilote Vulkan du dessin de la Nintendo 64 : celui du système, ou un pilote importé (Turnip…). */
+@Composable
+private fun DriverDialog(onDismiss: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var list by remember { mutableStateOf(VulkanDrivers.list(context)) }
+    var chosen by remember { mutableStateOf(VulkanDrivers.selected(context)?.id) }
+    var error by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val r = withContext(Dispatchers.IO) {
+                runCatching { context.contentResolver.openInputStream(uri)!!.use { VulkanDrivers.import(context, it) } }
+            }
+            r.onSuccess { list = VulkanDrivers.list(context) }.onFailure { error = it.message ?: "paquet illisible" }
+        }
+    }
+    fun choose(d: VulkanDriver?) {
+        VulkanDrivers.select(context, d)
+        chosen = d?.id
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Pilote Vulkan") },
+        text = {
+            Column {
+                Text("Dessin de la Nintendo 64 sur le processeur graphique. Un pilote importé (paquet .zip de Turnip pour Adreno) sert aux jeux lancés ensuite.", fontSize = 13.sp, color = Color.Gray)
+                Spacer(Modifier.size(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    RadioButton(selected = chosen == null, onClick = { choose(null) })
+                    Text("Pilote du système")
+                }
+                list.forEach { d ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioButton(selected = chosen == d.id, onClick = { choose(d) })
+                        Column(Modifier.weight(1f)) {
+                            Text(d.name)
+                            if (d.version.isNotEmpty()) Text(d.version, fontSize = 12.sp, color = Color.Gray)
+                        }
+                        TextButton(onClick = {
+                            VulkanDrivers.delete(context, d)
+                            list = VulkanDrivers.list(context)
+                            chosen = VulkanDrivers.selected(context)?.id
+                        }) { Text("Supprimer", color = MaterialTheme.colorScheme.error) }
+                    }
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 13.sp) }
+                TextButton(onClick = { picker.launch(arrayOf("application/zip", "application/octet-stream", "*/*")) }) { Text("Importer un pilote (.zip)") }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Fermer") } },
     )
 }

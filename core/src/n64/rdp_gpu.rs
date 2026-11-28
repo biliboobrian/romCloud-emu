@@ -178,9 +178,13 @@ impl GpuRdp {
     pub fn new(k: u32, dir: Option<&std::path::Path>) -> Result<GpuRdp, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
-        // Pilote Vulkan fourni (Turnip) : RCE_VULKAN_DRIVER = chemin de sa bibliothèque.
+        // Pilote Vulkan fourni (Turnip) : RCE_VULKAN_DRIVER = chemin de sa bibliothèque ; celui du système
+        // s'il ne se charge pas.
         let instance = match std::env::var("RCE_VULKAN_DRIVER") {
-            Ok(path) if !path.is_empty() => crate::vk_driver::instance(&path).map_err(|e| format!("pilote {path} : {e}"))?,
+            Ok(path) if !path.is_empty() => crate::vk_driver::instance(&path).unwrap_or_else(|e| {
+                log_line(&format!("pilote Vulkan {path} : {e} ; pilote du système"));
+                wgpu::Instance::new(desc)
+            }),
             _ => wgpu::Instance::new(desc),
         };
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
