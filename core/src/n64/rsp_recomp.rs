@@ -590,6 +590,88 @@ impl Emitter<'_> {
         true
     }
 
+    /// MFC2 (tout élément), MTC2 (élément pair), CFC2, CTC2 traduits (mêmes effets que `Rsp::cop2`) ;
+    /// faux si le cas passe par le runtime.
+    fn cop2_move(&mut self, op: u32) -> bool {
+        let rs = (op >> 21) & 31;
+        let rt = ((op >> 16) & 31) as usize;
+        let rd = (op >> 11) & 31;
+        let e = (op >> 7) & 15;
+        let fl = MemFlagsData::trusted();
+        let flags = |rd: u32| match rd & 3 {
+            0 => (o::VCO_NE, Some(o::VCO_C)),
+            1 => (o::VCC_HI, Some(o::VCC_LO)),
+            _ => (o::VCE, None),
+        };
+        match rs {
+            0 => {
+                let v = self.load_v(rd);
+                let x = if e & 1 == 0 {
+                    let h = self.b.ins().extractlane(v, (e >> 1) as u8);
+                    self.b.ins().sextend(I32, h)
+                } else {
+                    // Octet bas de l'élément e/2 en haut, octet haut de l'élément suivant (modulo 8) en bas.
+                    let a = self.b.ins().extractlane(v, (e >> 1) as u8);
+                    let b = self.b.ins().extractlane(v, (((e + 1) & 15) >> 1) as u8);
+                    let a = self.b.ins().uextend(I32, a);
+                    let b = self.b.ins().uextend(I32, b);
+                    let s8 = self.k(8);
+                    let hi = self.b.ins().ishl(a, s8);
+                    let lo = self.b.ins().ushr(b, s8);
+                    let w = self.b.ins().bor(hi, lo);
+                    let s16 = self.k(16);
+                    let w = self.b.ins().ishl(w, s16);
+                    self.b.ins().sshr(w, s16)
+                };
+                self.set_r(rt, x);
+                true
+            }
+            4 if e & 1 == 0 => {
+                let t = self.r(rt);
+                let h = self.b.ins().ireduce(I16, t);
+                let v = self.load_v(rd);
+                let v = self.b.ins().insertlane(v, h, (e >> 1) as u8);
+                self.store_v(rd, v);
+                true
+            }
+            2 => {
+                let (hi_off, lo_off) = flags(rd);
+                let x = match lo_off {
+                    Some(lo_off) => {
+                        let hi = self.b.ins().uload8(I32, fl, self.ctx, hi_off);
+                        let lo = self.b.ins().uload8(I32, fl, self.ctx, lo_off);
+                        let s8 = self.k(8);
+                        let hi = self.b.ins().ishl(hi, s8);
+                        let w = self.b.ins().bor(hi, lo);
+                        let s16 = self.k(16);
+                        let w = self.b.ins().ishl(w, s16);
+                        self.b.ins().sshr(w, s16)
+                    }
+                    None => self.b.ins().uload8(I32, fl, self.ctx, hi_off),
+                };
+                self.set_r(rt, x);
+                true
+            }
+            6 => {
+                let t = self.r(rt);
+                let (hi_off, lo_off) = flags(rd);
+                match lo_off {
+                    Some(lo_off) => {
+                        self.b.ins().istore8(fl, t, self.ctx, lo_off);
+                        let s8 = self.k(8);
+                        let hi = self.b.ins().ushr(t, s8);
+                        self.b.ins().istore8(fl, hi, self.ctx, hi_off);
+                    }
+                    None => {
+                        self.b.ins().istore8(fl, t, self.ctx, hi_off);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn vfl() -> MemFlagsData {
         MemFlagsData::new().with_notrap()
     }
@@ -1224,6 +1306,8 @@ impl Emitter<'_> {
                     let a = [(op >> 21) & 15, (op >> 16) & 31, (op >> 11) & 31, (op >> 6) & 31].map(|v| self.k(v));
                     let s = self.sig4;
                     self.call(s, H_VU + (op & 63) as usize, &[ctx, a[0], a[1], a[2], a[3]]);
+                } else if self.cop2_move(op) {
+                    // Transfert avec un registre scalaire traduit.
                 } else {
                     let opv = self.k(op);
                     let s = self.sig1;
