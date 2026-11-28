@@ -330,6 +330,13 @@ impl Emitter<'_> {
         let e = ((op >> 7) & 15) as i32;
         let base = ((op >> 21) & 31) as usize;
         let vt = ((op >> 16) & 31) as i32;
+        match (kind, load) {
+            (4 | 5, true) => return self.vec_load_qr(op),
+            (6 | 7, true) => return self.vec_load_pu(op),
+            (0..=3, _) if kind == 0 || e & 1 != 0 || e as u32 + (1 << kind) > 16 => return self.vec_mem_bytes(op, load),
+            (6 | 7, false) => return self.vec_mem_bytes(op, load),
+            _ => {}
+        }
         let size: u32 = match kind {
             1 => 2,
             2 => 4,
@@ -399,6 +406,185 @@ impl Emitter<'_> {
     // Registres : 8 éléments de 16 bits (I16X8, élément 0 en tête). Accumulateur : bits 47-16 et 15-0
     // de chaque élément dans deux tableaux de 8 × i32, traités en deux moitiés I32X4 (éléments 0-3 et
     // 4-7). Mêmes résultats que `Rsp::vu_exec` (vérifiable avec N64_VERIFY_RSP).
+
+    /// Adresse en DMEM (12 bits) d'un LWC2/SWC2 : base + décalage × `scale` ; le registre de base est
+    /// écrit dans l'état (le runtime le relit sur le chemin lent).
+    fn vec_addr(&mut self, op: u32, scale: i32) -> Value {
+        let base = ((op >> 21) & 31) as usize;
+        let off = (((op & 0x7F) as i32) << 25 >> 25) * scale;
+        self.flush_r(base);
+        let b = self.r(base);
+        let o_ = self.k(off as u32);
+        let addr = self.b.ins().iadd(b, o_);
+        let m = self.k(0xFFF);
+        self.b.ins().band(addr, m)
+    }
+
+    fn bytes16(&mut self, bytes: [u8; 16]) -> Value {
+        let c = self.b.func.dfg.constants.insert(ConstantData::from(bytes.to_vec()));
+        self.b.ins().vconst(I8X16, c)
+    }
+
+    fn splat8(&mut self, v: Value) -> Value {
+        let v8 = self.b.ins().ireduce(I8, v);
+        self.b.ins().splat(I8X16, v8)
+    }
+
+    fn le() -> MemFlagsData {
+        MemFlagsData::new().with_endianness(Endianness::Little)
+    }
+
+    /// LQV / LRV, tout élément et tout alignement : la ligne de 16 octets de la DMEM qui les contient,
+    /// octets choisis par `swizzle` (octet b du registre dans l'octet b^1 de son image en mémoire, éléments
+    /// de 16 bits petits-boutistes), les autres gardés. Jamais de débordement : la ligne est alignée.
+    fn vec_load_qr(&mut self, op: u32) -> bool {
+        let kind = (op >> 11) & 31;
+        let e = ((op >> 7) & 15) as u32;
+        let vt = (op >> 16) & 31;
+        let a = self.vec_addr(op, 16);
+        let m15 = self.k(15);
+        let o_ = self.b.ins().band(a, m15);
+        let mf0 = self.k(0xFF0);
+        let line = self.b.ins().band(a, mf0);
+        let dp = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
+        let l64 = self.b.ins().uextend(I64, line);
+        let p = self.b.ins().iadd(dp, l64);
+        let mem = self.b.ins().load(I8X16, Self::vfl(), p, 0);
+        let kk: [u8; 16] = std::array::from_fn(|k| (k ^ 1) as u8);
+        let kv = self.bytes16(kk);
+        let (idx, mask) = if kind == 4 {
+            // Octet b ← mémoire[o + b − e] pour 0 ≤ b − e < 16 − o.
+            let ke = self.bytes16(std::array::from_fn(|k| ((k ^ 1) as u8).wrapping_sub(e as u8)));
+            let os = self.splat8(o_);
+            let idx = self.b.ins().iadd(ke, os);
+            let s16 = self.k(16);
+            let lim = self.b.ins().isub(s16, o_);
+            let lim = self.splat8(lim);
+            let mask = self.b.ins().icmp(IntCC::UnsignedLessThan, ke, lim);
+            (idx, mask)
+        } else {
+            // LRV : octet b ← mémoire[b − (16 − o + e)] pour b ≥ 16 − o + e.
+            let c = self.k(16 + e);
+            let first = self.b.ins().isub(c, o_);
+            let fs = self.splat8(first);
+            let idx = self.b.ins().isub(kv, fs);
+            let os = self.splat8(o_);
+            let mask = self.b.ins().icmp(IntCC::UnsignedLessThan, idx, os);
+            (idx, mask)
+        };
+        let got = self.b.ins().swizzle(mem, idx);
+        let old16 = self.load_v(vt);
+        let old = self.b.ins().bitcast(I8X16, Self::le(), old16);
+        let r = self.b.ins().bitselect(mask, got, old);
+        let r16 = self.b.ins().bitcast(I16X8, Self::le(), r);
+        self.store_v(vt, r16);
+        true
+    }
+
+    /// LPV / LUV : huit octets (à partir de l'adresse alignée sur 8, tournés de o − e) en haut de chaque
+    /// élément (LPV), ou décalés de 7 (LUV). Runtime si les 16 octets lus dépassent la DMEM.
+    fn vec_load_pu(&mut self, op: u32) -> bool {
+        let kind = (op >> 11) & 31;
+        let e = ((op >> 7) & 15) as u32;
+        let vt = (op >> 16) & 31;
+        let a = self.vec_addr(op, 8);
+        let m7 = self.k(7);
+        let o_ = self.b.ins().band(a, m7);
+        let al = self.b.ins().isub(a, o_);
+        let lim = self.k(0xFF0);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, al, lim);
+        self.flush_v(vt as usize);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I16X8);
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let dp = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
+        let a64 = self.b.ins().uextend(I64, al);
+        let p = self.b.ins().iadd(dp, a64);
+        let mem = self.b.ins().load(I8X16, Self::vfl(), p, 0);
+        // Octet 2i+1 (haut de l'élément i) ← mémoire[(o − e + i) & 15] ; octets bas à zéro (indice ≥ 16).
+        let q = self.bytes16(std::array::from_fn(|k| if k & 1 == 1 { ((k >> 1) as u8).wrapping_add(16).wrapping_sub(e as u8) } else { 0 }));
+        let os = self.splat8(o_);
+        let idx = self.b.ins().iadd(q, os);
+        let f15 = self.bytes16([15; 16]);
+        let idx = self.b.ins().band(idx, f15);
+        let z = self.bytes16(std::array::from_fn(|k| if k & 1 == 0 { 0xFF } else { 0 }));
+        let idx = self.b.ins().bor(idx, z);
+        let got = self.b.ins().swizzle(mem, idx);
+        let mut r16 = self.b.ins().bitcast(I16X8, Self::le(), got);
+        if kind == 7 {
+            let one = self.k(1);
+            r16 = self.b.ins().ushr(r16, one);
+        }
+        self.b.ins().jump(done, &[r16.into()]);
+        self.b.switch_to_block(slow);
+        let opv = self.k(op);
+        let ctx = self.ctx;
+        let s = self.sig1;
+        self.call_raw(s, H_LWC2, &[ctx, opv]);
+        let v = self.b.ins().load(I16X8, Self::vfl(), self.ctx, o::VR + 16 * vt as i32);
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.switch_to_block(done);
+        let r = self.b.block_params(done)[0];
+        self.store_v(vt, r);
+        true
+    }
+
+    /// LBV … LDV / SBV … SDV de tout élément, SPV / SUV : octet par octet entre la DMEM et l'image du
+    /// registre dans l'état. Runtime si l'accès dépasse la DMEM.
+    fn vec_mem_bytes(&mut self, op: u32, load: bool) -> bool {
+        let kind = (op >> 11) & 31;
+        let e = ((op >> 7) & 15) as usize;
+        let vt = ((op >> 16) & 31) as usize;
+        let n: u32 = if kind >= 6 { 8 } else { 1 << kind };
+        let a = self.vec_addr(op, n as i32);
+        let lim = self.k(0x1000 - n);
+        let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, lim);
+        self.flush_v(vt);
+        let fast = self.b.create_block();
+        let slow = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let dp = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
+        let a64 = self.b.ins().uextend(I64, a);
+        let p = self.b.ins().iadd(dp, a64);
+        let fl = MemFlagsData::trusted();
+        let vbase = o::VR + 16 * vt as i32;
+        for i in 0..n as usize {
+            if kind >= 6 {
+                let idx = (e + i) & 15;
+                let h = self.b.ins().load(I16, fl, self.ctx, vbase + 2 * (idx & 7) as i32);
+                let sh = if (idx < 8) == (kind == 6) { 8 } else { 7 };
+                let s = self.b.ins().iconst(I16, sh);
+                let h = self.b.ins().ushr(h, s);
+                let byte = self.b.ins().ireduce(I8, h);
+                self.b.ins().store(fl, byte, p, i as i32);
+            } else if load {
+                if e + i < 16 {
+                    let byte = self.b.ins().load(I8, fl, p, i as i32);
+                    self.b.ins().store(fl, byte, self.ctx, vbase + ((e + i) ^ 1) as i32);
+                }
+            } else {
+                let byte = self.b.ins().load(I8, fl, self.ctx, vbase + (((e + i) & 15) ^ 1) as i32);
+                self.b.ins().store(fl, byte, p, i as i32);
+            }
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(slow);
+        let opv = self.k(op);
+        let ctx = self.ctx;
+        let s = self.sig1;
+        self.call_raw(s, if load { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        if load {
+            self.vc[vt] = None;
+        }
+        true
+    }
 
     fn vfl() -> MemFlagsData {
         MemFlagsData::new().with_notrap()

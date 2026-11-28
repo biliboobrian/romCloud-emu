@@ -410,7 +410,7 @@ impl N64 {
             rsp_by_code: HashMap::new(),
             tlb_keys: HashMap::new(),
             idle_blocks: std::collections::HashSet::new(),
-            fast_blocks: vec![(1, false, 0); 1 << 14],
+            fast_blocks: vec![(1, false, 0); 1 << 16],
             fast_tlb: vec![(1, false, 0, 0); 1 << 12],
             tlb_retired: HashMap::new(),
             code_tlb: Vec::new(),
