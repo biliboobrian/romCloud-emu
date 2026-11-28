@@ -533,17 +533,21 @@ impl GpuRdp {
         let mask = rdram.len() - 1;
         let row_bytes = (width * bpp) as usize;
         let img = self.images.get_mut(&addr).unwrap();
-        let mut io: Vec<u32> = Vec::new();
-        for r in 0..ROWS as usize {
+        // Lignes changées d'abord : seules elles sont reportées (le jeu n'en écrit souvent que quelques-unes ;
+        // préparer et envoyer toute l'image coûtait cher).
+        let changed: Vec<usize> = (0..ROWS as usize)
+            .filter(|&r| {
+                let src = addr as usize + r * row_bytes;
+                let sh = &img.shadow[r * row_bytes..(r + 1) * row_bytes];
+                !(src + row_bytes <= rdram.len() && rdram[src..src + row_bytes] == *sh)
+            })
+            .collect();
+        let (Some(&r0), Some(&r1)) = (changed.first(), changed.last()) else { return };
+        let nrows = (r1 - r0 + 1) as u32;
+        let mut io: Vec<u32> = vec![0; (width * nrows * 2) as usize];
+        for &r in &changed {
             let src = addr as usize + r * row_bytes;
             let sh = &mut img.shadow[r * row_bytes..(r + 1) * row_bytes];
-            let same = if src + row_bytes <= rdram.len() { rdram[src..src + row_bytes] == *sh } else { false };
-            if same {
-                continue;
-            }
-            if io.is_empty() {
-                io = vec![0; (width * ROWS * 2) as usize];
-            }
             for x in 0..width as usize {
                 let b = bpp as usize;
                 let mut px = [0u8; 4];
@@ -552,22 +556,19 @@ impl GpuRdp {
                 }
                 if sh[x * b..x * b + b] != px[..b] {
                     sh[x * b..x * b + b].copy_from_slice(&px[..b]);
-                    let i = r * width as usize + x;
+                    let i = (r - r0) * width as usize + x;
                     io[2 * i] = u32s(&px[..b]);
                     io[2 * i + 1] = 1;
                     self.st_up.set(self.st_up.get() + 1);
                 }
             }
         }
-        if io.is_empty() {
-            return;
-        }
         if let Some(im) = self.images.get_mut(&addr) {
             im.version += 1;
         }
         let k = self.k;
-        let (gx, gy, line) = Self::groups(width * ROWS);
-        let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, ROWS, 0, 0, 0, 0, 0, line, 0, 0, 0]);
+        let (gx, gy, line) = Self::groups(width * nrows);
+        let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, nrows, 0, 0, 0, r0 as u32, 0, line, 0, 0, 0]);
         let iob = self.buf(&io, wgpu::BufferUsages::STORAGE);
         let empty = self.buf(&[], wgpu::BufferUsages::STORAGE);
         let bg = self.bind([&empty, &empty, &empty, &empty, &empty], &params, &iob);

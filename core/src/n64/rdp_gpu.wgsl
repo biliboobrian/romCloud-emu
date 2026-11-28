@@ -825,7 +825,8 @@ fn upload(@builtin(global_invocation_id) g: vec3<u32>) {
         return;
     }
     let nx = i % w;
-    let ny = i / w;
+    // Lignes reportées à partir de la ligne du paramètre 10.
+    let ny = par(10u) + i / w;
     let k = par(4u);
     let stride = par(1u);
     let off = par(0u);
