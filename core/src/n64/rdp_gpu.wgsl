@@ -1,5 +1,5 @@
 // RDP de la Nintendo 64 sur le processeur graphique : même calcul que le dessin en logiciel (rdp.rs),
-// un fil par pixel natif (k × k pixels en résolution interne). Chaque fil parcourt dans l'ordre les
+// deux pixels fins voisins par fil (k × k pixels fins par pixel natif). Chaque fil parcourt dans l'ordre les
 // primitives de sa tuile (8 × 8 pixels natifs) : l'ordre de dessin est gardé sans synchronisation.
 //
 // Données (mots de 32 bits) : primitives (PW mots), états (SW mots), instantanés de la TMEM (1024 mots,
@@ -395,6 +395,26 @@ var<private> has_z: bool;
 var<private> loaded: bool;
 var<private> lci: u32;
 var<private> lzi: u32;
+// Deux pixels voisins par fil (x, x + 1) : l'autre pixel, échangé avec le pixel en cours (`swap_px`).
+var<private> col_b: u32;
+var<private> zv_b: u32;
+var<private> ctouch_b: bool;
+var<private> ztouch_b: bool;
+var<private> loaded_b: bool;
+var<private> lci_b: u32;
+var<private> lzi_b: u32;
+// Pixels du fil dans l'image (bit 0 : x, bit 1 : x + 1).
+var<private> vmask: u32;
+
+fn swap_px() {
+    let c = col; col = col_b; col_b = c;
+    let z = zv; zv = zv_b; zv_b = z;
+    let ct = ctouch; ctouch = ctouch_b; ctouch_b = ct;
+    let zt = ztouch; ztouch = ztouch_b; ztouch_b = zt;
+    let lo = loaded; loaded = loaded_b; loaded_b = lo;
+    let a = lci; lci = lci_b; lci_b = a;
+    let b = lzi; lzi = lzi_b; lzi_b = b;
+}
 
 fn ld() {
     if !loaded {
@@ -560,13 +580,123 @@ fn step_tex(d: i32, n: i32, k: i32) -> i32 {
     return (d * nn) >> 5u;
 }
 
-// Une primitive appliquée au pixel (x, y) de la surface.
+// Partie par pixel d'un triangle (pixel (x, y) de la surface, déjà dans les bords).
+fn tri_px(p: u32, s: u32, flags: u32, x: i32, y: i32, k: i32, pow2: bool, ik: f32, y_top: f32, xh: f32, dxhdy: f32) {
+    ld();
+    let kf = f32(k);
+    var fy = f32(y) * ik;
+    var fx = f32(x) * ik;
+    if !pow2 {
+        fy = f32(y) / kf;
+        fx = f32(x) / kf;
+    }
+    let dy = fy - y_top;
+    let dx = fx - (xh + dxhdy * dy);
+    var z = 0u;
+    if (flags & 4u) != 0u {
+        z = min(u32(max(attr(p, 7u, dx, dy) * 8.0, 0.0)), 0x3FFFFu);
+    }
+    if z_hidden(s, z) {
+        return;
+    }
+    var shade = vec4<i32>(0);
+    if (flags & 1u) != 0u {
+        shade = clamp(vec4<i32>(i32(attr(p, 0u, dx, dy)), i32(attr(p, 1u, dx, dy)), i32(attr(p, 2u, dx, dy)), i32(attr(p, 3u, dx, dy))), vec4<i32>(0), vec4<i32>(255));
+    }
+    var t0 = vec4<i32>(0);
+    var t1 = vec4<i32>(0);
+    if (flags & 2u) != 0u {
+        var ts = attr(p, 4u, dx, dy);
+        var tt = attr(p, 5u, dx, dy);
+        let tw = attr(p, 6u, dx, dy);
+        if ((mhi(s) >> 19u) & 1u) != 0u && abs(tw) > 1e-6 {
+            ts = ts / tw * 32768.0;
+            tt = tt / tw * 32768.0;
+        }
+        let tile = (flags >> 8u) & 7u;
+        let use_t = tex_use(s);
+        if use_t.x {
+            t0 = tex_sample(s, tile, KIND0, i32(ts), i32(tt));
+        }
+        if use_t.y {
+            t1 = tex_sample(s, (tile + 1u) & 7u, KIND1, i32(ts), i32(tt));
+        }
+    }
+    shade_pixel(s, shade, t0, t1, z);
+}
+
+// Partie par pixel d'un rectangle (pixel (x, y), déjà dans le rectangle).
+fn rect_px(p: u32, s: u32, flags: u32, x: i32, y: i32, k: i32) {
+    ld();
+    let kind = PKIND;
+    if kind == 2u {
+        // Remplissage.
+        if cycle_type(s) == 3u {
+            let fc = su(s, 36u);
+            if bpp32() {
+                col = fc;
+            } else if ((x / k) & 1) == 0 {
+                col = fc >> 16u;
+            } else {
+                col = fc & 0xFFFFu;
+            }
+            ctouch = true;
+        } else {
+            shade_pixel(s, vec4<i32>(0), vec4<i32>(0), vec4<i32>(0), su(s, 18u) << 3u);
+        }
+        return;
+    }
+    // Rectangle texturé.
+    if cycle_type(s) != 2u && z_hidden(s, su(s, 18u) << 3u) {
+        return;
+    }
+    let s0 = pi(p, 42u);
+    let t0_ = pi(p, 43u);
+    let dsdx = pi(p, 44u);
+    let dtdy = pi(p, 45u);
+    let dx = x - pi(p, 38u);
+    let dy = y - pi(p, 39u);
+    var ts = s0 + step_tex(dsdx, dx, k);
+    var tt = t0_ + step_tex(dtdy, dy, k);
+    if (flags & 16u) != 0u {
+        ts = s0 + step_tex(dsdx, dy, k);
+        tt = t0_ + step_tex(dtdy, dx, k);
+    }
+    let tile = (flags >> 8u) & 7u;
+    let tex0 = tex_sample(s, tile, KIND0, ts, tt);
+    if cycle_type(s) == 2u {
+        if (mlo(s) & 1u) != 0u && tex0.w == 0 {
+            return;
+        }
+        write_color(tex0);
+        return;
+    }
+    var tex1 = vec4<i32>(0);
+    if tex_use(s).y {
+        tex1 = tex_sample(s, (tile + 1u) & 7u, KIND1, ts, tt);
+    }
+    shade_pixel(s, vec4<i32>(0), tex0, tex1, su(s, 18u) << 3u);
+}
+
+// Pixels de [lo, hi) parmi x et x + 1 (bits 0 et 1).
+fn span_mask(x: i32, lo: i32, hi: i32) -> u32 {
+    let a = select(0u, 1u, x >= lo && x < hi);
+    let b = select(0u, 2u, x + 1 >= lo && x + 1 < hi);
+    return a | b;
+}
+
+// Une primitive appliquée aux pixels (x, y) et (x + 1, y) de la surface : bornes et bords calculés une
+// fois pour les deux, puis la partie par pixel pour chacun.
 fn prim(p: u32, x: i32, y: i32, k: i32) {
     let kind = PKIND;
     // Drapeaux du programme (couleur, texture, profondeur) ; côté gauche et tuile de la primitive.
     let flags = (pu(p, 1u) & ~7u) | PFLAGS;
     // Découpe ∩ rectangle englobant, en pixels fins (calculés une fois par envoi).
-    if x < pi(p, 48u) || y < pi(p, 49u) || x >= pi(p, 50u) || y >= pi(p, 51u) {
+    if y < pi(p, 49u) || y >= pi(p, 51u) {
+        return;
+    }
+    var m = vmask & span_mask(x, pi(p, 48u), pi(p, 50u));
+    if m == 0u {
         return;
     }
     let s = pu(p, 2u);
@@ -604,107 +734,34 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         }
         let xs = i32(ceil(left * kf - 0.5));
         let xe = i32(ceil(right * kf - 0.5));
-        if x < xs || x >= xe {
+        m = m & span_mask(x, xs, xe);
+        if m == 0u {
             return;
         }
-        ld();
-        var fy = f32(y) * ik;
-        var fx = f32(x) * ik;
-        if !pow2 {
-            fy = f32(y) / kf;
-            fx = f32(x) / kf;
-        }
-        let dy = fy - y_top;
-        let dx = fx - (xh + dxhdy * dy);
-        var z = 0u;
-        if (flags & 4u) != 0u {
-            z = min(u32(max(attr(p, 7u, dx, dy) * 8.0, 0.0)), 0x3FFFFu);
-        }
-        if z_hidden(s, z) {
-            return;
-        }
-        var shade = vec4<i32>(0);
-        if (flags & 1u) != 0u {
-            shade = clamp(vec4<i32>(i32(attr(p, 0u, dx, dy)), i32(attr(p, 1u, dx, dy)), i32(attr(p, 2u, dx, dy)), i32(attr(p, 3u, dx, dy))), vec4<i32>(0), vec4<i32>(255));
-        }
-        var t0 = vec4<i32>(0);
-        var t1 = vec4<i32>(0);
-        if (flags & 2u) != 0u {
-            var ts = attr(p, 4u, dx, dy);
-            var tt = attr(p, 5u, dx, dy);
-            let tw = attr(p, 6u, dx, dy);
-            if ((mhi(s) >> 19u) & 1u) != 0u && abs(tw) > 1e-6 {
-                ts = ts / tw * 32768.0;
-                tt = tt / tw * 32768.0;
+        // Boucle (pas deux copies) : le corps n'est compilé qu'une fois ; l'échange remet l'autre pixel en
+        // cours, et deux échanges rendent l'ordre de départ.
+        for (var j = 0; j < 2; j++) {
+            if ((m >> u32(j)) & 1u) != 0u {
+                tri_px(p, s, flags, x + j, y, k, pow2, ik, y_top, xh, dxhdy);
             }
-            let tile = (flags >> 8u) & 7u;
-            let use_t = tex_use(s);
-            if use_t.x {
-                t0 = tex_sample(s, tile, KIND0, i32(ts), i32(tt));
-            }
-            if use_t.y {
-                t1 = tex_sample(s, (tile + 1u) & 7u, KIND1, i32(ts), i32(tt));
-            }
+            swap_px();
         }
-        shade_pixel(s, shade, t0, t1, z);
         return;
     }
     // Rectangles : bornes en pixels de la surface.
-    let x0 = pi(p, 38u);
-    let y0 = pi(p, 39u);
-    let x1 = pi(p, 40u);
-    let y1 = pi(p, 41u);
-    if x < x0 || x >= x1 || y < y0 || y >= y1 {
+    if y < pi(p, 39u) || y >= pi(p, 41u) {
         return;
     }
-    ld();
-    if kind == 2u {
-        // Remplissage.
-        if cycle_type(s) == 3u {
-            let fc = su(s, 36u);
-            if bpp32() {
-                col = fc;
-            } else if ((x / k) & 1) == 0 {
-                col = fc >> 16u;
-            } else {
-                col = fc & 0xFFFFu;
-            }
-            ctouch = true;
-        } else {
-            shade_pixel(s, vec4<i32>(0), vec4<i32>(0), vec4<i32>(0), su(s, 18u) << 3u);
+    m = m & span_mask(x, pi(p, 38u), pi(p, 40u));
+    if m == 0u {
+        return;
+    }
+    for (var j = 0; j < 2; j++) {
+        if ((m >> u32(j)) & 1u) != 0u {
+            rect_px(p, s, flags, x + j, y, k);
         }
-        return;
+        swap_px();
     }
-    // Rectangle texturé.
-    if cycle_type(s) != 2u && z_hidden(s, su(s, 18u) << 3u) {
-        return;
-    }
-    let s0 = pi(p, 42u);
-    let t0_ = pi(p, 43u);
-    let dsdx = pi(p, 44u);
-    let dtdy = pi(p, 45u);
-    let dx = x - x0;
-    let dy = y - y0;
-    var ts = s0 + step_tex(dsdx, dx, k);
-    var tt = t0_ + step_tex(dtdy, dy, k);
-    if (flags & 16u) != 0u {
-        ts = s0 + step_tex(dsdx, dy, k);
-        tt = t0_ + step_tex(dtdy, dx, k);
-    }
-    let tile = (flags >> 8u) & 7u;
-    let tex0 = tex_sample(s, tile, KIND0, ts, tt);
-    if cycle_type(s) == 2u {
-        if (mlo(s) & 1u) != 0u && tex0.w == 0 {
-            return;
-        }
-        write_color(tex0);
-        return;
-    }
-    var tex1 = vec4<i32>(0);
-    if tex_use(s).y {
-        tex1 = tex_sample(s, (tile + 1u) & 7u, KIND1, ts, tt);
-    }
-    shade_pixel(s, vec4<i32>(0), tex0, tex1, su(s, 18u) << 3u);
 }
 
 fn mark(i: u32) {
@@ -713,18 +770,20 @@ fn mark(i: u32) {
 
 // Une suite de primitives du même programme : groupes sur le rectangle de tuiles de la suite (origine
 // en tuiles : paramètres 13 et 14, largeur : 7) ; listes des tuiles à partir du mot 15 de `bins`.
-@compute @workgroup_size(8, 16)
+@compute @workgroup_size(4, 16)
 fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg: vec3<u32>) {
-    // Un fil par pixel fin, groupes de 8 × 16 pixels fins (des fils voisins touchent des pixels voisins :
-    // accès groupés à la mémoire ; plus rapide que 8 × 8 sur l'Adreno 650, 16 de large bien plus lent).
-    // Tuile (8 × 8 pixels natifs) de chaque fil : un groupe en couvre deux en hauteur quand k = 1.
+    // Deux pixels fins voisins par fil (x, x + 1), groupes de 8 × 16 pixels fins (des fils voisins
+    // touchent des pixels voisins : accès groupés à la mémoire). Tuile (8 × 8 pixels natifs) de chaque
+    // fil : un groupe en couvre deux en hauteur quand k = 1 ; les deux pixels sont toujours dans la même.
     let k = par(4u);
-    let x = (wg.x + par(13u) * k) * 8u + l.x;
+    let x = (wg.x + par(13u) * k) * 8u + l.x * 2u;
     let y = wg.y * 16u + l.y + par(14u) * k * 8u;
     let stride = par(1u);
-    if x >= par(5u) * k || y >= par(6u) * k {
+    let wfine = par(5u) * k;
+    if x >= wfine || y >= par(6u) * k {
         return;
     }
+    vmask = select(1u, 3u, x + 1u < wfine);
     let tr = y / (8u * k) - par(14u);
     if tr >= par(8u) {
         return;
@@ -739,12 +798,17 @@ fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg:
     let zoff = par(3u);
     has_z = zoff != NONE;
     let ci = coff + y * stride + x;
+    let zi = zoff + y * stride + x;
     ctouch = false;
     ztouch = false;
     loaded = false;
-    let zi = zoff + y * stride + x;
     lci = ci;
     lzi = zi;
+    ctouch_b = false;
+    ztouch_b = false;
+    loaded_b = false;
+    lci_b = ci + 1u;
+    lzi_b = zi + 1u;
     for (var e = start; e < end; e++) {
         prim(bins[e], i32(x), i32(y), i32(k));
     }
@@ -760,6 +824,17 @@ fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg:
     }
     if ztouch {
         arena[zi] = (zv & 0xFFFFu) | 0x10000u;
+    }
+    if ctouch_b {
+        if bpp32() {
+            arena[ci + 1u] = col_b;
+            mark(ci + 1u);
+        } else {
+            arena[ci + 1u] = (col_b & 0xFFFFu) | 0x10000u;
+        }
+    }
+    if ztouch_b {
+        arena[zi + 1u] = (zv_b & 0xFFFFu) | 0x10000u;
     }
 }
 
