@@ -69,6 +69,10 @@ pub const H_LWC2: usize = 5;
 pub const H_SWC2: usize = 6;
 /// (RSP) : BREAK.
 pub const H_BREAK: usize = 7;
+/// (RSP, entrée) → réciproque (VRCP) sur 32 bits, sans effet sur l'état.
+pub const H_RCP: usize = 8;
+/// (RSP, entrée) → inverse de la racine (VRSQ), sans effet sur l'état.
+pub const H_RSQ: usize = 9;
 /// Première des 64 fonctions vectorielles (indice + champ de fonction) : (RSP, e, vt, vs, vd).
 pub const H_VU: usize = 16;
 
@@ -723,20 +727,45 @@ impl Emitter<'_> {
     /// Opération vectorielle traduite en SIMD ; faux si elle passe par le runtime.
     fn vu_inline(&mut self, op: u32) -> bool {
         let f = op & 63;
-        if !matches!(f, 0 | 1 | 4..=9 | 12..=17 | 20 | 21 | 32..=45 | 50 | 51 | 54) {
+        if !matches!(f, 0 | 1 | 4..=9 | 12..=17 | 19..=21 | 29 | 32..=45 | 48..=54) {
             return false;
         }
         let e = (op >> 21) & 15;
         let vt = (op >> 16) & 31;
         let vs = (op >> 11) & 31;
         let vd = (op >> 6) & 31;
-        if matches!(f, 50 | 51 | 54) {
-            // VMOV, VRCPH, VRSQH : accumulateur bas = vt (sélecteur), un seul élément de vd écrit.
+        if matches!(f, 48..=54) {
+            // VRCP(L), VRSQ(L), VMOV, VRCPH, VRSQH : accumulateur bas = vt (sélecteur), un seul élément
+            // de vd écrit.
             let t = self.sel_t(vt, e);
             self.set_acc_l16(t);
             let de = (vs & 7) as i32;
             let fl = MemFlagsData::trusted();
-            let x = if f == 51 {
+            let x = if matches!(f, 48 | 49 | 52 | 53) {
+                // Entrée : élément étendu, ou (moitié basse après VRCPH/VRSQH) haut gardé | élément.
+                let tv = self.load_v(vt);
+                let x = self.b.ins().extractlane(tv, (e & 7) as u8);
+                let xs = self.b.ins().sextend(I32, x);
+                let input = if f == 49 || f == 53 {
+                    let xu = self.b.ins().uextend(I32, x);
+                    let din = self.b.ins().load(I32, fl, self.ctx, o::DIV_IN);
+                    let hl = self.b.ins().bor(din, xu);
+                    let dp = self.b.ins().uload8(I32, fl, self.ctx, o::DIV_DP);
+                    self.b.ins().select(dp, hl, xs)
+                } else {
+                    xs
+                };
+                let zero8 = self.b.ins().iconst(I8, 0);
+                self.b.ins().store(fl, zero8, self.ctx, o::DIV_DP);
+                let ctx = self.ctx;
+                let s = self.sig1;
+                let r = self.call_raw(s, if f < 52 { H_RCP } else { H_RSQ }, &[ctx, input]);
+                let sh = self.k(16);
+                let hi = self.b.ins().ushr(r, sh);
+                let hi = self.b.ins().ireduce(I16, hi);
+                self.b.ins().store(fl, hi, self.ctx, o::DIV_OUT);
+                self.b.ins().ireduce(I16, r)
+            } else if f == 51 {
                 self.b.ins().extractlane(t, de as u8)
             } else {
                 let tv = self.load_v(vt);
@@ -757,6 +786,38 @@ impl Emitter<'_> {
         let s = self.load_v(vs);
         let t = self.sel_t(vt, e);
         let out = match f {
+            19 => {
+                // VABS : −t (saturé à 32767 en sortie, 0x8000 dans l'accumulateur) si s < 0, 0 si s = 0, t sinon.
+                let zero = self.vconst16([0; 8]);
+                let neg = self.b.ins().icmp(IntCC::SignedLessThan, s, zero);
+                let z = self.b.ins().icmp(IntCC::Equal, s, zero);
+                let pos = self.b.ins().bitselect(z, zero, t);
+                let nt = self.b.ins().ineg(t);
+                let acc = self.b.ins().bitselect(neg, nt, pos);
+                self.set_acc_l16(acc);
+                let ns = self.b.ins().ssub_sat(zero, t);
+                self.b.ins().bitselect(neg, ns, pos)
+            }
+            29 => {
+                // VSAR : une tranche de 16 bits de l'accumulateur (haute, moyenne, basse), 0 sinon.
+                match e {
+                    8 => {
+                        let hm = self.load_pair(o::ACC_HM);
+                        let sh = self.k(16);
+                        let h = [self.b.ins().sshr(hm[0], sh), self.b.ins().sshr(hm[1], sh)];
+                        self.trunc16(h)
+                    }
+                    9 => {
+                        let hm = self.load_pair(o::ACC_HM);
+                        self.trunc16(hm)
+                    }
+                    10 => {
+                        let l = self.load_pair(o::ACC_L);
+                        self.trunc16(l)
+                    }
+                    _ => self.vconst16([0; 8]),
+                }
+            }
             20 | 21 => {
                 // VADDC / VSUBC : retenue (et différence pour VSUBC) par élément.
                 let r = if f == 20 { self.b.ins().iadd(s, t) } else { self.b.ins().isub(s, t) };

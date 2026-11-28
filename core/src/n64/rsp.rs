@@ -228,6 +228,14 @@ const SEL: [[usize; 8]; 16] = {
     t
 };
 
+/// Runtime du code recompilé : réciproque et inverse de la racine (VRCP, VRSQ), sans effet sur l'état.
+pub extern "C" fn rcp_fn(_r: *mut Rsp, input: u32) -> u32 {
+    rcp(input as i32) as u32
+}
+pub extern "C" fn rsq_fn(_r: *mut Rsp, input: u32) -> u32 {
+    rsq(input as i32) as u32
+}
+
 /// Runtime du code recompilé : une fonction par opération vectorielle (registres et sélecteur déjà
 /// décodés), spécialisée par le compilateur.
 pub extern "C" fn vu_fn<const F: u32>(r: *mut Rsp, e: u32, vt: u32, vs: u32, vd: u32) -> u32 {

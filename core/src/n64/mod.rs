@@ -484,6 +484,8 @@ impl N64 {
         h[rsp_recomp::H_LWC2] = hr_lwc2 as *const () as usize;
         h[rsp_recomp::H_SWC2] = hr_swc2 as *const () as usize;
         h[rsp_recomp::H_BREAK] = hr_break as *const () as usize;
+        h[rsp_recomp::H_RCP] = rsp::rcp_fn as *const () as usize;
+        h[rsp_recomp::H_RSQ] = rsp::rsq_fn as *const () as usize;
         for (i, f) in rsp::vu_functions().into_iter().enumerate() {
             h[rsp_recomp::H_VU + i] = f;
         }
