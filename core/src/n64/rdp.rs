@@ -457,9 +457,21 @@ impl Rdp {
                     self.tmem[(a | 0x800) + 1] = self.tex_byte(rdram, src + 3);
                 }
             } else {
-                for j in 0..8u32 {
-                    let b = self.tex_byte(rdram, start + wi * 8 + j);
-                    self.tmem[((dst + wi * 8 + (j ^ sw)) & 0xFFF) as usize] = b;
+                let src = (start + wi * 8) as usize;
+                let d = ((dst + wi * 8) & 0xFFF) as usize;
+                if src + 8 <= rdram.len() && d & 7 == 0 {
+                    // Mot entier (cas courant : la TMEM est remplie par mots de 64 bits alignés).
+                    let mut w = [0u8; 8];
+                    w.copy_from_slice(&rdram[src..src + 8]);
+                    if sw != 0 {
+                        w.rotate_left(4);
+                    }
+                    self.tmem[d..d + 8].copy_from_slice(&w);
+                } else {
+                    for j in 0..8u32 {
+                        let b = self.tex_byte(rdram, start + wi * 8 + j);
+                        self.tmem[((dst + wi * 8 + (j ^ sw)) & 0xFFF) as usize] = b;
+                    }
                 }
             }
             t = t.wrapping_add(dxt);
@@ -500,7 +512,26 @@ impl Rdp {
                 }
                 continue;
             }
-            for i in 0..row_bytes {
+            // Mots entiers de 64 bits copiés d'un coup (moitiés échangées sur les lignes impaires), reste
+            // octet par octet.
+            let mut i = 0u32;
+            if dst & 7 == 0 {
+                while i + 8 <= row_bytes {
+                    let a = (src + i) as usize;
+                    let d = ((dst + i) & 0xFFF) as usize;
+                    if a + 8 > rdram.len() {
+                        break;
+                    }
+                    let mut w = [0u8; 8];
+                    w.copy_from_slice(&rdram[a..a + 8]);
+                    if sw != 0 {
+                        w.rotate_left(4);
+                    }
+                    self.tmem[d..d + 8].copy_from_slice(&w);
+                    i += 8;
+                }
+            }
+            for i in i..row_bytes {
                 let b = self.tex_byte(rdram, src + i);
                 self.tmem[((dst + (i ^ sw)) & 0xFFF) as usize] = b;
             }
