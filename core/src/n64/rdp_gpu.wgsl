@@ -245,9 +245,15 @@ fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
         let b = texel(s, kind, base, line, pal, s1, t0);
         let c = texel(s, kind, base, line, pal, s0, t1);
         let d = texel(s, kind, base, line, pal, s1, t1);
-        let top = a * (32 - fs) + b * fs;
-        let bot = c * (32 - fs) + d * fs;
-        return (top * (32 - ft) + bot * ft) >> vec4<u32>(10u);
+        // En flottants (exacts : tout reste sous 2^24), plus rapides que les produits entiers.
+        let gs = f32(fs);
+        let gt = f32(ft);
+        let wa = (32.0 - gs) * (32.0 - gt);
+        let wb = gs * (32.0 - gt);
+        let wc = (32.0 - gs) * gt;
+        let wd = gs * gt;
+        let r = vec4<f32>(a) * wa + vec4<f32>(b) * wb + vec4<f32>(c) * wc + vec4<f32>(d) * wd;
+        return vec4<i32>(floor(r * (1.0 / 1024.0)));
     }
     return texel(s, kind, base, line, pal, u32(wrap(si_, mask_s, ms, cs, max_s)), u32(wrap(ti_, mask_t, mt, ct, max_t)));
 }
