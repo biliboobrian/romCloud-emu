@@ -208,11 +208,17 @@ class PlayActivity : Activity() {
         )
         if (threeD()) {
             entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
-            entries += "Lissage des images 2D (bilinéaire) : ${if (smooth2dPref()) "oui" else "non"}" to {
-                val on = !smooth2dPref()
-                prefs().edit().putBoolean("smooth2d_${system.id}", on).apply()
-                Native.setSmooth2d(handle, on)
-                paused = false
+            entries += "Lissage des images 2D : ${SMOOTH_2D[smooth2dPref()]}" to {
+                AlertDialog.Builder(this)
+                    .setTitle("Lissage des images 2D")
+                    .setSingleChoiceItems(SMOOTH_2D, smooth2dPref()) { d, which ->
+                        prefs().edit().putInt("smooth2d_mode_${system.id}", which).apply()
+                        Native.setSmooth2d(handle, which)
+                        d.dismiss()
+                        paused = false
+                    }
+                    .setOnCancelListener { paused = false }
+                    .show()
             }
             entries += "Relief des textures (Sobel, lumières du jeu) : ${if (reliefPref()) "oui" else "non"}" to {
                 val on = !reliefPref()
@@ -243,8 +249,8 @@ class PlayActivity : Activity() {
      */
     private fun threeD() = system.id == "n64"
 
-    /** Lissage des images 2D gardé (images en 3D), non par défaut. */
-    private fun smooth2dPref(): Boolean = prefs().getBoolean("smooth2d_${system.id}", false)
+    /** Lissage des images 2D gardé (images en 3D) : 0 aucun (par défaut), 1 bilinéaire, 2 xBRZ. */
+    private fun smooth2dPref(): Int = prefs().getInt("smooth2d_mode_${system.id}", 0).coerceIn(0, 2)
 
     /** Relief des textures gardé (images en 3D), non par défaut. */
     private fun reliefPref(): Boolean = prefs().getBoolean("relief_${system.id}", false)
@@ -471,6 +477,8 @@ class PlayActivity : Activity() {
         const val EXTRA_GAME = "game"
         /** Résolutions internes proposées (facteurs) et leurs noms. */
         val SCALES = intArrayOf(1, 2, 4, 6, 8)
+        /** Lissage des images 2D de la Nintendo 64 (textes, interface, fonds), par algorithme. */
+        val SMOOTH_2D = arrayOf("Aucun (console)", "Bilinéaire", "xBRZ")
         val SCALES_LABEL = arrayOf("×1 (résolution de la console)", "×2", "×4", "×6", "×8")
         /** Images en 3D : indices 0 aucun, 1 bilinéaire (écran), 2 à 6 plus proche voisin ×2 à ×6 + bilinéaire. */
         val FILTERS_3D = arrayOf(

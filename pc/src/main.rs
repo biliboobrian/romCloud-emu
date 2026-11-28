@@ -49,7 +49,7 @@ const ID_SYSTEM: usize = 210; // 210..220 : rouvrir le jeu comme ce système
 const ID_FILTER: usize = 300; // 300..314
 const ID_SCALE: usize = 340; // 340..345
 const ID_RELIEF: usize = 350;
-const ID_SMOOTH2D: usize = 351;
+const ID_SMOOTH2D: usize = 351; // 351..354 : aucun, bilinéaire, xBRZ
 const ID_FULLSCREEN: usize = 320;
 const ID_SIZE: usize = 330; // 331..335 : ×1..×5
 const ID_KEYS: usize = 400;
@@ -398,7 +398,12 @@ impl App {
                 add(scales, ID_SCALE + i, name, check(cur == *k));
             }
             sub(view, scales, "&Résolution interne");
-            add(view, ID_SMOOTH2D, "Lissage des images &2D (bilinéaire)", check(self.smooth2d_pref()));
+            let smooth = CreatePopupMenu();
+            let cur = self.smooth2d_pref();
+            for (i, name) in ["Aucun (console)", "Bilinéaire", "xBRZ"].iter().enumerate() {
+                add(smooth, ID_SMOOTH2D + i, name, check(cur == i as u8));
+            }
+            sub(view, smooth, "Lissage des images &2D");
             add(view, ID_RELIEF, "&Relief des textures (Sobel, lumières du jeu)", check(self.relief_pref()));
         }
         add(view, ID_FULLSCREEN, "&Plein écran\tF11", check(self.fullscreen.is_some()));
@@ -538,9 +543,9 @@ impl App {
     }
 
     /// Lissage des images 2D gardé pour le système du jeu (non par défaut).
-    fn smooth2d_pref(&self) -> bool {
-        let Some(g) = &self.game else { return false };
-        self.settings.int(&format!("lissage2d.{}", g.sys.id), 0) != 0
+    fn smooth2d_pref(&self) -> u8 {
+        let Some(g) = &self.game else { return 0 };
+        self.settings.int(&format!("lissage2d.{}", g.sys.id), 0).clamp(0, 2) as u8
     }
 
     /// Relief des textures gardé pour le système du jeu (non par défaut).
@@ -971,11 +976,10 @@ impl App {
                     self.open(&p, Some(&systems::ALL[id - ID_SYSTEM]));
                 }
             }
-            ID_SMOOTH2D => {
+            _ if (ID_SMOOTH2D..ID_SMOOTH2D + 3).contains(&id) => {
                 if let Some(g) = &self.game {
                     let k = format!("lissage2d.{}", g.sys.id);
-                    let on = !self.smooth2d_pref();
-                    self.settings.set(&k, (on as i32).to_string());
+                    self.settings.set(&k, (id - ID_SMOOTH2D).to_string());
                     self.apply_filter();
                     unsafe { self.build_menu() };
                 }

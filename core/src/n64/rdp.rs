@@ -59,8 +59,8 @@ pub struct Rdp {
     pub gpu: Option<std::sync::Arc<std::sync::Mutex<super::rdp_gpu::GpuRdp>>>,
     /// Lumière du jeu pour les triangles qui suivent (relief des textures), voir gfx_lights.
     pub light: Option<super::gfx_lights::Light>,
-    /// Lissage des images 2D (rectangles texturés) en résolution interne.
-    pub smooth_2d: bool,
+    /// Lissage des images 2D (rectangles texturés) en résolution interne : 0 aucun, 1 bilinéaire, 2 xBRZ.
+    pub smooth_2d: u8,
     /// Générations de l'état et de la TMEM (le processeur graphique n'en note une copie qu'au changement).
     state_gen: u64,
     tmem_gen: u64,
@@ -88,7 +88,7 @@ impl Default for Rdp {
             drawn: Vec::new(),
             gpu: None,
             light: None,
-            smooth_2d: false,
+            smooth_2d: 0,
             state_gen: 1,
             tmem_gen: 1,
         }
@@ -198,6 +198,125 @@ impl Rdp {
         // Rectangle englobant limité à la découpe.
         let (sx0, sy0, sx1, sy1) = (self.scissor.0 >> 2, self.scissor.1 >> 2, (self.scissor.2 + 3) >> 2, (self.scissor.3 + 3) >> 2);
         g.prim(&words[..], (bbox.0.max(sx0), bbox.1.max(sy0), bbox.2.min(sx1), bbox.3.min(sy1)));
+    }
+
+    // --- Lissage xBRZ des images 2D : texels de la TMEM lus comme le nuanceur (texel de rdp_gpu.wgsl) ---
+
+    fn tmem_byte(&self, a: u32) -> u32 {
+        self.tmem[(a & 0xFFF) as usize] as u32
+    }
+
+    fn tmem_half(&self, a: u32) -> u32 {
+        let a = (a & 0xFFE) as usize;
+        (self.tmem[a] as u32) << 8 | self.tmem[a + 1] as u32
+    }
+
+    fn rgba5551(c: u32) -> [u32; 4] {
+        let e = |v: u32| (v << 3) | (v >> 2);
+        [e((c >> 11) & 31), e((c >> 6) & 31), e((c >> 1) & 31), if c & 1 != 0 { 255 } else { 0 }]
+    }
+
+    fn tlut_rgba(&self, idx: u32) -> [u32; 4] {
+        let c = self.tmem_half(0x800 + idx * 8);
+        if (self.modes >> 46) & 1 != 0 {
+            let i = c >> 8;
+            [i, i, i, c & 0xFF]
+        } else {
+            Self::rgba5551(c)
+        }
+    }
+
+    /// Genre de texels de la tuile (mêmes numéros que le nuanceur).
+    fn texel_kind(&self, t: &Tile) -> u32 {
+        let tlut_on = (self.modes >> 47) & 1 != 0;
+        match (t.format, t.size) {
+            (0, 2) => 0,
+            (0, 3) => 1,
+            (2, 0) => 2,
+            (_, 0) if tlut_on => 2,
+            (2, 1) => 3,
+            (3, 0) => 4,
+            (3, 1) => 5,
+            (3, 2) => 6,
+            (4, 0) => 7,
+            (4, 1) | (2, _) => {
+                if tlut_on {
+                    3
+                } else {
+                    8
+                }
+            }
+            (_, 1) => 8,
+            _ => 0,
+        }
+    }
+
+    fn texel_rgba(&self, kind: u32, base: u32, line: u32, pal: u32, x: u32, t: u32) -> [u32; 4] {
+        let sw = (t & 1) << 2;
+        let row = base + t * line;
+        let nib = |b: u32| if x & 1 == 0 { b >> 4 } else { b & 15 };
+        match kind {
+            0 => Self::rgba5551(self.tmem_half(row + ((x * 2) ^ sw))),
+            1 => {
+                let a = (row + ((x * 2) ^ sw)) & 0x7FF;
+                let (rg, ba) = (self.tmem_half(a), self.tmem_half(a | 0x800));
+                [rg >> 8, rg & 0xFF, ba >> 8, ba & 0xFF]
+            }
+            2 => self.tlut_rgba(pal * 16 + nib(self.tmem_byte(row + ((x / 2) ^ sw)))),
+            3 => self.tlut_rgba(self.tmem_byte(row + (x ^ sw))),
+            4 => {
+                let v = nib(self.tmem_byte(row + ((x / 2) ^ sw)));
+                let i = ((v >> 1) * 0x24 + (v >> 2)).min(255);
+                [i, i, i, if v & 1 != 0 { 255 } else { 0 }]
+            }
+            5 => {
+                let b = self.tmem_byte(row + (x ^ sw));
+                let i = (b >> 4) * 17;
+                [i, i, i, (b & 15) * 17]
+            }
+            6 => {
+                let c = self.tmem_half(row + ((x * 2) ^ sw));
+                [c >> 8, c >> 8, c >> 8, c & 0xFF]
+            }
+            7 => {
+                let v = nib(self.tmem_byte(row + ((x / 2) ^ sw))) * 17;
+                [v, v, v, v]
+            }
+            _ => {
+                let v = self.tmem_byte(row + (x ^ sw));
+                [v, v, v, v]
+            }
+        }
+    }
+
+    /// Tuile `tile` agrandie par xBRZ (facteur k, 2 à 6) dans le tampon du processeur graphique :
+    /// (emplacement, largeur | hauteur << 12 | facteur << 24), ou None (trop grande).
+    fn xbrz_tile(&self, g: &mut super::rdp_gpu::GpuRdp, tile: usize, k: u32) -> Option<(u32, u32)> {
+        let t = &self.tiles[tile];
+        let (w, h) = ((t.sh.saturating_sub(t.sl) >> 2) + 1, (t.th.saturating_sub(t.tl) >> 2) + 1);
+        if w > 1024 || h > 1024 || w * h > 1 << 16 {
+            return None;
+        }
+        let n = k.clamp(2, 6);
+        let kind = self.texel_kind(t);
+        let mut px = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let c = self.texel_rgba(kind, t.tmem * 8, t.line * 8, t.palette, x, y);
+                // Format de xbrz.rs (0xAABBGGRR, transparent = 0), couleurs prémultipliées par l'alpha (les
+                // bords à demi transparents, souvent d'une autre couleur, ne ressortent pas une fois mêlés).
+                let pm = |v: u32| (v * c[3] + 127) / 255;
+                px.push(if c[3] == 0 { 0 } else { pm(c[0]) | pm(c[1]) << 8 | pm(c[2]) << 16 | c[3] << 24 });
+            }
+        }
+        let key = crate::jit::hash_fast(bytemuck::cast_slice(&px)) ^ ((w as u64) << 40 | (h as u64) << 52 | n as u64);
+        let len = (w * h * n * n) as usize;
+        let at = g.hires(key, len, || {
+            let mut out = Vec::new();
+            crate::xbrz::scale(n as usize, &px, w as usize, h as usize, &mut out);
+            out
+        })?;
+        Some((at, w | h << 12 | n << 24))
     }
 
     /// État du RDP pour le processeur graphique (voir rdp_gpu.wgsl).
@@ -448,8 +567,32 @@ impl Rdp {
         let (x1, y1) = if self.cycle_type() >= 2 { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { (((xl + 3) >> 2) * k, ((yl + 3) >> 2) * k) };
         let mut words = [0u32; super::rdp_gpu::PW];
         words[0] = 1;
-        // 64 : lissage des images 2D (texture lue à chaque pixel fin, bilinéaire ; programme à part).
-        words[1] = ((tile as u32) << 8) | if flip { 16 } else { 0 } | if self.smooth_2d && k > 1 { 64 } else { 0 };
+        // Lissage des images 2D (texture lue à chaque pixel fin ; programme à part) : 64 bilinéaire,
+        // 64 | 128 xBRZ.
+        // xBRZ : tuiles d'au moins 4 × 4 texels seulement (les bandes fines, tranches d'une image plus grande,
+        // n'ont pas les voisins qu'il lui faut ; son programme est lourd) : bilinéaire pour les autres.
+        let t = &self.tiles[tile];
+        let big = (t.sh.saturating_sub(t.sl) >> 2) >= 3 && (t.th.saturating_sub(t.tl) >> 2) >= 3;
+        let mut smooth = match self.smooth_2d {
+            _ if k <= 1 => 0,
+            1 => 64,
+            2 if big => 64 | 128,
+            2 => 64,
+            _ => 0,
+        };
+        // xBRZ : la tuile agrandie une fois par le processeur (xbrz.rs, comme pour la Super Nintendo), gardée
+        // selon son contenu ; le nuanceur n'y lit que le pixel voulu. Mots 46 (emplacement) et 47 (taille,
+        // facteur).
+        let mut hires = (0u32, 0u32);
+        if smooth & 128 != 0 {
+            match self.xbrz_tile(&mut g, tile, k as u32) {
+                Some(h) => hires = h,
+                None => smooth = 64,
+            }
+        }
+        words[1] = ((tile as u32) << 8) | if flip { 16 } else { 0 } | smooth;
+        words[46] = hires.0;
+        words[47] = hires.1;
         words[38..46].copy_from_slice(&[(xh >> 2) * k, (yh >> 2) * k, x1, y1, s0, t0, dsdx, dtdy].map(|v| v as u32));
         self.gpu_emit(&mut g, &mut words, ((xh >> 2) - 1, (yh >> 2) - 1, (xl >> 2) + 2, (yl >> 2) + 2), rdram);
     }

@@ -72,6 +72,8 @@ struct Params {
 @group(0) @binding(5) var<storage, read_write> touched: array<atomic<u32>>;
 @group(0) @binding(6) var<uniform> P: Params;
 @group(0) @binding(7) var<storage, read_write> io: array<u32>;
+// Textures des rectangles agrandies par xBRZ (lissage des images 2D).
+@group(0) @binding(8) var<storage, read> hires: array<u32>;
 
 // Paramètres : 0 couleur (début), 1 pixels par ligne (fins), 2 couleur sur 32 bits, 3 profondeur (début
 // ou NONE), 4 facteur k, 5 largeur native, 6 lignes natives, 7 tuiles par ligne, 8 lignes de tuiles
@@ -281,6 +283,30 @@ fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
         return vec4<i32>(floor(r * (1.0 / 1024.0)));
     }
     return texel(s, kind, base, line, pal, u32(wrap(si_, mask_s, ms, cs, max_s)), u32(wrap(ti_, mask_t, mt, ct, max_t)));
+}
+
+// --- xBRZ des images 2D : tuile agrandie par le processeur (xbrz.rs), lue au pixel voulu ---
+
+// Texel agrandi au point (s_in, t_in) (1/32 de texel) : `at` emplacement dans `hires`, `info` largeur |
+// hauteur << 12 | facteur << 24 (pixels 0xAABBGGRR).
+fn tex_sample_hires(s: u32, tile: u32, s_in: i32, t_in: i32, at: u32, info: u32) -> vec4<i32> {
+    let pt = s * SW + TILE_PACKED + tile * 4u;
+    let w0 = states[pt];
+    let w1 = states[pt + 1u];
+    let w2 = bitcast<i32>(states[pt + 2u]);
+    let ss = tshift(s_in, w0 & 15u) - (i32(w1 & 0xFFFFu) << 3u);
+    let tt = tshift(t_in, (w0 >> 4u) & 15u) - (i32(w1 >> 16u) << 3u);
+    let si = u32(wrap(ss >> 5u, (w0 >> 8u) & 15u, ((w0 >> 17u) & 1u) != 0u, ((w0 >> 16u) & 1u) != 0u, (w2 << 16u) >> 16u));
+    let ti = u32(wrap(tt >> 5u, (w0 >> 12u) & 15u, ((w0 >> 19u) & 1u) != 0u, ((w0 >> 18u) & 1u) != 0u, w2 >> 16u));
+    let w = info & 0xFFFu;
+    let h = (info >> 12u) & 0xFFFu;
+    let n = info >> 24u;
+    let hx = min(si, w - 1u) * n + min(u32(ss & 31) * n / 32u, n - 1u);
+    let hy = min(ti, h - 1u) * n + min(u32(tt & 31) * n / 32u, n - 1u);
+    // Couleurs prémultipliées par l'alpha : rendues entières.
+    let c = unpack4x8unorm(hires[at + hy * w * n + hx]);
+    let rgb = select(vec3<f32>(0.0), min(c.xyz / c.w, vec3<f32>(1.0)), c.w > 0.0);
+    return vec4<i32>(vec4<f32>(rgb, c.w) * 255.0 + 0.5);
 }
 
 // --- Lissage des images 2D (rectangles texturés en résolution interne) ---
@@ -868,12 +894,15 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         tt = t0_ + step_tex(dtdy, dx, k);
     }
     let lisse = (PFLAGS & 64u) != 0u;
+    let xbrz = (PFLAGS & 128u) != 0u;
     if lisse {
-        // Lissage des images 2D : position dans la texture au centre de chaque pixel fin (centres des
-        // pixels natifs sur les texels comme sur la console), au 1/32 de texel.
+        // Lissage des images 2D : position dans la texture au centre de chaque pixel fin, au 1/32 de texel.
+        // Bilinéaire : centres des pixels natifs sur les texels comme sur la console ; xBRZ : texel
+        // couvrant le pixel natif, position dans le texel.
         let kf = f32(k);
-        let px = (f32(dx) + 0.5) / kf - 0.5;
-        let py = (f32(dy) + 0.5) / kf - 0.5;
+        let o = select(0.5, 0.0, xbrz);
+        let px = (f32(dx) + 0.5) / kf - o;
+        let py = (f32(dy) + 0.5) / kf - o;
         ts = s0 + i32(floor(f32(dsdx) * px / 32.0));
         tt = t0_ + i32(floor(f32(dtdy) * py / 32.0));
         if (flags & 16u) != 0u {
@@ -883,7 +912,9 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     }
     let tile = (flags >> 8u) & 7u;
     var tex0: vec4<i32>;
-    if lisse {
+    if xbrz {
+        tex0 = tex_sample_hires(s, tile, ts, tt, pu(p, 46u), pu(p, 47u));
+    } else if lisse {
         tex0 = tex_sample_smooth(s, tile, KIND0, ts, tt);
     } else {
         tex0 = tex_sample(s, tile, KIND0, ts, tt);

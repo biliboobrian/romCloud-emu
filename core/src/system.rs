@@ -36,8 +36,8 @@ pub trait Machine {
     /// lumières du jeu (lues dans sa display list). Écarte l'image de celle de la console.
     fn set_texture_relief(&mut self, _on: bool) {}
     /// Lissage des images 2D (rectangles texturés : textes, interface, fonds) en résolution interne :
-    /// texture lue à chaque pixel fin et filtrée en bilinéaire (pondéré par l'alpha).
-    fn set_smooth_2d(&mut self, _on: bool) {}
+    /// 0 aucun, 1 bilinéaire (pondéré par l'alpha), 2 xBRZ (à toute échelle).
+    fn set_smooth_2d(&mut self, _mode: u8) {}
     /// Affichage sur le processeur graphique : les images restent sur celui-ci (`frame` n'est plus tenue
     /// à jour) et l'application les montre par ce moyen. None si le système ne le permet pas.
     fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {

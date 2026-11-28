@@ -135,11 +135,12 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setInternalScale(_: E
     }
 }
 
-/// setSmooth2d(handle, on) : lissage des images 2D (rectangles texturés, bilinéaire) en résolution interne.
+/// setSmooth2d(handle, mode) : lissage des images 2D (rectangles texturés) en résolution interne :
+/// 0 aucun, 1 bilinéaire, 2 xBRZ.
 #[no_mangle]
-pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setSmooth2d(_: Env, _: JObject, h: i64, on: bool) {
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setSmooth2d(_: Env, _: JObject, h: i64, mode: i32) {
     if let Some(h) = handle(h) {
-        h.machine.set_smooth_2d(on);
+        h.machine.set_smooth_2d(mode.clamp(0, 2) as u8);
     }
 }
 

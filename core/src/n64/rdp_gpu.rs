@@ -15,6 +15,8 @@ pub const SW: usize = 212;
 /// Tuiles regroupées (4 mots chacune) à partir de ce mot de l'état.
 pub const TILE_PACKED: usize = 180;
 const TILE: u32 = 8;
+/// Taille du tampon des textures agrandies par xBRZ (mots de 32 bits : 16 Mo).
+const HIRES_WORDS: u32 = 4 << 20;
 const NONE: u32 = 0xFFFF_FFFF;
 /// Lignes natives couvertes par une image.
 const ROWS: u32 = 480;
@@ -96,6 +98,11 @@ pub struct GpuRdp {
     upload: wgpu::ComputePipeline,
     present: wgpu::ComputePipeline,
     arena: wgpu::Buffer,
+    /// Textures des rectangles agrandies par xBRZ (lissage des images 2D) : tampon gardé, rempli à la suite
+    /// (pixels 0xAABBGGRR), et emplacement de chacune selon son contenu ; vidé quand il est plein.
+    hires: wgpu::Buffer,
+    hires_at: HashMap<u64, u32>,
+    hires_next: u32,
     touched: wgpu::Buffer,
     arena_px: u32,
     pub k: u32,
@@ -237,7 +244,7 @@ impl GpuRdp {
         let rw = wgpu::BufferBindingType::Storage { read_only: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rdp"),
-            entries: &[entry(0, ro), entry(1, ro), entry(2, ro), entry(3, ro), entry(4, rw), entry(5, rw), entry(6, wgpu::BufferBindingType::Uniform), entry(7, rw)],
+            entries: &[entry(0, ro), entry(1, ro), entry(2, ro), entry(3, ro), entry(4, rw), entry(5, rw), entry(6, wgpu::BufferBindingType::Uniform), entry(7, rw), entry(8, ro)],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let pipe = |name: &str| {
@@ -270,6 +277,7 @@ impl GpuRdp {
         // Arène des images : autant que le processeur graphique le permet (256 Mo au plus).
         let max = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size).min(256 << 20);
         let arena_px = (max / 4) as u32 & !31;
+        let hires = device.create_buffer(&wgpu::BufferDescriptor { label: Some("xbrz"), size: HIRES_WORDS as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let arena = device.create_buffer(&wgpu::BufferDescriptor { label: Some("arène"), size: arena_px as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         // Lecture : créée en premier, 8 Mo (agrandie au besoin).
         // Créés au démarrage, comme le tampon de lecture immédiate (mémoire mise en cache).
@@ -329,6 +337,9 @@ impl GpuRdp {
             upload,
             present,
             arena,
+            hires,
+            hires_at: HashMap::new(),
+            hires_next: 0,
             touched,
             arena_px,
             k: k.max(1),
@@ -440,6 +451,7 @@ impl GpuRdp {
                 e(5, &self.touched),
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: params, offset: 0, size: wgpu::BufferSize::new(64) }) },
                 e(7, io),
+                e(8, &self.hires),
             ],
         })
     }
@@ -453,7 +465,7 @@ impl GpuRdp {
         k[17] = state[17];
         let pkind = prim[0];
         // Couleur, texture, profondeur ; 32 : relief des textures (triangles éclairés par une lumière du jeu).
-        let flags = prim[1] & (7 | 32 | 64);
+        let flags = prim[1] & (7 | 32 | 64 | 128);
         let textured = pkind == 1 || (pkind == 0 && flags & 2 != 0);
         if textured {
             let tile = ((prim[1] >> 8) & 7) as usize;
@@ -673,6 +685,29 @@ impl GpuRdp {
         self.tmems.extend(tmem.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])));
         self.last_tmem = Some((gen, i));
         i
+    }
+
+    /// Texture agrandie (xBRZ) pour ce contenu (empreinte `key`, `make` la calcule) : son emplacement dans
+    /// le tampon des textures agrandies, ou None si elle ne tient pas.
+    pub fn hires(&mut self, key: u64, len: usize, make: impl FnOnce() -> Vec<u32>) -> Option<u32> {
+        if let Some(&at) = self.hires_at.get(&key) {
+            return Some(at);
+        }
+        if len > HIRES_WORDS as usize / 4 {
+            return None;
+        }
+        if self.hires_next as usize + len > HIRES_WORDS as usize {
+            // Plein : les dessins en attente lisent encore les anciennes, envoyés d'abord.
+            self.flush();
+            self.hires_at.clear();
+            self.hires_next = 0;
+        }
+        let data = make();
+        let at = self.hires_next;
+        self.queue.write_buffer(&self.hires, at as u64 * 4, bytemuck::cast_slice(&data));
+        self.hires_next += data.len() as u32;
+        self.hires_at.insert(key, at);
+        Some(at)
     }
 
     /// Primitive (PW mots) et son rectangle englobant en pixels natifs [x0, x1) × [y0, y1).
@@ -980,6 +1015,7 @@ impl GpuRdp {
                     e(5, &self.touched),
                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &params, offset: 0, size: wgpu::BufferSize::new(64) }) },
                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &iob, offset: at, size: wgpu::BufferSize::new(bytes) }) },
+                    e(8, &self.hires),
                 ],
             });
             let mut pass = enc.begin_compute_pass(&self.cpd());
