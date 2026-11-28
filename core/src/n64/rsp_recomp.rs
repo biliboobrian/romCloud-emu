@@ -350,20 +350,15 @@ impl Emitter<'_> {
         match (kind, load) {
             (4 | 5, true) => return self.vec_load_qr(op),
             (6 | 7, true) => return self.vec_load_pu(op),
-            (0..=3, _) if kind == 0 || e & 1 != 0 || e as u32 + (1 << kind) > 16 => return self.vec_mem_bytes(op, load),
-            (6 | 7, false) => return self.vec_mem_bytes(op, load),
-            _ => {}
+            (0..=3, _) | (6 | 7, false) => {}
+            (4, false) if e == 0 => {}
+            _ => return false,
         }
         let size: u32 = match kind {
-            1 => 2,
-            2 => 4,
-            3 => 8,
+            0..=3 => 1 << kind,
             4 => 16,
-            _ => return false,
+            _ => 8,
         };
-        if e & 1 != 0 || (kind == 4 && e != 0) || (e as u32 + size > 16) {
-            return false;
-        }
         let off = (((op & 0x7F) as i32) << 25 >> 25) * size as i32;
         // La routine (chemin lent) relit le registre de base dans l'état.
         self.flush_r(base);
@@ -405,6 +400,7 @@ impl Emitter<'_> {
         let old8 = self.b.ins().bitcast(I8X16, Self::le(), old);
         let (e, n) = (e as usize, size as usize);
         let r = if load {
+            let (ity, vty) = if size == 1 { (I8, I8X16) } else { (ity, vty) };
             let x = self.b.ins().load(ity, fl, p, 0);
             let v = self.b.ins().splat(vty, x);
             let v8 = self.b.ins().bitcast(I8X16, Self::le(), v);
@@ -413,10 +409,27 @@ impl Emitter<'_> {
             let r8 = self.b.ins().shuffle(v8, old8, imm);
             self.b.ins().bitcast(I16X8, Self::le(), r8)
         } else {
-            let idx: Vec<u8> = (0..16usize).map(|j| if j < n { ((e + j) ^ 1) as u8 } else { 0 }).collect();
-            let imm = self.b.func.dfg.immediates.push(ConstantData::from(idx));
-            let s8 = self.b.ins().shuffle(old8, old8, imm);
-            if n == 16 {
+            let s8 = if kind >= 6 {
+                // SPV / SUV : octet j ← haut de l'élément ((e + j) & 15) & 7, décalé de 8 ou de 7 selon
+                // la moitié et le genre.
+                let s8v = self.k(8);
+                let s7v = self.k(7);
+                let h8 = self.b.ins().ushr(old, s8v);
+                let h7 = self.b.ins().ushr(old, s7v);
+                let h8 = self.b.ins().bitcast(I8X16, Self::le(), h8);
+                let h7 = self.b.ins().bitcast(I8X16, Self::le(), h7);
+                let idx: Vec<u8> = (0..16usize).map(|j| if j < 8 { let ix = (e + j) & 15; let from8 = (ix < 8) == (kind == 6); (2 * (ix & 7)) as u8 + if from8 { 0 } else { 16 } } else { 0 }).collect();
+                let imm = self.b.func.dfg.immediates.push(ConstantData::from(idx));
+                self.b.ins().shuffle(h8, h7, imm)
+            } else {
+                let idx: Vec<u8> = (0..16usize).map(|j| if j < n { (((e + j) & 15) ^ 1) as u8 } else { 0 }).collect();
+                let imm = self.b.func.dfg.immediates.push(ConstantData::from(idx));
+                self.b.ins().shuffle(old8, old8, imm)
+            };
+            if n == 1 {
+                let x = self.b.ins().extractlane(s8, 0);
+                self.b.ins().store(fl, x, p, 0);
+            } else if n == 16 {
                 self.b.ins().store(Self::vfl(), s8, p, 0);
             } else {
                 let sv = self.b.ins().bitcast(vty, Self::le(), s8);
@@ -576,59 +589,6 @@ impl Emitter<'_> {
         true
     }
 
-    /// LBV … LDV / SBV … SDV de tout élément, SPV / SUV : octet par octet entre la DMEM et l'image du
-    /// registre dans l'état. Runtime si l'accès dépasse la DMEM.
-    fn vec_mem_bytes(&mut self, op: u32, load: bool) -> bool {
-        let kind = (op >> 11) & 31;
-        let e = ((op >> 7) & 15) as usize;
-        let vt = ((op >> 16) & 31) as usize;
-        let n: u32 = if kind >= 6 { 8 } else { 1 << kind };
-        let a = self.vec_addr(op, n as i32);
-        let lim = self.k(0x1000 - n);
-        let ok = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, a, lim);
-        self.flush_v(vt);
-        let fast = self.b.create_block();
-        let slow = self.b.create_block();
-        let done = self.b.create_block();
-        self.b.ins().brif(ok, fast, &[], slow, &[]);
-        self.b.switch_to_block(fast);
-        let dp = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
-        let a64 = self.b.ins().uextend(I64, a);
-        let p = self.b.ins().iadd(dp, a64);
-        let fl = MemFlagsData::trusted();
-        let vbase = o::VR + 16 * vt as i32;
-        for i in 0..n as usize {
-            if kind >= 6 {
-                let idx = (e + i) & 15;
-                let h = self.b.ins().load(I16, fl, self.ctx, vbase + 2 * (idx & 7) as i32);
-                let sh = if (idx < 8) == (kind == 6) { 8 } else { 7 };
-                let s = self.b.ins().iconst(I16, sh);
-                let h = self.b.ins().ushr(h, s);
-                let byte = self.b.ins().ireduce(I8, h);
-                self.b.ins().store(fl, byte, p, i as i32);
-            } else if load {
-                if e + i < 16 {
-                    let byte = self.b.ins().load(I8, fl, p, i as i32);
-                    self.b.ins().store(fl, byte, self.ctx, vbase + ((e + i) ^ 1) as i32);
-                }
-            } else {
-                let byte = self.b.ins().load(I8, fl, self.ctx, vbase + (((e + i) & 15) ^ 1) as i32);
-                self.b.ins().store(fl, byte, p, i as i32);
-            }
-        }
-        self.b.ins().jump(done, &[]);
-        self.b.switch_to_block(slow);
-        let opv = self.k(op);
-        let ctx = self.ctx;
-        let s = self.sig1;
-        self.call_raw(s, if load { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
-        self.b.ins().jump(done, &[]);
-        self.b.switch_to_block(done);
-        if load {
-            self.vc[vt] = None;
-        }
-        true
-    }
 
     /// MFC2 (tout élément), MTC2 (élément pair), CFC2, CTC2 traduits (mêmes effets que `Rsp::cop2`) ;
     /// faux si le cas passe par le runtime.
