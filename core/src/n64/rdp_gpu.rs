@@ -1125,8 +1125,23 @@ impl GpuRdp {
                 // la copie native ont été dessinés.
                 let rd = &mut rdram[base..end];
                 let w = &words[w0..w0 + it.n.div_ceil(2)];
-                for (q, &pair) in w.iter().enumerate() {
-                    let o = 4 * q;
+                // Par 8 mots (16 pixels) : comparés d'un coup à la copie (octets de chaque pixel échangés),
+                // sautés s'ils n'ont pas changé (cas le plus courant).
+                let mut q = 0usize;
+                while q < w.len() {
+                    if q % 8 == 0 && 4 * (q + 8) <= sh.len() && q + 8 <= w.len() {
+                        let mut be = [0u8; 32];
+                        for (i, &x) in w[q..q + 8].iter().enumerate() {
+                            let y = ((x & 0x00FF_00FF) << 8) | ((x >> 8) & 0x00FF_00FF);
+                            be[4 * i..4 * i + 4].copy_from_slice(&y.to_le_bytes());
+                        }
+                        if sh[4 * q..4 * q + 32] == be {
+                            q += 8;
+                            continue;
+                        }
+                    }
+                    let (pair, o) = (w[q], 4 * q);
+                    q += 1;
                     let both = [(pair as u16).to_be_bytes(), ((pair >> 16) as u16).to_be_bytes()];
                     // Paire entière inchangée : rien à faire (cas le plus courant).
                     if o + 4 <= sh.len() && sh[o..o + 2] == both[0] && sh[o + 2..o + 4] == both[1] {
