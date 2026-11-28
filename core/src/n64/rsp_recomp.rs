@@ -110,7 +110,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: 
     let sig2 = mk(&mut b, &[I64, I32, I32]);
     let sig3 = mk(&mut b, &[I64, I32, I32, I32]);
     let sig4 = mk(&mut b, &[I64, I32, I32, I32, I32]);
-    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4, rc: [None; 32], vc: [None; 32], ac: [None; 2], acc, tail_sig };
+    let mut e = Emitter { b, ctx, sig0, sig1, sig2, sig3, sig4, rc: [None; 32], vc: [None; 32], ac: [None; 2], fl: [None; 5], acc, tail_sig };
     let mut pc = start & 0xFFC;
     let mut count: u32 = 0;
     loop {
@@ -165,6 +165,9 @@ struct Emitter<'a> {
     rc: [Option<(Value, bool)>; 32],
     vc: [Option<(Value, bool)>; 32],
     ac: [Option<([Value; 2], bool)>; 2],
+    /// Drapeaux VCO_C, VCO_NE, VCC_LO, VCC_HI, VCE gardés en masques par élément (I16X8) et drapeau
+    /// « changé » : octets écrits dans l'état aux mêmes moments que les registres.
+    fl: [Option<(Value, bool)>; 5],
     /// Instructions déjà faites dans cet appel (blocs enchaînés).
     acc: Value,
     tail_sig: SigRef,
@@ -222,6 +225,15 @@ impl Emitter<'_> {
                 }
             }
         }
+        for k in 0..5 {
+            if let Some((m, true)) = self.fl[k] {
+                let b = self.b.ins().vhigh_bits(I8, m);
+                self.b.ins().store(MemFlagsData::trusted(), b, self.ctx, Self::FLAG_OFF[k]);
+                if mark {
+                    self.fl[k] = Some((m, false));
+                }
+            }
+        }
         for (k, off) in [o::ACC_HM, o::ACC_L].into_iter().enumerate() {
             if let Some((v, true)) = self.ac[k] {
                 self.b.ins().store(Self::vfl(), v[0], self.ctx, off);
@@ -236,6 +248,7 @@ impl Emitter<'_> {
         self.rc = [None; 32];
         self.vc = [None; 32];
         self.ac = [None; 2];
+        self.fl = [None; 5];
     }
     /// Appel d'une routine du runtime qui lit et change l'état : valeurs gardées écrites avant, relues
     /// après (à n'appeler que sur le chemin principal du bloc).
@@ -638,8 +651,8 @@ impl Emitter<'_> {
                 let (hi_off, lo_off) = flags(rd);
                 let x = match lo_off {
                     Some(lo_off) => {
-                        let hi = self.b.ins().uload8(I32, fl, self.ctx, hi_off);
-                        let lo = self.b.ins().uload8(I32, fl, self.ctx, lo_off);
+                        let hi = self.flag_byte(hi_off);
+                        let lo = self.flag_byte(lo_off);
                         let s8 = self.k(8);
                         let hi = self.b.ins().ishl(hi, s8);
                         let w = self.b.ins().bor(hi, lo);
@@ -647,7 +660,7 @@ impl Emitter<'_> {
                         let w = self.b.ins().ishl(w, s16);
                         self.b.ins().sshr(w, s16)
                     }
-                    None => self.b.ins().uload8(I32, fl, self.ctx, hi_off),
+                    None => self.flag_byte(hi_off),
                 };
                 self.set_r(rt, x);
                 true
@@ -655,6 +668,11 @@ impl Emitter<'_> {
             6 => {
                 let t = self.r(rt);
                 let (hi_off, lo_off) = flags(rd);
+                // Écrits dans l'état : les masques gardés de ces drapeaux sont oubliés.
+                self.fl[Self::flag_index(hi_off)] = None;
+                if let Some(lo_off) = lo_off {
+                    self.fl[Self::flag_index(lo_off)] = None;
+                }
                 match lo_off {
                     Some(lo_off) => {
                         self.b.ins().istore8(fl, t, self.ctx, lo_off);
@@ -778,28 +796,47 @@ impl Emitter<'_> {
         self.b.ins().bitselect(gt16, ones, r)
     }
     /// Masque par élément (-1 ou 0) d'un octet de drapeaux de l'état.
+    const FLAG_OFF: [i32; 5] = [o::VCO_C, o::VCO_NE, o::VCC_LO, o::VCC_HI, o::VCE];
+    fn flag_index(off: i32) -> usize {
+        Self::FLAG_OFF.iter().position(|&o| o == off).expect("drapeau")
+    }
+    /// Masque par élément d'un octet de drapeaux (gardé dans le bloc, sinon lu dans l'état).
     fn flag_mask(&mut self, off: i32) -> Value {
+        let k = Self::flag_index(off);
+        if let Some((m, _)) = self.fl[k] {
+            return m;
+        }
         let f = self.b.ins().uload8(I32, MemFlagsData::trusted(), self.ctx, off);
         let f16 = self.b.ins().ireduce(I16, f);
         let v = self.b.ins().splat(I16X8, f16);
         let bits = self.vconst16([1, 2, 4, 8, 16, 32, 64, 128]);
         let m = self.b.ins().band(v, bits);
         let zero = self.vconst16([0; 8]);
-        self.b.ins().icmp(IntCC::NotEqual, m, zero)
+        let m = self.b.ins().icmp(IntCC::NotEqual, m, zero);
+        self.fl[k] = Some((m, false));
+        m
     }
-    /// Octet de drapeaux (bit i : élément i) d'un masque par élément, rangé dans l'état.
+    /// Octet de drapeaux (bit i : élément i) en entier de 32 bits (CFC2).
+    fn flag_byte(&mut self, off: i32) -> Value {
+        match self.fl[Self::flag_index(off)] {
+            Some((m, _)) => {
+                let b = self.b.ins().vhigh_bits(I8, m);
+                self.b.ins().uextend(I32, b)
+            }
+            None => self.b.ins().uload8(I32, MemFlagsData::trusted(), self.ctx, off),
+        }
+    }
+    /// Drapeaux d'un masque par élément (gardés, écrits dans l'état plus tard).
     fn store_bits(&mut self, mask: Value, off: i32) {
-        let b = self.b.ins().vhigh_bits(I8, mask);
-        self.b.ins().store(MemFlagsData::trusted(), b, self.ctx, off);
+        self.fl[Self::flag_index(off)] = Some((mask, true));
     }
     fn store_zero8(&mut self, off: i32) {
-        let z = self.b.ins().iconst(I8, 0);
-        self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, off);
+        let z = self.vconst16([0; 8]);
+        self.fl[Self::flag_index(off)] = Some((z, true));
     }
     fn clear_vco(&mut self) {
-        let z = self.b.ins().iconst(I8, 0);
-        self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, o::VCO_C);
-        self.b.ins().store(MemFlagsData::trusted(), z, self.ctx, o::VCO_NE);
+        self.store_zero8(o::VCO_C);
+        self.store_zero8(o::VCO_NE);
     }
     fn set_acc_l16(&mut self, r: Value) {
         let l = self.widen(r, false);
