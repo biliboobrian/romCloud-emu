@@ -87,6 +87,11 @@ pub struct GpuRdp {
     pipeline_layout: wgpu::PipelineLayout,
     /// Programmes de dessin spécialisés, par réglages (voir `variant_key`).
     variants: HashMap<[u32; 22], wgpu::ComputePipeline>,
+    /// Programmes déjà employés par ce jeu (fichier du dossier du jeu), créés d'avance par un fil au
+    /// lancement : sans eux, chaque premier emploi coûtait 3 à 10 ms (cache du pilote chaud) à l'image.
+    prebuilt: std::sync::Arc<std::sync::Mutex<HashMap<[u32; 22], wgpu::ComputePipeline>>>,
+    keys_path: Option<std::path::PathBuf>,
+    keys_new: bool,
     resolve: wgpu::ComputePipeline,
     upload: wgpu::ComputePipeline,
     present: wgpu::ComputePipeline,
@@ -246,6 +251,22 @@ impl GpuRdp {
             })
         };
         let (resolve, upload, present) = (pipe("resolve"), pipe("upload"), pipe("present"));
+        // Programmes employés aux parties précédentes : créés d'avance (fil à part, pendant le démarrage du jeu).
+        let keys_path = dir.map(|d| d.join("programmes-rdp.bin"));
+        let prebuilt = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        if let Some(bytes) = keys_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
+            let keys: Vec<[u32; 22]> = bytes
+                .chunks_exact(88)
+                .map(|c| std::array::from_fn(|i| u32::from_le_bytes([c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]])))
+                .collect();
+            let (dev, m, l, c, out) = (device.clone(), module.clone(), pl.clone(), pcache.clone(), prebuilt.clone());
+            let _ = std::thread::Builder::new().name("programmes rdp".into()).spawn(move || {
+                for k in keys {
+                    let p = make_variant(&dev, &l, &m, c.as_ref(), &k);
+                    out.lock().unwrap().insert(k, p);
+                }
+            });
+        }
         // Arène des images : autant que le processeur graphique le permet (256 Mo au plus).
         let max = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size).min(256 << 20);
         let arena_px = (max / 4) as u32 & !31;
@@ -301,6 +322,9 @@ impl GpuRdp {
             module,
             pipeline_layout: pl,
             variants: HashMap::new(),
+            prebuilt,
+            keys_path,
+            keys_new: false,
             resolve,
             upload,
             present,
@@ -364,6 +388,16 @@ impl GpuRdp {
     /// Programmes compilés nouveaux écrits dans le dossier du jeu.
     pub fn save_cache(&mut self) {
         self.log_stats();
+        if self.keys_new {
+            if let Some(p) = &self.keys_path {
+                // Liste complète : programmes de cette partie et ceux créés d'avance pas encore employés.
+                let mut keys: Vec<[u32; 22]> = self.variants.keys().copied().collect();
+                keys.extend(self.prebuilt.lock().unwrap().keys().copied());
+                let bytes: Vec<u8> = keys.iter().flat_map(|k| k.iter().flat_map(|v| v.to_le_bytes())).collect();
+                let _ = std::fs::write(p, bytes);
+            }
+            self.keys_new = false;
+        }
         if !self.cache_new {
             return;
         }
@@ -471,22 +505,20 @@ impl GpuRdp {
         grown
     }
 
-    /// Programme de dessin pour ces réglages (créé à la première fois).
+    /// Programme de dessin pour ces réglages (créé d'avance, ou à la première fois).
     fn variant(&mut self, key: &[u32; 22]) -> wgpu::ComputePipeline {
         if let Some(p) = self.variants.get(key) {
             return p.clone();
         }
-        let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
-        let consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
-        let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("raster"),
-            layout: Some(&self.pipeline_layout),
-            module: &self.module,
-            entry_point: Some("raster"),
-            compilation_options: wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() },
-            cache: self.pcache.as_ref(),
-        });
-        self.cache_new = true;
+        let ready = self.prebuilt.lock().unwrap().remove(key);
+        let p = match ready {
+            Some(p) => p,
+            None => {
+                self.cache_new = true;
+                self.keys_new = true;
+                make_variant(&self.device, &self.pipeline_layout, &self.module, self.pcache.as_ref(), key)
+            }
+        };
         self.variants.insert(*key, p.clone());
         p
     }
@@ -1280,4 +1312,18 @@ fn tri_rows(w: &[u32], y0: f32, y1: f32) -> Option<(f32, f32)> {
         return Some((f32::MIN, f32::MAX));
     }
     Some((lo, hi))
+}
+
+/// Programme de dessin pour ces réglages (constantes du programme spécialisé).
+fn make_variant(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>, key: &[u32; 22]) -> wgpu::ComputePipeline {
+    let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
+    let consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("raster"),
+        layout: Some(layout),
+        module,
+        entry_point: Some("raster"),
+        compilation_options: wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() },
+        cache,
+    })
 }
