@@ -582,8 +582,10 @@ impl App {
             return;
         }
         let buttons = self.buttons();
+        let t_run = Instant::now();
         let g = self.game.as_mut().unwrap();
         let ok = catch_unwind(AssertUnwindSafe(|| g.machine.run_frame(buttons))).is_ok();
+        let run_ms = t_run.elapsed().as_secs_f64() * 1e3;
         if !ok {
             let name = g.name.clone();
             self.close_game();
@@ -611,7 +613,9 @@ impl App {
             // En retard (jeu plus lent que la console) ou accéléré : on repart de maintenant.
             self.deadline = now;
         }
+        let t_show = Instant::now();
         self.present();
+        frame_log(now, run_ms, t_show.elapsed().as_secs_f64() * 1e3);
         self.fps_count += 1;
         let el = self.fps_since.elapsed();
         if el >= Duration::from_secs(1) {
@@ -1102,4 +1106,48 @@ fn main() {
             }
         }
     }
+}
+
+/// Mesure (RCE_FRAME_LOG=1, sortie d'erreur) : toutes les 5 s, écart entre images, temps de l'émulation et
+/// de l'affichage (moyenne, pire) et nombre d'écarts de plus de 1,5 période.
+fn frame_log(start: Instant, run_ms: f64, show_ms: f64) {
+    use std::cell::RefCell;
+    struct L {
+        on: bool,
+        last: Option<Instant>,
+        since: Option<Instant>,
+        gaps: Vec<f64>,
+        run: Vec<f64>,
+        show: Vec<f64>,
+    }
+    thread_local!(static LOG: RefCell<L> = RefCell::new(L { on: std::env::var_os("RCE_FRAME_LOG").is_some(), last: None, since: None, gaps: Vec::new(), run: Vec::new(), show: Vec::new() }));
+    LOG.with(|l| {
+        let mut l = l.borrow_mut();
+        if !l.on {
+            return;
+        }
+        if let Some(p) = l.last {
+            let gap = (start - p).as_secs_f64() * 1e3;
+            l.gaps.push(gap);
+        }
+        l.last = Some(start);
+        l.run.push(run_ms);
+        l.show.push(show_ms);
+        let since = *l.since.get_or_insert(start);
+        if start - since >= Duration::from_secs(5) && !l.gaps.is_empty() {
+            let st = |v: &[f64]| (v.iter().sum::<f64>() / v.len() as f64, v.iter().cloned().fold(0.0, f64::max));
+            let (gm, gx) = st(&l.gaps);
+            let (rm, rx) = st(&l.run);
+            let (sm, sx) = st(&l.show);
+            let late = l.gaps.iter().filter(|&&g| g > gm * 1.5).count();
+            let mut sorted = l.gaps.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let p = |q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize];
+            eprintln!("images {} : écart moy {gm:.2} ms (p1 {:.2}, p99 {:.2}, pire {gx:.1}), {late} écarts > 1,5×, émulation moy {rm:.2} pire {rx:.1}, affichage moy {sm:.2} pire {sx:.1}", l.gaps.len(), p(0.01), p(0.99));
+            l.gaps.clear();
+            l.run.clear();
+            l.show.clear();
+            l.since = Some(start);
+        }
+    });
 }

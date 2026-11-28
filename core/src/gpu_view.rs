@@ -200,7 +200,19 @@ impl GpuView {
             }
             Window::Win32(hwnd) => {
                 let nz = std::num::NonZeroIsize::new(hwnd).ok_or("fenêtre nulle")?;
-                (rwh::RawDisplayHandle::Windows(rwh::WindowsDisplayHandle::new()), rwh::RawWindowHandle::Win32(rwh::Win32WindowHandle::new(nz)))
+                let mut h = rwh::Win32WindowHandle::new(nz);
+                // Module de la fenêtre : sans lui, pas de surface Vulkan (elle n'était faite que pour Direct3D 12,
+                // et l'adaptateur Vulkan ne pouvait pas y montrer : images relues, saccades en haute résolution).
+                #[cfg(windows)]
+                {
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+                    }
+                    // SAFETY : fenêtre valable (contrat de `attach`) ; GWLP_HINSTANCE = -6.
+                    h.hinstance = std::num::NonZeroIsize::new(GetWindowLongPtrW(hwnd, -6));
+                }
+                (rwh::RawDisplayHandle::Windows(rwh::WindowsDisplayHandle::new()), rwh::RawWindowHandle::Win32(h))
             }
         };
         let surface = match self.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(display), raw_window_handle: window }) {
