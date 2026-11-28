@@ -155,6 +155,9 @@ pub struct GpuRdp {
     /// Tampons de lecture des recopies, réutilisés : créés en cours de partie, ils tombaient sur le
     /// téléphone dans une mémoire que le processeur ne met pas en cache (lecture ~10 % du temps).
     rb_pool: std::sync::Arc<std::sync::Mutex<Vec<(wgpu::Buffer, u64)>>>,
+    /// Copies lues rendues après usage, reprises par le fil de lecture : une copie neuve de ~300 Ko
+    /// à chaque recopie coûtait autant en fautes de page qu'en lecture.
+    vec_pool: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     reader: std::sync::mpsc::Sender<ReadJob>,
     /// Image demandée à la trame précédente (tampon de lecture, envoi, taille).
     shown: Option<(wgpu::Buffer, wgpu::SubmissionIndex, u32, u32)>,
@@ -289,20 +292,24 @@ impl GpuRdp {
         // Lecture : créée en premier, 8 Mo (agrandie au besoin).
         // Créés au démarrage, comme le tampon de lecture immédiate (mémoire mise en cache).
         let rb_pool = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(wgpu::Buffer, u64)>::new()));
+        let vec_pool = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
         let (reader, jobs) = std::sync::mpsc::channel::<ReadJob>();
         {
             let device = device.clone();
             let pool = rb_pool.clone();
+            let vpool = vec_pool.clone();
             std::thread::Builder::new()
                 .name("lecture n64".into())
                 .spawn(move || {
                     for j in jobs {
                         let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(j.index), timeout: None });
                         let slice = j.buf.slice(..j.bytes);
-                        let v = match slice.get_mapped_range() {
-                            Ok(view) => view.to_vec(),
-                            Err(_) => vec![0; j.bytes as usize],
-                        };
+                        let mut v = vpool.lock().unwrap().pop().unwrap_or_default();
+                        v.clear();
+                        match slice.get_mapped_range() {
+                            Ok(view) => v.extend_from_slice(&view),
+                            Err(_) => v.resize(j.bytes as usize, 0),
+                        }
                         j.buf.unmap();
                         {
                             let mut p = pool.lock().unwrap();
@@ -383,6 +390,7 @@ impl GpuRdp {
             epoch: 0,
             applied: 0,
             rb_pool,
+            vec_pool,
             reader,
             shown: None,
             n_sync: 0,
@@ -1174,6 +1182,10 @@ impl GpuRdp {
             let p = self.pending.pop_front().unwrap();
             let t1 = std::time::Instant::now();
             self.apply(&p.items, &data, rdram);
+            let mut vp = self.vec_pool.lock().unwrap();
+            if vp.len() < 8 {
+                vp.push(data);
+            }
             self.t_copy.set(self.t_copy.get() + t1.elapsed());
         }
     }
