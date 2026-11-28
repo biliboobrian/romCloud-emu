@@ -11,7 +11,9 @@ use std::collections::HashMap;
 
 /// Mots d'une primitive et d'un état (voir le nuanceur).
 pub const PW: usize = 52;
-pub const SW: usize = 180;
+pub const SW: usize = 212;
+/// Tuiles regroupées (4 mots chacune) à partir de ce mot de l'état.
+pub const TILE_PACKED: usize = 180;
 const TILE: u32 = 8;
 const NONE: u32 = 0xFFFF_FFFF;
 /// Lignes natives couvertes par une image.

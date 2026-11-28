@@ -7,7 +7,8 @@
 // par pixel) avec un bit « dessiné » par pixel.
 
 const PW: u32 = 52u;
-const SW: u32 = 180u;
+const SW: u32 = 212u;
+const TILE_PACKED: u32 = 180u;
 const TILE_BASE: u32 = 44u;
 const NONE: u32 = 0xFFFFFFFFu;
 // Programme spécialisé : réglages fixés à sa création (le pilote retire tout le code qui ne les concerne
@@ -212,21 +213,27 @@ fn tshift(v: i32, sh: u32) -> i32 {
 }
 
 fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
-    let ss = tshift(s_in, tf(s, tile, 12u)) - (i32(tf(s, tile, 13u)) << 3u);
-    let tt = tshift(t_in, tf(s, tile, 8u)) - (i32(tf(s, tile, 14u)) << 3u);
+    // Tuile regroupée (4 mots, voir gpu_state_words).
+    let pt = s * SW + TILE_PACKED + tile * 4u;
+    let w0 = states[pt];
+    let w1 = states[pt + 1u];
+    let w2 = bitcast<i32>(states[pt + 2u]);
+    let w3 = states[pt + 3u];
+    let ss = tshift(s_in, w0 & 15u) - (i32(w1 & 0xFFFFu) << 3u);
+    let tt = tshift(t_in, (w0 >> 4u) & 15u) - (i32(w1 >> 16u) << 3u);
     let si_ = ss >> 5u;
     let ti_ = tt >> 5u;
-    let max_s = (i32(tf(s, tile, 15u)) - i32(tf(s, tile, 13u))) >> 2u;
-    let max_t = (i32(tf(s, tile, 16u)) - i32(tf(s, tile, 14u))) >> 2u;
-    let mask_s = tf(s, tile, 11u);
-    let ms = tf(s, tile, 10u) != 0u;
-    let cs = tf(s, tile, 9u) != 0u;
-    let mask_t = tf(s, tile, 7u);
-    let mt = tf(s, tile, 6u) != 0u;
-    let ct = tf(s, tile, 5u) != 0u;
-    let base = tf(s, tile, 3u) * 8u;
-    let line = tf(s, tile, 2u) * 8u;
-    let pal = tf(s, tile, 4u);
+    let max_s = (w2 << 16u) >> 16u;
+    let max_t = w2 >> 16u;
+    let mask_s = (w0 >> 8u) & 15u;
+    let ms = ((w0 >> 17u) & 1u) != 0u;
+    let cs = ((w0 >> 16u) & 1u) != 0u;
+    let mask_t = (w0 >> 12u) & 15u;
+    let mt = ((w0 >> 19u) & 1u) != 0u;
+    let ct = ((w0 >> 18u) & 1u) != 0u;
+    let base = w3 & 0xFFFu;
+    let line = (w3 >> 12u) & 0xFFFu;
+    let pal = (w3 >> 24u) & 15u;
     if ((mhi(s) >> 13u) & 1u) != 0u && cycle_type(s) < 2u {
         let fs = ss & 31;
         let ft = tt & 31;

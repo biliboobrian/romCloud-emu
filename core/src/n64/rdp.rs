@@ -225,6 +225,15 @@ impl Rdp {
                 tile.shift_s, tile.sl, tile.tl, tile.sh, tile.th,
             ];
             w[44 + t * 17..44 + t * 17 + 17].copy_from_slice(&f);
+            // Mêmes champs regroupés pour l'échantillonnage (4 lectures au lieu de 15 par texel) :
+            // décalages, masques et drapeaux ; début ; taille (fin − début) / 4 ; adresse, ligne, palette.
+            let p = super::rdp_gpu::TILE_PACKED + t * 4;
+            w[p] = (tile.shift_s & 15) | (tile.shift_t & 15) << 4 | (tile.mask_s & 15) << 8 | (tile.mask_t & 15) << 12 | (tile.cs as u32) << 16 | (tile.ms as u32) << 17 | (tile.ct as u32) << 18 | (tile.mt as u32) << 19;
+            w[p + 1] = (tile.sl & 0xFFFF) | (tile.tl & 0xFFFF) << 16;
+            let ms = (tile.sh as i32 - tile.sl as i32) >> 2;
+            let mt = (tile.th as i32 - tile.tl as i32) >> 2;
+            w[p + 2] = (ms as u32 & 0xFFFF) | (mt as u32) << 16;
+            w[p + 3] = ((tile.tmem * 8) & 0xFFF) | ((tile.line * 8) & 0xFFF) << 12 | (tile.palette & 15) << 24;
         }
         w
     }
