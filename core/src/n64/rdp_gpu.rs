@@ -158,6 +158,9 @@ pub struct GpuRdp {
     /// Copies lues rendues après usage, reprises par le fil de lecture : une copie neuve de ~300 Ko
     /// à chaque recopie coûtait autant en fautes de page qu'en lecture.
     vec_pool: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    /// Travail enregistré mais pas encore envoyé (reports de pixels) : part avec l'envoi suivant, un
+    /// envoi coûtant un appel au noyau.
+    held: std::cell::RefCell<Vec<wgpu::CommandBuffer>>,
     reader: std::sync::mpsc::Sender<ReadJob>,
     /// Image demandée à la trame précédente (tampon de lecture, envoi, taille).
     shown: Option<(wgpu::Buffer, wgpu::SubmissionIndex, u32, u32)>,
@@ -391,6 +394,7 @@ impl GpuRdp {
             applied: 0,
             rb_pool,
             vec_pool,
+            held: std::cell::RefCell::new(Vec::new()),
             reader,
             shown: None,
             n_sync: 0,
@@ -654,9 +658,20 @@ impl GpuRdp {
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
-        self.tq_end(&mut enc);
-        self.queue.submit([enc.finish()]);
-        self.tq_collect(1);
+        if self.tq.is_some() {
+            self.tq_end(&mut enc);
+            self.submit(enc.finish());
+            self.tq_collect(1);
+        } else {
+            self.held.borrow_mut().push(enc.finish());
+        }
+    }
+
+    /// Envoi de `cb`, précédé du travail gardé.
+    fn submit(&self, cb: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
+        let mut v = std::mem::take(&mut *self.held.borrow_mut());
+        v.push(cb);
+        self.queue.submit(v)
     }
 
     /// Début d'une primitive sur l'image `color` (adresse, largeur, octets) et la profondeur `z` ; le
@@ -926,7 +941,7 @@ impl GpuRdp {
                 }
             }
             self.tq_end(&mut enc);
-            self.queue.submit([enc.finish()]);
+            self.submit(enc.finish());
             self.tq_collect(0);
         }
         self.prims.clear();
@@ -949,7 +964,7 @@ impl GpuRdp {
         }
         let dst = self.readback.borrow().0.clone();
         enc.copy_buffer_to_buffer(src, 0, &dst, 0, bytes);
-        self.queue.submit([enc.finish()]);
+        self.submit(enc.finish());
         let slice = dst.slice(..bytes);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         let t0 = std::time::Instant::now();
@@ -1071,7 +1086,7 @@ impl GpuRdp {
                 }
             };
             enc.copy_buffer_to_buffer(&iob, 0, &dst, 0, total);
-            let index = self.queue.submit([enc.finish()]);
+            let index = self.submit(enc.finish());
             dst.slice(..total).map_async(wgpu::MapMode::Read, |_| {});
             let data = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
             let _ = self.reader.send(ReadJob { buf: dst, cap, bytes: total, index, data: data.clone() });
@@ -1280,7 +1295,7 @@ impl GpuRdp {
             pass.dispatch_workgroups(gx, gy, 1);
         }
         self.tq_end(&mut enc);
-        self.queue.submit([enc.finish()]);
+        self.submit(enc.finish());
         self.tq_collect(3);
         self.prof[3] += t0.elapsed();
         self.prof_n[3] += 1;
@@ -1340,7 +1355,7 @@ impl GpuRdp {
         let mut enc = enc;
         let dst = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: n * 4, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         enc.copy_buffer_to_buffer(&iob, 0, &dst, 0, n * 4);
-        let idx = self.queue.submit([enc.finish()]);
+        let idx = self.submit(enc.finish());
         dst.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let prev = self.shown.replace((dst, idx, ow, oh));
         let Some((buf, pidx, pw, ph)) = prev else {
