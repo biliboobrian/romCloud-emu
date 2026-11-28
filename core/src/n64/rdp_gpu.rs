@@ -1007,7 +1007,8 @@ impl GpuRdp {
                 continue;
             }
             let n = (width * (r1 - r0)) as u64;
-            let bytes = n * 4 * if bpp == 4 { 2 } else { 1 };
+            // 32 bits : deux mots par pixel ; 16 bits : deux pixels par mot.
+            let bytes = if bpp == 4 { n * 8 } else { n.div_ceil(2) * 4 };
             work.push((off, width, bpp, r0, r1, total, bytes));
             items.push(Resolved { addr, first: (r0 * width) as usize, n: n as usize, bpp, at: total as usize });
             total += bytes.div_ceil(256) * 256;
@@ -1020,7 +1021,7 @@ impl GpuRdp {
         let empty = self.buf(&[], wgpu::BufferUsages::STORAGE);
         for (off, width, bpp, r0, r1, at, bytes) in work {
             let n = width * (r1 - r0);
-            let (gx, gy, line) = Self::groups(n);
+            let (gx, gy, line) = Self::groups(if bpp == 4 { n } else { n.div_ceil(2) });
             let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, r1 - r0, 0, 0, 0, r0, 0, line, 0, 0, 0]);
             fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
                 wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
@@ -1095,29 +1096,40 @@ impl GpuRdp {
             let sh = &mut img.shadow[it.first * b..(it.first + it.n) * b];
             // Pixel changé en RDRAM depuis la dernière copie connue (le processeur l'a écrit après ce
             // dessin, pendant que la recopie était en route) : l'écriture la plus récente reste.
+            let w0 = it.at / 4;
             if b == 2 && end <= rdram.len() {
-                // Cas courant (16 bits, dans la RDRAM) : un mot par pixel, comparé et écrit d'un coup.
-                let w = &words[it.at / 4..it.at / 4 + it.n];
+                // Cas courant (16 bits, dans la RDRAM) : deux pixels par mot ; seuls ceux qui diffèrent de
+                // la copie native ont été dessinés.
                 let rd = &mut rdram[base..end];
-                for (i, &v) in w.iter().enumerate() {
-                    if v & 0x10000 == 0 {
+                let w = &words[w0..w0 + it.n.div_ceil(2)];
+                for (q, &pair) in w.iter().enumerate() {
+                    let o = 4 * q;
+                    let both = [(pair as u16).to_be_bytes(), ((pair >> 16) as u16).to_be_bytes()];
+                    // Paire entière inchangée : rien à faire (cas le plus courant).
+                    if o + 4 <= sh.len() && sh[o..o + 2] == both[0] && sh[o + 2..o + 4] == both[1] {
                         continue;
                     }
-                    let o = 2 * i;
-                    if rd[o..o + 2] != sh[o..o + 2] {
-                        skipped += 1;
-                        continue;
+                    for (h, px) in both.iter().enumerate() {
+                        let o = o + 2 * h;
+                        if o + 2 > sh.len() || sh[o..o + 2] == *px {
+                            continue;
+                        }
+                        if rd[o..o + 2] != sh[o..o + 2] {
+                            skipped += 1;
+                            continue;
+                        }
+                        rd[o..o + 2].copy_from_slice(px);
+                        sh[o..o + 2].copy_from_slice(px);
                     }
-                    let px = (v as u16).to_be_bytes();
-                    rd[o..o + 2].copy_from_slice(&px);
-                    sh[o..o + 2].copy_from_slice(&px);
                 }
                 continue;
             }
             for i in 0..it.n {
-                let (hit, v) = if b == 4 { (words[it.at / 4 + 2 * i + 1] != 0, words[it.at / 4 + 2 * i]) } else {
-                    let w = words[it.at / 4 + i];
-                    (w & 0x10000 != 0, w & 0xFFFF)
+                let (hit, v) = if b == 4 {
+                    (words[w0 + 2 * i + 1] != 0, words[w0 + 2 * i])
+                } else {
+                    let v = (words[w0 + i / 2] >> (16 * (i & 1))) & 0xFFFF;
+                    (sh[2 * i..2 * i + 2] != (v as u16).to_be_bytes(), v)
                 };
                 if !hit {
                     continue;

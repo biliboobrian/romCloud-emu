@@ -995,31 +995,41 @@ fn raster(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) wg:
 }
 
 // Image native tirée de la haute résolution, lignes [paramètre 10, + paramètre 6) : pour chaque pixel
-// natif dont un des k × k pixels a été dessiné, la valeur du premier et un drapeau (16 bits : valeur et
-// drapeau (bit 16) dans un mot ; 32 bits : deux mots) ; les bits « dessiné » sont effacés.
+// natif, la valeur du premier de ses k × k pixels (16 bits : deux pixels par mot ; 32 bits : valeur et
+// drapeau « un des pixels fins dessiné », bits effacés).
 @compute @workgroup_size(64)
 fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
     let w = par(5u);
     let i = g.x + g.y * par(12u);
+    let k = par(4u);
+    let stride = par(1u);
+    let off = par(0u);
+    if !bpp32() {
+        // 16 bits : deux pixels natifs par mot (valeur du premier pixel fin de chacun), sans drapeau : un
+        // pixel que rien n'a dessiné depuis la dernière recopie vaut sa copie native, le processeur ne
+        // réécrit que ceux qui en diffèrent (le bit 16 de l'arène, posé au dessin, n'est plus lu).
+        let total = w * par(6u);
+        let p0 = 2u * i;
+        if p0 >= total {
+            return;
+        }
+        var pair = 0u;
+        for (var h = 0u; h < 2u; h++) {
+            let p = p0 + h;
+            if p < total {
+                let nx = p % w;
+                let ny = par(10u) + p / w;
+                pair |= (arena[off + ny * k * stride + nx * k] & 0xFFFFu) << (16u * h);
+            }
+        }
+        io[i] = pair;
+        return;
+    }
     if i >= w * par(6u) {
         return;
     }
     let nx = i % w;
     let ny = par(10u) + i / w;
-    let k = par(4u);
-    let stride = par(1u);
-    let off = par(0u);
-    let tl = off + ny * k * stride + nx * k;
-    if !bpp32() {
-        // 16 bits : drapeau du premier pixel fin (celui dont la valeur est rendue ; un autre pixel fin
-        // dessiné seul laisse celui-ci tel qu'en RDRAM), effacé.
-        let v = arena[tl];
-        if (v & 0x10000u) != 0u {
-            arena[tl] = v & 0xFFFFu;
-        }
-        io[i] = v;
-        return;
-    }
     var hit = false;
     // Les k bits d'une ligne fine testés et effacés d'un coup (atomicAnd rend l'ancienne valeur) : k
     // opérations au lieu de 2k² (elles coûtaient ~10 % du temps à ×4 sur le téléphone).
@@ -1039,12 +1049,8 @@ fn resolve(@builtin(global_invocation_id) g: vec3<u32>) {
         }
     }
     let v = arena[off + ny * k * stride + nx * k];
-    if bpp32() {
-        io[2u * i] = v;
-        io[2u * i + 1u] = select(0u, 1u, hit);
-    } else {
-        io[i] = (v & 0xFFFFu) | select(0u, 0x10000u, hit);
-    }
+    io[2u * i] = v;
+    io[2u * i + 1u] = select(0u, 1u, hit);
 }
 
 // Pixels natifs changés par le processeur reportés en haute résolution (blocs k × k).
