@@ -62,6 +62,9 @@ struct GImg {
     synced: (u64, u64),
     /// Changée à chaque dessin ou report : l'image affichée n'est relue que si elle a changé.
     version: u64,
+    /// Lignes comparées avec la RDRAM : jusqu'au bas de la plus grande découpe employée sur l'image (au-delà
+    /// sont d'autres données, souvent changées : OoT reportait ainsi 40 lignes étrangères à chaque fois).
+    hmax: u32,
 }
 
 /// Mesure sur le processeur graphique (N64_GPU_TIME) : horodatages autour des passes, lus après chaque
@@ -131,6 +134,10 @@ pub struct GpuRdp {
     /// Pixels écrits par le processeur reportés en haute résolution, et pixels recopiés écartés (changés).
     st_up: std::cell::Cell<u64>,
     st_skip: std::cell::Cell<u64>,
+    /// Comparaisons d'une image avec sa copie (sync_in), lignes changées.
+    st_cmp: (u64, u64),
+    /// Bas de la découpe (lignes) déjà comparé pour le segment courant.
+    seg_h: u32,
     /// Tampons gardés : primitives, états, TMEM, listes, paramètres ; et leur groupe de liaisons.
     pool: [Option<(wgpu::Buffer, u64)>; 5],
     pool_bg: Option<wgpu::BindGroup>,
@@ -363,6 +370,8 @@ impl GpuRdp {
             st_launched: 0,
             st_up: Default::default(),
             st_skip: Default::default(),
+            st_cmp: (0, 0),
+            seg_h: 0,
             st_runs: 0,
             pool: Default::default(),
             pool_bg: None,
@@ -388,9 +397,9 @@ impl GpuRdp {
     fn log_stats(&self) {
         if cfg!(target_os = "android") || std::env::var_os("N64_PROF_GPU").is_some() {
             log_line(&format!(
-                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s ; pixels reportés {}, recopiés écartés {}{}",
+                "programmes : {} créés en {:.2} s ; primitives {} en {} suites ; entrées {} ; tuiles non vides {} sur {} lancées (moyenne {:.1}, plus longue {}) ; GPU : envois {} en {:.2} s, attente {:.2} s, lecture {:.2} s, recopies {} (dont {} immédiates) en {:.2} s, affichages {} en {:.2} s ; pixels reportés {}, recopiés écartés {}, comparaisons {} ({} lignes changées){}",
                 self.variants.len(), self.t_compile.as_secs_f64(), self.st_prims, self.st_runs, self.st_entries, self.st_tiles, self.st_launched, self.st_entries as f64 / self.st_tiles.max(1) as f64, self.st_maxlist,
-                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(), self.st_up.get(), self.st_skip.get(),
+                self.prof_n[0], self.prof[0].as_secs_f64(), self.t_wait.get().as_secs_f64(), self.t_copy.get().as_secs_f64(), self.prof_n[2], self.n_sync, self.prof[2].as_secs_f64(), self.prof_n[3], self.prof[3].as_secs_f64(), self.st_up.get(), self.st_skip.get(), self.st_cmp.0, self.st_cmp.1,
                 self.tq.as_ref().map(|t| { let v = t.t.borrow(); format!(" ; mesuré sur le processeur graphique : dessin {:.2} s, report {:.2} s, recopie {:.2} s, affichage {:.2} s", v[0], v[1], v[2], v[3]) }).unwrap_or_default()
             ));
         }
@@ -565,36 +574,41 @@ impl GpuRdp {
         }
         let off = self.next_off;
         self.next_off += size;
-        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0), version: 0, synced: (u64::MAX, 0) });
+        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0), version: 0, synced: (u64::MAX, 0), hmax: 0 });
         off
     }
 
     /// Pixels de l'image que le processeur a changés en RDRAM depuis la dernière recopie : reportés.
-    fn sync_in(&mut self, addr: u32, rdram: &[u8]) {
-        let (off, width, bpp) = {
+    fn sync_in(&mut self, addr: u32, rdram: &[u8], h: u32) {
+        let (off, width, bpp, from, to) = {
             let i = self.images.get_mut(&addr).unwrap();
             // Rien n'a pu écrire en RDRAM depuis la dernière comparaison (même liste, ou ni processeur
-            // ni DMA entre-temps) : rien à reporter.
+            // ni DMA entre-temps) : rien à reporter, sauf les lignes qu'une découpe plus grande ajoute.
             // (Recopies appliquées comptées aussi : une image qui en recouvre une autre change avec elle.)
             let key = (self.epoch, self.applied);
-            if self.epoch != 0 && i.synced == key {
+            let h = h.clamp(1, ROWS);
+            let from = if self.epoch != 0 && i.synced == key { i.hmax } else { 0 };
+            i.synced = key;
+            i.hmax = i.hmax.max(h);
+            if from >= i.hmax {
                 return;
             }
-            i.synced = key;
-            (i.off, i.width, i.bpp)
+            (i.off, i.width, i.bpp, from as usize, i.hmax as usize)
         };
         let mask = rdram.len() - 1;
         let row_bytes = (width * bpp) as usize;
         let img = self.images.get_mut(&addr).unwrap();
         // Lignes changées d'abord : seules elles sont reportées (le jeu n'en écrit souvent que quelques-unes ;
         // préparer et envoyer toute l'image coûtait cher).
-        let changed: Vec<usize> = (0..ROWS as usize)
+        let changed: Vec<usize> = (from..to)
             .filter(|&r| {
                 let src = addr as usize + r * row_bytes;
                 let sh = &img.shadow[r * row_bytes..(r + 1) * row_bytes];
                 !(src + row_bytes <= rdram.len() && rdram[src..src + row_bytes] == *sh)
             })
             .collect();
+        self.st_cmp.0 += 1;
+        self.st_cmp.1 += changed.len() as u64;
         let (Some(&r0), Some(&r1)) = (changed.first(), changed.last()) else { return };
         let nrows = (r1 - r0 + 1) as u32;
         let mut io: Vec<u32> = vec![0; (width * nrows * 2) as usize];
@@ -639,16 +653,24 @@ impl GpuRdp {
 
     /// Début d'une primitive sur l'image `color` (adresse, largeur, octets) et la profondeur `z` ; le
     /// segment change si les images changent.
-    pub fn target(&mut self, color: (u32, u32, u32), z: Option<u32>, rdram: &[u8]) {
+    pub fn target(&mut self, color: (u32, u32, u32), z: Option<u32>, rdram: &[u8], h: u32) {
         if self.seg != Some((color.0, z)) {
             self.flush();
             self.image(color.0, color.1, color.2);
-            self.sync_in(color.0, rdram);
+            self.sync_in(color.0, rdram, h);
             if let Some(za) = z {
                 self.image(za, color.1, 2);
-                self.sync_in(za, rdram);
+                self.sync_in(za, rdram, h);
             }
             self.seg = Some((color.0, z));
+            self.seg_h = h;
+        } else if h > self.seg_h {
+            // Découpe agrandie : lignes de plus comparées (les primitives d'avant n'y dessinent pas).
+            self.sync_in(color.0, rdram, h);
+            if let Some(za) = z {
+                self.sync_in(za, rdram, h);
+            }
+            self.seg_h = h;
         }
         if let Some(i) = self.images.get_mut(&color.0) {
             i.dirty = true;

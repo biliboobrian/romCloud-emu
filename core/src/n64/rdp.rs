@@ -191,7 +191,8 @@ impl Rdp {
         let ci = self.color_image;
         let bpp = if ci.size == 3 { 4 } else { 2 };
         let z = (self.z_addr != 0 && self.modes & (3 << 4) != 0).then_some(self.z_addr);
-        g.target((ci.addr, ci.width, bpp), z, rdram);
+        // Lignes que la découpe laisse dessiner : seules comparées avec la RDRAM.
+        g.target((ci.addr, ci.width, bpp), z, rdram, (self.scissor.3 as u32 >> 2) + 1);
         let st = self.gpu_state_words();
         words[2] = g.state(self.state_gen, &st);
         words[3] = g.tmem(self.tmem_gen, &self.tmem);
