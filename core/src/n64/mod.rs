@@ -265,7 +265,35 @@ extern "C" fn hr_break(r: *mut Rsp) -> u32 {
 /// Dessin du RDP sur d'autres cœurs : plusieurs fils, chacun ses lignes de l'image (une sur n) ; tous
 /// lisent les mêmes commandes et s'attendent avant de charger une texture prise dans une image dessinée.
 /// Paquet de commandes du RDP.
-type RdpBatch = Vec<Vec<u64>>;
+/// Commandes du RDP à plat : pour chacune (ou chaque marqueur), sa longueur en mots puis ses mots.
+type RdpBatch = Vec<u64>;
+
+/// Commandes (et marqueurs : [u64::MAX, écritures en RDRAM], [u64::MAX − 1, lumière], [u64::MAX − 2,
+/// lissage 2D]) d'un paquet à plat données au RDP.
+fn run_batch(rdp: &mut Rdp, batch: &[u64], rdram: &mut [u8]) {
+    let mut i = 0;
+    while i < batch.len() {
+        let n = batch[i] as usize;
+        let words = &batch[i + 1..i + 1 + n];
+        i += 1 + n;
+        if n == 2 && words[0] == u64::MAX {
+            if let Some(g) = &rdp.gpu {
+                g.lock().unwrap().epoch = words[1];
+            }
+            continue;
+        }
+        if n == 2 && words[0] == u64::MAX - 1 {
+            rdp.light = Some(gfx_lights::Light::unpack(words[1]));
+            continue;
+        }
+        if n == 2 && words[0] == u64::MAX - 2 {
+            rdp.smooth_2d = words[1] as u8;
+            continue;
+        }
+        rdp.needs_sync(words, rdram);
+        rdp.command(words, rdram);
+    }
+}
 type GpuShared = std::sync::Arc<std::sync::Mutex<rdp_gpu::GpuRdp>>;
 
 /// RDP sur un autre cœur : il lit les listes de commandes et prépare les primitives pour le processeur
@@ -275,7 +303,7 @@ struct RdpWorker {
     pending: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
     /// Commandes gardées jusqu'à former un paquet (fin d'image ou 512 commandes) : GoldenEye en envoie
     /// des milliers de petits morceaux par image.
-    queued: std::cell::RefCell<Vec<Vec<u64>>>,
+    queued: std::cell::RefCell<Vec<u64>>,
 }
 
 struct RdramPtr(*mut u8, usize);
@@ -300,24 +328,7 @@ impl RdpWorker {
             // SAFETY : voir RdramPtr.
             let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
             while let Ok(batch) = rx.recv() {
-                for words in batch.iter() {
-                    if words.len() == 2 && words[0] == u64::MAX {
-                        if let Some(g) = &rdp.gpu {
-                            g.lock().unwrap().epoch = words[1];
-                        }
-                        continue;
-                    }
-                    if words.len() == 2 && words[0] == u64::MAX - 1 {
-                        rdp.light = Some(gfx_lights::Light::unpack(words[1]));
-                        continue;
-                    }
-                    if words.len() == 2 && words[0] == u64::MAX - 2 {
-                        rdp.smooth_2d = words[1] as u8;
-                        continue;
-                    }
-                    rdp.needs_sync(words, rdram);
-                    rdp.command(words, rdram);
-                }
+                run_batch(&mut rdp, &batch, rdram);
                 let (m, cv) = &*p2;
                 *m.lock().unwrap() -= 1;
                 cv.notify_all();
@@ -326,13 +337,14 @@ impl RdpWorker {
         RdpWorker { tx, pending, queued: std::cell::RefCell::new(Vec::new()) }
     }
 
-    /// Commandes à dessiner : envoyées en paquet à la fin d'une liste (« sync full ») ou passé 512.
-    fn send(&self, batch: Vec<Vec<u64>>) {
+    /// Commandes à dessiner (paquet à plat, marqueurs `head` en tête) : envoyées en paquet à la fin d'une
+    /// liste (« sync full ») ou passé 4096 mots.
+    fn send(&self, head: &[u64], batch: &[u64], sync_full: bool) {
         let full = {
             let mut q = self.queued.borrow_mut();
-            let end = batch.iter().any(|w| (w[0] >> 56) & 0x3F == 0x29);
-            q.extend(batch);
-            end || q.len() >= 512
+            q.extend_from_slice(head);
+            q.extend_from_slice(batch);
+            sync_full || q.len() >= 4096
         };
         if full {
             self.flush();
@@ -786,8 +798,22 @@ impl N64 {
         let from_dmem = self.bus.dp_status & 1 != 0;
         let mut cur = self.bus.dp_current;
         let end = self.bus.dp_end;
-        let mut batch: Vec<Vec<u64>> = Vec::new();
+        // Paquet à plat : pour chaque commande (ou marqueur), sa longueur en mots puis ses mots.
+        let mut head: Vec<u64> = Vec::new();
+        let mut batch: Vec<u64> = Vec::with_capacity(((end.saturating_sub(cur)) / 8 + 16) as usize);
+        let mut sync_full = false;
         let read = |b: &N64Bus, a: u32| -> u64 {
+            if from_dmem {
+                let i = (a & 0xFFF) as usize;
+                if i + 8 <= 0x1000 {
+                    return u64::from_be_bytes(b.dmem[i..i + 8].try_into().unwrap());
+                }
+            } else {
+                let i = a as usize & (bus::RDRAM_SIZE - 1);
+                if i + 8 <= bus::RDRAM_SIZE {
+                    return u64::from_be_bytes(b.rdram[i..i + 8].try_into().unwrap());
+                }
+            }
             let mut v = 0u64;
             for k in 0..8 {
                 let byte = if from_dmem { b.dmem[((a + k) & 0xFFF) as usize] } else { b.rdram[((a + k) as usize) & (bus::RDRAM_SIZE - 1)] };
@@ -812,17 +838,21 @@ impl N64 {
                 break;
             }
             self.rdp_commands += 1;
-            let words: Vec<u64> = (0..len / 8).map(|k| read(&self.bus, cur + k * 8)).collect();
             // Fin de liste : le jeu est prévenu tout de suite (le dessin peut se poursuivre à côté).
-            if ((words[0] >> 56) & 0x3F) == 0x29 {
+            if cmd == 0x29 {
                 self.bus.raise(bus::MI_DP);
+                sync_full = true;
             }
             if let Some(t) = &mut self.gfx_track {
-                if let Some(l) = t.on_command(words[0]) {
-                    batch.push(vec![u64::MAX - 1, l.pack()]);
+                if let Some(l) = t.on_command(w) {
+                    batch.extend_from_slice(&[2, u64::MAX - 1, l.pack()]);
                 }
             }
-            batch.push(words);
+            batch.push((len / 8) as u64);
+            batch.push(w);
+            for k in 1..len / 8 {
+                batch.push(read(&self.bus, cur + k * 8));
+            }
             cur += len;
         }
         self.bus.dp_current = cur;
@@ -830,44 +860,28 @@ impl N64 {
         if batch.is_empty() {
             return;
         }
-        if let Some(mode) = self.smooth_2d_pending.take() {
-            batch.insert(0, vec![u64::MAX - 2, mode as u64]);
-        }
-        if self.gfx_off_pending {
-            self.gfx_off_pending = false;
-            batch.insert(0, vec![u64::MAX - 1, gfx_lights::Light { dir: [0.0; 3], strength: 0.0 }.pack()]);
-        }
         // Marqueur (deux mots, le premier u64::MAX) : écritures possibles en RDRAM à ce moment ; seulement
         // s'il a changé (dans une tâche du RSP, rien ne tourne côté processeur entre deux appels).
         let epoch = self.instructions.wrapping_add(self.bus.rdram_writes).max(1);
         if epoch != self.rdp_epoch_sent {
             self.rdp_epoch_sent = epoch;
-            batch.insert(0, vec![u64::MAX, epoch]);
+            head.extend_from_slice(&[2, u64::MAX, epoch]);
+        }
+        if self.gfx_off_pending {
+            self.gfx_off_pending = false;
+            head.extend_from_slice(&[2, u64::MAX - 1, gfx_lights::Light { dir: [0.0; 3], strength: 0.0 }.pack()]);
+        }
+        if let Some(mode) = self.smooth_2d_pending.take() {
+            head.extend_from_slice(&[2, u64::MAX - 2, mode as u64]);
         }
         if self.rdp_worker.is_none() && !self.verify && std::env::var_os("N64_SYNC_RDP").is_none() {
             self.rdp_worker = Some(RdpWorker::start(std::mem::take(&mut self.rdp), &mut self.bus.rdram));
         }
         match &self.rdp_worker {
-            Some(w) => w.send(batch),
+            Some(w) => w.send(&head, &batch, sync_full),
             None => {
-                for words in &batch {
-                    if words.len() == 2 && words[0] == u64::MAX {
-                        if let Some(g) = &self.rdp.gpu {
-                            g.lock().unwrap().epoch = words[1];
-                        }
-                        continue;
-                    }
-                    if words.len() == 2 && words[0] == u64::MAX - 1 {
-                        self.rdp.light = Some(gfx_lights::Light::unpack(words[1]));
-                        continue;
-                    }
-                    if words.len() == 2 && words[0] == u64::MAX - 2 {
-                        self.rdp.smooth_2d = words[1] as u8;
-                        continue;
-                    }
-                    self.rdp.needs_sync(words, &mut self.bus.rdram);
-                    self.rdp.command(words, &mut self.bus.rdram);
-                }
+                run_batch(&mut self.rdp, &head, &mut self.bus.rdram);
+                run_batch(&mut self.rdp, &batch, &mut self.bus.rdram);
             }
         }
     }
