@@ -54,6 +54,8 @@ struct GImg {
     dirty: bool,
     /// Lignes natives dessinées depuis [début, fin) : seules relues.
     rows: (u32, u32),
+    /// Écritures possibles en RDRAM (voir `epoch`) à la dernière comparaison avec la copie.
+    synced: (u64, u64),
     /// Changée à chaque dessin ou report : l'image affichée n'est relue que si elle a changé.
     version: u64,
 }
@@ -124,6 +126,11 @@ pub struct GpuRdp {
     cache_new: bool,
     readback: std::cell::RefCell<(wgpu::Buffer, u64)>,
     pending: std::collections::VecDeque<Pending>,
+    /// Compteur des écritures possibles en RDRAM (instructions du processeur + écritures du runtime et
+    /// des DMA) au début de la liste en cours ; 0 : inconnu (toujours comparer).
+    pub epoch: u64,
+    /// Recopies écrites en RDRAM (compte).
+    applied: u64,
     /// Tampons de lecture des recopies, réutilisés : créés en cours de partie, ils tombaient sur le
     /// téléphone dans une mémoire que le processeur ne met pas en cache (lecture ~10 % du temps).
     rb_pool: std::sync::Arc<std::sync::Mutex<Vec<(wgpu::Buffer, u64)>>>,
@@ -319,6 +326,8 @@ impl GpuRdp {
             cache_new: false,
             readback: std::cell::RefCell::new((readback, 8 << 20)),
             pending: std::collections::VecDeque::new(),
+            epoch: 0,
+            applied: 0,
             rb_pool,
             reader,
             shown: None,
@@ -501,14 +510,22 @@ impl GpuRdp {
         }
         let off = self.next_off;
         self.next_off += size;
-        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0), version: 0 });
+        self.images.insert(addr, GImg { off, width, bpp, shadow: vec![0xA5; (width * ROWS * bpp) as usize], dirty: false, rows: (u32::MAX, 0), version: 0, synced: (u64::MAX, 0) });
         off
     }
 
     /// Pixels de l'image que le processeur a changés en RDRAM depuis la dernière recopie : reportés.
     fn sync_in(&mut self, addr: u32, rdram: &[u8]) {
         let (off, width, bpp) = {
-            let i = &self.images[&addr];
+            let i = self.images.get_mut(&addr).unwrap();
+            // Rien n'a pu écrire en RDRAM depuis la dernière comparaison (même liste, ou ni processeur
+            // ni DMA entre-temps) : rien à reporter.
+            // (Recopies appliquées comptées aussi : une image qui en recouvre une autre change avec elle.)
+            let key = (self.epoch, self.applied);
+            if self.epoch != 0 && i.synced == key {
+                return;
+            }
+            i.synced = key;
             (i.off, i.width, i.bpp)
         };
         let mask = rdram.len() - 1;
@@ -940,6 +957,7 @@ impl GpuRdp {
 
     /// Pixels relus (valeur et drapeau, voir le nuanceur) écrits en RDRAM et dans les copies natives.
     fn apply(&mut self, items: &[Resolved], data: &[u8], rdram: &mut [u8]) {
+        self.applied += 1;
         let mask = rdram.len() - 1;
         let owned: Vec<u32>;
         let words: &[u32] = match bytemuck::try_cast_slice(data) {

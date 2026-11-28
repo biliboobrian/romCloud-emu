@@ -101,6 +101,9 @@ pub struct N64Bus {
     pub dp_pending: bool,
     /// La mémoire de code du RSP a changé (son empreinte est à recalculer).
     pub imem_dirty: bool,
+    /// Écritures en RDRAM par le runtime et les DMA (les accès directs du processeur se comptent par ses
+    /// instructions) : le RDP ne recompare pas une image si rien n'a pu l'écrire.
+    pub rdram_writes: u64,
     /// Pages de 4 Ko de RDRAM qui portent du code traduit ; une écriture dessus l'invalide.
     pub code_pages: Vec<u8>,
     /// Pages réécrites depuis la dernière vérification.
@@ -152,6 +155,7 @@ impl N64Bus {
             sp_started: false,
             dp_pending: false,
             imem_dirty: true,
+            rdram_writes: 0,
             code_pages: vec![0; RDRAM_SIZE >> CODE_SHIFT],
             dirty_pages: Vec::new(),
             wlog: None,
@@ -178,6 +182,7 @@ impl N64Bus {
     /// Écriture en RDRAM : repère le code traduit réécrit.
     #[inline]
     fn touch(&mut self, a: u32) {
+        self.rdram_writes += 1;
         let page = (a as usize & (RDRAM_SIZE - 1)) >> CODE_SHIFT;
         if self.code_pages[page] != 0 {
             self.code_pages[page] = 0;
@@ -187,6 +192,7 @@ impl N64Bus {
 
     /// Plage de RDRAM écrite par un DMA.
     pub fn touch_range(&mut self, a: u32, len: u32) {
+        self.rdram_writes += 1;
         let start = a as usize & (RDRAM_SIZE - 1);
         let end = (start + len as usize).min(RDRAM_SIZE);
         let mut p = start >> CODE_SHIFT;

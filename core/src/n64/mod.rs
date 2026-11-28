@@ -290,6 +290,12 @@ impl RdpWorker {
             let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
             while let Ok(batch) = rx.recv() {
                 for words in batch.iter() {
+                    if words.len() == 2 && words[0] == u64::MAX {
+                        if let Some(g) = &rdp.gpu {
+                            g.lock().unwrap().epoch = words[1];
+                        }
+                        continue;
+                    }
                     rdp.needs_sync(words, rdram);
                     rdp.command(words, rdram);
                 }
@@ -752,6 +758,8 @@ impl N64 {
         if batch.is_empty() {
             return;
         }
+        // Marqueur (deux mots, le premier u64::MAX) : écritures possibles en RDRAM à ce moment.
+        batch.insert(0, vec![u64::MAX, self.instructions.wrapping_add(self.bus.rdram_writes).max(1)]);
         if self.rdp_worker.is_none() && !self.verify && std::env::var_os("N64_SYNC_RDP").is_none() {
             self.rdp_worker = Some(RdpWorker::start(std::mem::take(&mut self.rdp), &mut self.bus.rdram));
         }
@@ -759,6 +767,12 @@ impl N64 {
             Some(w) => w.send(batch),
             None => {
                 for words in &batch {
+                    if words.len() == 2 && words[0] == u64::MAX {
+                        if let Some(g) = &self.rdp.gpu {
+                            g.lock().unwrap().epoch = words[1];
+                        }
+                        continue;
+                    }
                     self.rdp.needs_sync(words, &mut self.bus.rdram);
                     self.rdp.command(words, &mut self.bus.rdram);
                 }
