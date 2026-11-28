@@ -365,9 +365,8 @@ impl Emitter<'_> {
             return false;
         }
         let off = (((op & 0x7F) as i32) << 25 >> 25) * size as i32;
-        // Le chemin direct lit/écrit vt dans l'état ; la routine lit aussi le registre de base.
+        // La routine (chemin lent) relit le registre de base dans l'état.
         self.flush_r(base);
-        self.flush_v(vt as usize);
         let b = self.r(base);
         let o_ = self.k(off as u32);
         let addr = self.b.ins().iadd(b, o_);
@@ -382,38 +381,66 @@ impl Emitter<'_> {
             let al = self.b.ins().icmp(IntCC::Equal, lo, z);
             ok = self.b.ins().band(ok, al);
         }
+        // Chemin direct en SIMD sur le registre gardé : octet b du registre à la place b^1 de son image
+        // (éléments de 16 bits petits-boutistes), un seul shuffle.
+        let vtu = vt as u32;
+        let old = self.load_v(vtu);
+        let cached = self.vc[vt as usize].is_some_and(|c| c.1);
         let fast = self.b.create_block();
         let slow = self.b.create_block();
         let done = self.b.create_block();
+        self.b.append_block_param(done, I16X8);
         self.b.ins().brif(ok, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
         let dp = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::DMEM_PTR);
         let a64 = self.b.ins().uextend(I64, a);
         let p = self.b.ins().iadd(dp, a64);
         let fl = MemFlagsData::trusted();
-        let i16t = cranelift_codegen::ir::types::I16;
-        for j in 0..(size / 2) as i32 {
-            let voff = o::VR + vt * 16 + (e / 2 + j) * 2;
-            if load {
-                let h = self.b.ins().load(i16t, fl, p, 2 * j);
-                let h = self.b.ins().bswap(h);
-                self.b.ins().store(fl, h, self.ctx, voff);
+        let (ity, vty) = match size {
+            2 => (I16, I16X8),
+            4 => (I32, I32X4),
+            8 => (I64, cranelift_codegen::ir::types::I64X2),
+            _ => (I64, I8X16),
+        };
+        let old8 = self.b.ins().bitcast(I8X16, Self::le(), old);
+        let (e, n) = (e as usize, size as usize);
+        let r = if load {
+            let x = self.b.ins().load(ity, fl, p, 0);
+            let v = self.b.ins().splat(vty, x);
+            let v8 = self.b.ins().bitcast(I8X16, Self::le(), v);
+            let idx: Vec<u8> = (0..16usize).map(|k| { let bb = k ^ 1; if bb >= e && bb < e + n { (bb - e) as u8 } else { 16 + k as u8 } }).collect();
+            let imm = self.b.func.dfg.immediates.push(ConstantData::from(idx));
+            let r8 = self.b.ins().shuffle(v8, old8, imm);
+            self.b.ins().bitcast(I16X8, Self::le(), r8)
+        } else {
+            let idx: Vec<u8> = (0..16usize).map(|j| if j < n { ((e + j) ^ 1) as u8 } else { 0 }).collect();
+            let imm = self.b.func.dfg.immediates.push(ConstantData::from(idx));
+            let s8 = self.b.ins().shuffle(old8, old8, imm);
+            if n == 16 {
+                self.b.ins().store(Self::vfl(), s8, p, 0);
             } else {
-                let h = self.b.ins().load(i16t, fl, self.ctx, voff);
-                let h = self.b.ins().bswap(h);
-                self.b.ins().store(fl, h, p, 2 * j);
+                let sv = self.b.ins().bitcast(vty, Self::le(), s8);
+                let x = self.b.ins().extractlane(sv, 0);
+                self.b.ins().store(fl, x, p, 0);
             }
-        }
-        self.b.ins().jump(done, &[]);
+            old
+        };
+        self.b.ins().jump(done, &[r.into()]);
         self.b.switch_to_block(slow);
+        if cached {
+            // Valeur gardée et changée : écrite pour la routine (l'état gardé ne change pas).
+            self.b.ins().store(Self::vfl(), old, self.ctx, o::VR + 16 * vt);
+        }
         let opv = self.k(op);
         let ctx = self.ctx;
         let s = self.sig1;
         self.call_raw(s, if load { H_LWC2 } else { H_SWC2 }, &[ctx, opv]);
-        self.b.ins().jump(done, &[]);
+        let v = if load { self.b.ins().load(I16X8, Self::vfl(), self.ctx, o::VR + 16 * vt) } else { old };
+        self.b.ins().jump(done, &[v.into()]);
         self.b.switch_to_block(done);
         if load {
-            self.vc[vt as usize] = None;
+            let r = self.b.block_params(done)[0];
+            self.store_v(vtu, r);
         }
         true
     }
