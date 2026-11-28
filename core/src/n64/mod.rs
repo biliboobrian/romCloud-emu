@@ -117,6 +117,8 @@ pub struct N64 {
     pub gfx_lights: bool,
     /// Relief coupé : le RDP doit oublier sa lumière (marqueur à la prochaine liste).
     gfx_off_pending: bool,
+    /// Lissage des images 2D à transmettre au RDP (marqueur à la prochaine liste).
+    smooth_2d_pending: Option<bool>,
     gfx_stats: [u64; 6],
     dbg_no_fast: bool,
     /// Essais : RSP sur l'interpréteur de référence (N64_RSP_INTERP).
@@ -307,6 +309,10 @@ impl RdpWorker {
                         rdp.light = Some(gfx_lights::Light::unpack(words[1]));
                         continue;
                     }
+                    if words.len() == 2 && words[0] == u64::MAX - 2 {
+                        rdp.smooth_2d = words[1] != 0;
+                        continue;
+                    }
                     rdp.needs_sync(words, rdram);
                     rdp.command(words, rdram);
                 }
@@ -444,6 +450,7 @@ impl N64 {
             gfx_track: None,
             gfx_lights: std::env::var_os("N64_LIGHTS").is_some(),
             gfx_off_pending: false,
+            smooth_2d_pending: std::env::var_os("N64_SMOOTH2D").map(|_| true),
             gfx_stats: [0; 6],
             dbg_no_fast: std::env::var("N64_NO_FAST").is_ok(),
             dbg_rsp_interp: std::env::var("N64_RSP_INTERP").is_ok(),
@@ -812,6 +819,9 @@ impl N64 {
         if batch.is_empty() {
             return;
         }
+        if let Some(on) = self.smooth_2d_pending.take() {
+            batch.insert(0, vec![u64::MAX - 2, on as u64]);
+        }
         if self.gfx_off_pending {
             self.gfx_off_pending = false;
             batch.insert(0, vec![u64::MAX - 1, gfx_lights::Light { dir: [0.0; 3], strength: 0.0 }.pack()]);
@@ -833,6 +843,10 @@ impl N64 {
                     }
                     if words.len() == 2 && words[0] == u64::MAX - 1 {
                         self.rdp.light = Some(gfx_lights::Light::unpack(words[1]));
+                        continue;
+                    }
+                    if words.len() == 2 && words[0] == u64::MAX - 2 {
+                        self.rdp.smooth_2d = words[1] != 0;
                         continue;
                     }
                     self.rdp.needs_sync(words, &mut self.bus.rdram);
@@ -1555,6 +1569,10 @@ impl Machine for N64 {
 
     fn set_internal_scale(&mut self, k: u32) {
         self.set_scale(k);
+    }
+
+    fn set_smooth_2d(&mut self, on: bool) {
+        self.smooth_2d_pending = Some(on);
     }
 
     fn set_texture_relief(&mut self, on: bool) {

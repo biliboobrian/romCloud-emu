@@ -453,7 +453,7 @@ impl GpuRdp {
         k[17] = state[17];
         let pkind = prim[0];
         // Couleur, texture, profondeur ; 32 : relief des textures (triangles éclairés par une lumière du jeu).
-        let flags = prim[1] & (7 | 32);
+        let flags = prim[1] & (7 | 32 | 64);
         let textured = pkind == 1 || (pkind == 0 && flags & 2 != 0);
         if textured {
             let tile = ((prim[1] >> 8) & 7) as usize;

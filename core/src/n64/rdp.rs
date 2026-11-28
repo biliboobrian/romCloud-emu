@@ -59,6 +59,8 @@ pub struct Rdp {
     pub gpu: Option<std::sync::Arc<std::sync::Mutex<super::rdp_gpu::GpuRdp>>>,
     /// Lumière du jeu pour les triangles qui suivent (relief des textures), voir gfx_lights.
     pub light: Option<super::gfx_lights::Light>,
+    /// Lissage des images 2D (rectangles texturés) en résolution interne.
+    pub smooth_2d: bool,
     /// Générations de l'état et de la TMEM (le processeur graphique n'en note une copie qu'au changement).
     state_gen: u64,
     tmem_gen: u64,
@@ -86,6 +88,7 @@ impl Default for Rdp {
             drawn: Vec::new(),
             gpu: None,
             light: None,
+            smooth_2d: false,
             state_gen: 1,
             tmem_gen: 1,
         }
@@ -445,7 +448,8 @@ impl Rdp {
         let (x1, y1) = if self.cycle_type() >= 2 { (((xl >> 2) + 1) * k, ((yl >> 2) + 1) * k) } else { (((xl + 3) >> 2) * k, ((yl + 3) >> 2) * k) };
         let mut words = [0u32; super::rdp_gpu::PW];
         words[0] = 1;
-        words[1] = ((tile as u32) << 8) | if flip { 16 } else { 0 };
+        // 64 : lissage des images 2D (texture lue à chaque pixel fin, bilinéaire ; programme à part).
+        words[1] = ((tile as u32) << 8) | if flip { 16 } else { 0 } | if self.smooth_2d && k > 1 { 64 } else { 0 };
         words[38..46].copy_from_slice(&[(xh >> 2) * k, (yh >> 2) * k, x1, y1, s0, t0, dsdx, dtdy].map(|v| v as u32));
         self.gpu_emit(&mut g, &mut words, ((xh >> 2) - 1, (yh >> 2) - 1, (xl >> 2) + 2, (yl >> 2) + 2), rdram);
     }

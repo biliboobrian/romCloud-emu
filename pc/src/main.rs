@@ -49,6 +49,7 @@ const ID_SYSTEM: usize = 210; // 210..220 : rouvrir le jeu comme ce système
 const ID_FILTER: usize = 300; // 300..314
 const ID_SCALE: usize = 340; // 340..345
 const ID_RELIEF: usize = 350;
+const ID_SMOOTH2D: usize = 351;
 const ID_FULLSCREEN: usize = 320;
 const ID_SIZE: usize = 330; // 331..335 : ×1..×5
 const ID_KEYS: usize = 400;
@@ -397,6 +398,7 @@ impl App {
                 add(scales, ID_SCALE + i, name, check(cur == *k));
             }
             sub(view, scales, "&Résolution interne");
+            add(view, ID_SMOOTH2D, "Lissage des images &2D (bilinéaire)", check(self.smooth2d_pref()));
             add(view, ID_RELIEF, "&Relief des textures (Sobel, lumières du jeu)", check(self.relief_pref()));
         }
         add(view, ID_FULLSCREEN, "&Plein écran\tF11", check(self.fullscreen.is_some()));
@@ -535,6 +537,12 @@ impl App {
         if systems::SCALES.iter().any(|s| s.0 == k) { k } else { 1 }
     }
 
+    /// Lissage des images 2D gardé pour le système du jeu (non par défaut).
+    fn smooth2d_pref(&self) -> bool {
+        let Some(g) = &self.game else { return false };
+        self.settings.int(&format!("lissage2d.{}", g.sys.id), 0) != 0
+    }
+
     /// Relief des textures gardé pour le système du jeu (non par défaut).
     fn relief_pref(&self) -> bool {
         let Some(g) = &self.game else { return false };
@@ -545,9 +553,11 @@ impl App {
         let i = self.filter_pref();
         let scale = self.scale_pref();
         let relief = self.relief_pref();
+        let smooth2d = self.smooth2d_pref();
         if let Some(g) = &mut self.game {
             g.machine.set_internal_scale(scale);
             g.machine.set_texture_relief(relief);
+            g.machine.set_smooth_2d(smooth2d);
         }
         let Some(g) = &mut self.game else { return };
         let i = if !g.sys.layers && g.sys.id != "n64" && i >= systems::FILTERS.len() as i32 { 0 } else { i };
@@ -959,6 +969,15 @@ impl App {
             _ if (ID_SYSTEM..ID_SYSTEM + systems::ALL.len()).contains(&id) => {
                 if let Some(p) = self.last_path.clone() {
                     self.open(&p, Some(&systems::ALL[id - ID_SYSTEM]));
+                }
+            }
+            ID_SMOOTH2D => {
+                if let Some(g) = &self.game {
+                    let k = format!("lissage2d.{}", g.sys.id);
+                    let on = !self.smooth2d_pref();
+                    self.settings.set(&k, (on as i32).to_string());
+                    self.apply_filter();
+                    unsafe { self.build_menu() };
                 }
             }
             ID_RELIEF => {

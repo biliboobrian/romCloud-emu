@@ -61,6 +61,7 @@ class PlayActivity : Activity() {
         }
         if (threeD()) Native.setInternalScale(handle, scalePref())
         if (threeD()) Native.setTextureRelief(handle, reliefPref())
+        if (threeD()) Native.setSmooth2d(handle, smooth2dPref())
         gview = if (threeD()) Native.gpuView(handle) else 0L
         Native.setFilter(handle, if (gview != 0L) 0 else nativeFilter(filterPref()))
         val size = Native.size(handle)
@@ -207,6 +208,12 @@ class PlayActivity : Activity() {
         )
         if (threeD()) {
             entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
+            entries += "Lissage des images 2D (bilinéaire) : ${if (smooth2dPref()) "oui" else "non"}" to {
+                val on = !smooth2dPref()
+                prefs().edit().putBoolean("smooth2d_${system.id}", on).apply()
+                Native.setSmooth2d(handle, on)
+                paused = false
+            }
             entries += "Relief des textures (Sobel, lumières du jeu) : ${if (reliefPref()) "oui" else "non"}" to {
                 val on = !reliefPref()
                 prefs().edit().putBoolean("relief_${system.id}", on).apply()
@@ -235,6 +242,9 @@ class PlayActivity : Activity() {
      * bilinéaire (écran), ou plus proche voisin ×N (moteur) suivi du bilinéaire de l'écran.
      */
     private fun threeD() = system.id == "n64"
+
+    /** Lissage des images 2D gardé (images en 3D), non par défaut. */
+    private fun smooth2dPref(): Boolean = prefs().getBoolean("smooth2d_${system.id}", false)
 
     /** Relief des textures gardé (images en 3D), non par défaut. */
     private fun reliefPref(): Boolean = prefs().getBoolean("relief_${system.id}", false)

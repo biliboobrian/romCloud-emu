@@ -283,6 +283,51 @@ fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
     return texel(s, kind, base, line, pal, u32(wrap(si_, mask_s, ms, cs, max_s)), u32(wrap(ti_, mask_t, mt, ct, max_t)));
 }
 
+// --- Lissage des images 2D (rectangles texturés en résolution interne) ---
+
+// Filtrage bilinéaire imposé (même en mode copie ou point par point) ; pour les texels à alpha d'un bit
+// (RGBA16, palettes), couleurs pondérées par l'alpha : les texels transparents (couleur sans valeur)
+// ne bavent pas sur les bords.
+fn tex_sample_smooth(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
+    let pt = s * SW + TILE_PACKED + tile * 4u;
+    let w0 = states[pt];
+    let w1 = states[pt + 1u];
+    let w2 = bitcast<i32>(states[pt + 2u]);
+    let w3 = states[pt + 3u];
+    let ss = tshift(s_in, w0 & 15u) - (i32(w1 & 0xFFFFu) << 3u);
+    let tt = tshift(t_in, (w0 >> 4u) & 15u) - (i32(w1 >> 16u) << 3u);
+    let si_ = ss >> 5u;
+    let ti_ = tt >> 5u;
+    let max_s = (w2 << 16u) >> 16u;
+    let max_t = w2 >> 16u;
+    let mask_s = (w0 >> 8u) & 15u;
+    let ms = ((w0 >> 17u) & 1u) != 0u;
+    let cs = ((w0 >> 16u) & 1u) != 0u;
+    let mask_t = (w0 >> 12u) & 15u;
+    let mt = ((w0 >> 19u) & 1u) != 0u;
+    let ct = ((w0 >> 18u) & 1u) != 0u;
+    let base = w3 & 0xFFFu;
+    let line = (w3 >> 12u) & 0xFFFu;
+    let pal = (w3 >> 24u) & 15u;
+    let s0 = u32(wrap(si_, mask_s, ms, cs, max_s));
+    let s1 = u32(wrap(si_ + 1, mask_s, ms, cs, max_s));
+    let t0 = u32(wrap(ti_, mask_t, mt, ct, max_t));
+    let t1 = u32(wrap(ti_ + 1, mask_t, mt, ct, max_t));
+    let a = vec4<f32>(texel(s, kind, base, line, pal, s0, t0));
+    let b = vec4<f32>(texel(s, kind, base, line, pal, s1, t0));
+    let c = vec4<f32>(texel(s, kind, base, line, pal, s0, t1));
+    let d = vec4<f32>(texel(s, kind, base, line, pal, s1, t1));
+    let fs = f32(ss & 31) / 32.0;
+    let ft = f32(tt & 31) / 32.0;
+    let w = vec4<f32>((1.0 - fs) * (1.0 - ft), fs * (1.0 - ft), (1.0 - fs) * ft, fs * ft);
+    let alpha = w.x * a.w + w.y * b.w + w.z * c.w + w.w * d.w;
+    var rgb = w.x * a.xyz + w.y * b.xyz + w.z * c.xyz + w.w * d.xyz;
+    if (kind == K_RGBA16 || kind == K_CI4 || kind == K_CI8) && alpha > 0.5 {
+        rgb = (w.x * a.w * a.xyz + w.y * b.w * b.xyz + w.z * c.w * c.xyz + w.w * d.w * d.xyz) / alpha;
+    }
+    return vec4<i32>(vec4<f32>(rgb, alpha) + 0.5);
+}
+
 // --- Relief des textures (normales de Sobel, lumière du jeu) ---
 
 fn tex_lum(c: vec4<i32>) -> f32 {
@@ -822,10 +867,30 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         ts = s0 + step_tex(dsdx, dy, k);
         tt = t0_ + step_tex(dtdy, dx, k);
     }
+    let lisse = (PFLAGS & 64u) != 0u;
+    if lisse {
+        // Lissage des images 2D : position dans la texture au centre de chaque pixel fin (centres des
+        // pixels natifs sur les texels comme sur la console), au 1/32 de texel.
+        let kf = f32(k);
+        let px = (f32(dx) + 0.5) / kf - 0.5;
+        let py = (f32(dy) + 0.5) / kf - 0.5;
+        ts = s0 + i32(floor(f32(dsdx) * px / 32.0));
+        tt = t0_ + i32(floor(f32(dtdy) * py / 32.0));
+        if (flags & 16u) != 0u {
+            ts = s0 + i32(floor(f32(dsdx) * py / 32.0));
+            tt = t0_ + i32(floor(f32(dtdy) * px / 32.0));
+        }
+    }
     let tile = (flags >> 8u) & 7u;
-    let tex0 = tex_sample(s, tile, KIND0, ts, tt);
+    var tex0: vec4<i32>;
+    if lisse {
+        tex0 = tex_sample_smooth(s, tile, KIND0, ts, tt);
+    } else {
+        tex0 = tex_sample(s, tile, KIND0, ts, tt);
+    }
     if cycle_type(s) == 2u {
-        if (mlo(s) & 1u) != 0u && tex0.w == 0 {
+        // Comparaison d'alpha : bord lissé coupé à mi-hauteur de l'alpha.
+        if (mlo(s) & 1u) != 0u && (tex0.w == 0 || (lisse && tex0.w < 128)) {
             return;
         }
         write_color(tex0);
@@ -833,7 +898,11 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     }
     var tex1 = vec4<i32>(0);
     if tex_use(s).y {
-        tex1 = tex_sample(s, (tile + 1u) & 7u, KIND1, ts, tt);
+        if lisse {
+            tex1 = tex_sample_smooth(s, (tile + 1u) & 7u, KIND1, ts, tt);
+        } else {
+            tex1 = tex_sample(s, (tile + 1u) & 7u, KIND1, ts, tt);
+        }
     }
     shade_pixel(s, vec4<i32>(0), tex0, tex1, su(s, 18u) << 3u);
 }

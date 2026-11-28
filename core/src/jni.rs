@@ -135,6 +135,14 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setInternalScale(_: E
     }
 }
 
+/// setSmooth2d(handle, on) : lissage des images 2D (rectangles texturés, bilinéaire) en résolution interne.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setSmooth2d(_: Env, _: JObject, h: i64, on: bool) {
+    if let Some(h) = handle(h) {
+        h.machine.set_smooth_2d(on);
+    }
+}
+
 /// setTextureRelief(handle, on) : relief des textures (normales de Sobel, lumières du jeu).
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setTextureRelief(_: Env, _: JObject, h: i64, on: bool) {
