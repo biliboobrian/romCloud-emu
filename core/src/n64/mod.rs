@@ -90,6 +90,8 @@ pub struct N64 {
     /// Temps passé (mise au point) : RSP, RDP.
     t_rsp: std::time::Duration,
     t_rdp: std::time::Duration,
+    /// Dernier marqueur d'écritures en RDRAM envoyé au RDP.
+    rdp_epoch_sent: u64,
     t_total: std::time::Duration,
     pub rdp_commands: u64,
     pub dir: Option<PathBuf>,
@@ -428,6 +430,7 @@ impl N64 {
             rsp_instructions: 0,
             t_rsp: Default::default(),
             t_rdp: Default::default(),
+            rdp_epoch_sent: 0,
             t_total: Default::default(),
             rdp_commands: 0,
             dir: dir.map(Path::to_path_buf),
@@ -767,9 +770,15 @@ impl N64 {
 
     /// RDP : exécute la liste de commandes (dessin dans la RDRAM) et signale la fin (« sync full »).
     fn run_rdp(&mut self) {
-        let t0 = std::time::Instant::now();
-        self.run_rdp_inner();
-        self.t_rdp += t0.elapsed();
+        // Temps mesuré en essais seulement : certains jeux (SM64) appellent le RDP à chaque commande, et
+        // deux lectures de l'horloge par appel coûtaient ~2 % du fil principal.
+        if self.dbg_prof {
+            let t0 = std::time::Instant::now();
+            self.run_rdp_inner();
+            self.t_rdp += t0.elapsed();
+        } else {
+            self.run_rdp_inner();
+        }
     }
 
     fn run_rdp_inner(&mut self) {
@@ -828,8 +837,13 @@ impl N64 {
             self.gfx_off_pending = false;
             batch.insert(0, vec![u64::MAX - 1, gfx_lights::Light { dir: [0.0; 3], strength: 0.0 }.pack()]);
         }
-        // Marqueur (deux mots, le premier u64::MAX) : écritures possibles en RDRAM à ce moment.
-        batch.insert(0, vec![u64::MAX, self.instructions.wrapping_add(self.bus.rdram_writes).max(1)]);
+        // Marqueur (deux mots, le premier u64::MAX) : écritures possibles en RDRAM à ce moment ; seulement
+        // s'il a changé (dans une tâche du RSP, rien ne tourne côté processeur entre deux appels).
+        let epoch = self.instructions.wrapping_add(self.bus.rdram_writes).max(1);
+        if epoch != self.rdp_epoch_sent {
+            self.rdp_epoch_sent = epoch;
+            batch.insert(0, vec![u64::MAX, epoch]);
+        }
         if self.rdp_worker.is_none() && !self.verify && std::env::var_os("N64_SYNC_RDP").is_none() {
             self.rdp_worker = Some(RdpWorker::start(std::mem::take(&mut self.rdp), &mut self.bus.rdram));
         }
