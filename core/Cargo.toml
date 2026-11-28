@@ -34,3 +34,5 @@ vu_count = []
 [target.'cfg(target_os = "android")'.dependencies]
 # Priorité des fils (RDP).
 libc = "0.2"
+# Pilote Vulkan fourni (Turnip) chargé sans le chargeur d'Android (même version que wgpu-hal).
+ash = "0.38"

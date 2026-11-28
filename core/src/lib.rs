@@ -13,6 +13,7 @@ pub mod md;
 pub mod n64;
 pub mod snes;
 pub mod system;
+pub mod vk_driver;
 
 #[cfg(target_os = "android")]
 mod jni;
