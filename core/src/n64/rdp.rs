@@ -57,6 +57,8 @@ pub struct Rdp {
     drawn: Vec<(u32, u32)>,
     /// Dessin sur le processeur graphique.
     pub gpu: Option<std::sync::Arc<std::sync::Mutex<super::rdp_gpu::GpuRdp>>>,
+    /// Lumière du jeu pour les triangles qui suivent (relief des textures), voir gfx_lights.
+    pub light: Option<super::gfx_lights::Light>,
     /// Générations de l'état et de la TMEM (le processeur graphique n'en note une copie qu'au changement).
     state_gen: u64,
     tmem_gen: u64,
@@ -83,6 +85,7 @@ impl Default for Rdp {
             scissor: (0, 0, 320 << 2, 240 << 2),
             drawn: Vec::new(),
             gpu: None,
+            light: None,
             state_gen: 1,
             tmem_gen: 1,
         }
@@ -518,6 +521,17 @@ impl Rdp {
                 x1 = x1.max(x);
             }
             let bbox = (x0.floor() as i32 - 1, yh.floor() as i32 - 1, x1.ceil() as i32 + 2, yl.ceil() as i32 + 2);
+            // Relief des textures : lumière du jeu (direction dans la caméra, part dirigée) dans les mots
+            // 38-41 (ceux des rectangles), drapeau 32 (programme à part).
+            if let (Some(l), true, true) = (self.light, tex, shade) {
+                if l.strength > 0.0 {
+                    words[1] |= 32;
+                    words[38] = l.dir[0].to_bits();
+                    words[39] = l.dir[1].to_bits();
+                    words[40] = l.dir[2].to_bits();
+                    words[41] = l.strength.to_bits();
+                }
+            }
             self.gpu_emit(&mut g, &mut words, bbox, rdram);
         }
     }

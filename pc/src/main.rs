@@ -48,6 +48,7 @@ const ID_INFO: usize = 202;
 const ID_SYSTEM: usize = 210; // 210..220 : rouvrir le jeu comme ce système
 const ID_FILTER: usize = 300; // 300..314
 const ID_SCALE: usize = 340; // 340..345
+const ID_RELIEF: usize = 350;
 const ID_FULLSCREEN: usize = 320;
 const ID_SIZE: usize = 330; // 331..335 : ×1..×5
 const ID_KEYS: usize = 400;
@@ -396,6 +397,7 @@ impl App {
                 add(scales, ID_SCALE + i, name, check(cur == *k));
             }
             sub(view, scales, "&Résolution interne");
+            add(view, ID_RELIEF, "&Relief des textures (Sobel, lumières du jeu)", check(self.relief_pref()));
         }
         add(view, ID_FULLSCREEN, "&Plein écran\tF11", check(self.fullscreen.is_some()));
         let size = CreatePopupMenu();
@@ -533,11 +535,19 @@ impl App {
         if systems::SCALES.iter().any(|s| s.0 == k) { k } else { 1 }
     }
 
+    /// Relief des textures gardé pour le système du jeu (non par défaut).
+    fn relief_pref(&self) -> bool {
+        let Some(g) = &self.game else { return false };
+        self.settings.int(&format!("relief.{}", g.sys.id), 0) != 0
+    }
+
     fn apply_filter(&mut self) {
         let i = self.filter_pref();
         let scale = self.scale_pref();
+        let relief = self.relief_pref();
         if let Some(g) = &mut self.game {
             g.machine.set_internal_scale(scale);
+            g.machine.set_texture_relief(relief);
         }
         let Some(g) = &mut self.game else { return };
         let i = if !g.sys.layers && g.sys.id != "n64" && i >= systems::FILTERS.len() as i32 { 0 } else { i };
@@ -949,6 +959,15 @@ impl App {
             _ if (ID_SYSTEM..ID_SYSTEM + systems::ALL.len()).contains(&id) => {
                 if let Some(p) = self.last_path.clone() {
                     self.open(&p, Some(&systems::ALL[id - ID_SYSTEM]));
+                }
+            }
+            ID_RELIEF => {
+                if let Some(g) = &self.game {
+                    let k = format!("relief.{}", g.sys.id);
+                    let on = !self.relief_pref();
+                    self.settings.set(&k, (on as i32).to_string());
+                    self.apply_filter();
+                    unsafe { self.build_menu() };
                 }
             }
             _ if (ID_SCALE..ID_SCALE + systems::SCALES.len()).contains(&id) => {

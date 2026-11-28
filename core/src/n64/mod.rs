@@ -4,6 +4,7 @@
 //! commande (le système n'est pas encore proposé dans l'application) ; viendront ensuite le recompilateur
 //! du VR4300 (vérifié contre l'interpréteur), celui du RSP, et le RDP.
 pub mod bus;
+pub mod gfx_lights;
 pub mod recomp;
 pub mod rdp;
 pub mod rdp_gpu;
@@ -111,6 +112,12 @@ pub struct N64 {
     dbg_watch: Option<u32>,
     dbg_int: bool,
     dbg_task: bool,
+    /// Lumières de la tâche graphique en cours (relief des textures), voir gfx_lights.
+    gfx_track: Option<gfx_lights::Track>,
+    pub gfx_lights: bool,
+    /// Relief coupé : le RDP doit oublier sa lumière (marqueur à la prochaine liste).
+    gfx_off_pending: bool,
+    gfx_stats: [u64; 6],
     dbg_no_fast: bool,
     /// Essais : RSP sur l'interpréteur de référence (N64_RSP_INTERP).
     dbg_rsp_interp: bool,
@@ -296,6 +303,10 @@ impl RdpWorker {
                         }
                         continue;
                     }
+                    if words.len() == 2 && words[0] == u64::MAX - 1 {
+                        rdp.light = Some(gfx_lights::Light::unpack(words[1]));
+                        continue;
+                    }
                     rdp.needs_sync(words, rdram);
                     rdp.command(words, rdram);
                 }
@@ -430,6 +441,10 @@ impl N64 {
             dbg_watch: std::env::var("N64_WATCH").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()),
             dbg_int: std::env::var("N64_TRACE_INT").is_ok(),
             dbg_task: std::env::var("N64_TRACE_TASK").is_ok(),
+            gfx_track: None,
+            gfx_lights: std::env::var_os("N64_LIGHTS").is_some(),
+            gfx_off_pending: false,
+            gfx_stats: [0; 6],
             dbg_no_fast: std::env::var("N64_NO_FAST").is_ok(),
             dbg_rsp_interp: std::env::var("N64_RSP_INTERP").is_ok(),
             dbg_verify_rsp: std::env::var("N64_VERIFY_RSP").is_ok(),
@@ -543,6 +558,7 @@ impl N64 {
             let d = |o: usize| u32::from_be_bytes([self.bus.dmem[0xFC0 + o], self.bus.dmem[0xFC1 + o], self.bus.dmem[0xFC2 + o], self.bus.dmem[0xFC3 + o]]);
             eprintln!("tâche RSP : type {} drapeaux {:X} microcode {:08X} ({:X}) données {:08X} ({:X}) PC RSP {:03X}", d(0), d(4), d(0x10), d(0x14), d(0x30), d(0x34), self.bus.sp_pc);
         }
+        self.start_gfx_track();
         self.rsp.set_pc(self.bus.sp_pc);
         let mut n = 0u64;
         while n < 20_000_000 {
@@ -563,6 +579,39 @@ impl N64 {
         self.rsp_instructions += n;
         self.bus.sp_pc = self.rsp.pc;
         let _ = MI_SP;
+    }
+
+    /// Tâche graphique (type 1) d'un microcode F3DEX2 : lumières suivies dans sa display list.
+    fn start_gfx_track(&mut self) {
+        if !self.gfx_lights {
+            return;
+        }
+        let d = |o: usize| u32::from_be_bytes([self.bus.dmem[0xFC0 + o], self.bus.dmem[0xFC1 + o], self.bus.dmem[0xFC2 + o], self.bus.dmem[0xFC3 + o]]);
+        // Seulement une nouvelle tâche graphique : les tâches du son passent entre deux morceaux, et une
+        // tâche reprise (OS_TASK_YIELDED, bit 0) continue sa liste.
+        if d(0) != 1 || d(4) & 1 != 0 {
+            return;
+        }
+        if let Some(t) = self.gfx_track.take() {
+            for k in 0..3 {
+                self.gfx_stats[k] += t.stats[k];
+            }
+            self.gfx_stats[5] += t.stats[3];
+        }
+        let Some(name) = gfx_lights::ucode_name(&self.bus.rdram, d(0x18), d(0x1C)) else { return };
+        self.gfx_stats[3] += 1;
+        if !gfx_lights::is_f3dex2(&name) {
+            return;
+        }
+        let t = gfx_lights::Track::walk(&self.bus.rdram, d(0x30));
+        self.gfx_stats[4] += t.len().0 as u64;
+        self.gfx_track = Some(t);
+    }
+
+    /// Bilan du suivi des lumières (essais).
+    pub fn gfx_light_stats(&self) -> String {
+        let s = &self.gfx_stats;
+        format!("Relief des textures : {} tâches graphiques, {} commandes du RDP retrouvées sur {}, {} changements de lumière", s[3], s[1], s[0], s[2])
     }
 
     /// Un bloc du RSP (traduit maintenant s'il ne l'est pas) ; rend ses instructions.
@@ -750,6 +799,11 @@ impl N64 {
             if ((words[0] >> 56) & 0x3F) == 0x29 {
                 self.bus.raise(bus::MI_DP);
             }
+            if let Some(t) = &mut self.gfx_track {
+                if let Some(l) = t.on_command(words[0]) {
+                    batch.push(vec![u64::MAX - 1, l.pack()]);
+                }
+            }
             batch.push(words);
             cur += len;
         }
@@ -757,6 +811,10 @@ impl N64 {
         self.bus.dp_start = cur;
         if batch.is_empty() {
             return;
+        }
+        if self.gfx_off_pending {
+            self.gfx_off_pending = false;
+            batch.insert(0, vec![u64::MAX - 1, gfx_lights::Light { dir: [0.0; 3], strength: 0.0 }.pack()]);
         }
         // Marqueur (deux mots, le premier u64::MAX) : écritures possibles en RDRAM à ce moment.
         batch.insert(0, vec![u64::MAX, self.instructions.wrapping_add(self.bus.rdram_writes).max(1)]);
@@ -771,6 +829,10 @@ impl N64 {
                         if let Some(g) = &self.rdp.gpu {
                             g.lock().unwrap().epoch = words[1];
                         }
+                        continue;
+                    }
+                    if words.len() == 2 && words[0] == u64::MAX - 1 {
+                        self.rdp.light = Some(gfx_lights::Light::unpack(words[1]));
                         continue;
                     }
                     self.rdp.needs_sync(words, &mut self.bus.rdram);
@@ -1495,6 +1557,14 @@ impl Machine for N64 {
         self.set_scale(k);
     }
 
+    fn set_texture_relief(&mut self, on: bool) {
+        if self.gfx_lights && !on {
+            self.gfx_track = None;
+            self.gfx_off_pending = true;
+        }
+        self.gfx_lights = on;
+    }
+
     fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
         if let Some(w) = &self.rdp_worker {
             w.wait_idle();
@@ -1573,6 +1643,8 @@ impl Machine for N64 {
             (None, Some(e)) => format!("Dessin impossible : {e}"),
             _ => String::new(),
         };
+        let gpu = if self.gfx_lights { format!("{gpu}
+{}", self.gfx_light_stats()) } else { gpu };
         format!(
             "{gpu}
 {}

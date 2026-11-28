@@ -18,6 +18,8 @@ object Native {
     @JvmStatic external fun setFilter(handle: Long, filter: Int)
     /** Résolution interne (images en 3D) : 1 (console), 2, 4, 6 ou 8. */
     @JvmStatic external fun setInternalScale(handle: Long, k: Int)
+    /** Relief des textures (Nintendo 64) : normales de Sobel tirées des textures, lumières du jeu. */
+    @JvmStatic external fun setTextureRelief(handle: Long, on: Boolean)
     /** Images par seconde × 1000 (Game Boy 59 727, Super Nintendo PAL 50 007, NTSC 60 099). */
     @JvmStatic external fun fpsMilli(handle: Long): Int
     /** Traduction d'avance du code atteignable ; rend le nombre de blocs. */

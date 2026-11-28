@@ -60,6 +60,7 @@ class PlayActivity : Activity() {
             return
         }
         if (threeD()) Native.setInternalScale(handle, scalePref())
+        if (threeD()) Native.setTextureRelief(handle, reliefPref())
         gview = if (threeD()) Native.gpuView(handle) else 0L
         Native.setFilter(handle, if (gview != 0L) 0 else nativeFilter(filterPref()))
         val size = Native.size(handle)
@@ -206,6 +207,12 @@ class PlayActivity : Activity() {
         )
         if (threeD()) {
             entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
+            entries += "Relief des textures (Sobel, lumières du jeu) : ${if (reliefPref()) "oui" else "non"}" to {
+                val on = !reliefPref()
+                prefs().edit().putBoolean("relief_${system.id}", on).apply()
+                Native.setTextureRelief(handle, on)
+                paused = false
+            }
         }
         entries += "Quitter" to { finish() }
         AlertDialog.Builder(this)
@@ -228,6 +235,9 @@ class PlayActivity : Activity() {
      * bilinéaire (écran), ou plus proche voisin ×N (moteur) suivi du bilinéaire de l'écran.
      */
     private fun threeD() = system.id == "n64"
+
+    /** Relief des textures gardé (images en 3D), non par défaut. */
+    private fun reliefPref(): Boolean = prefs().getBoolean("relief_${system.id}", false)
 
     /** Résolution interne gardée (images en 3D) : facteur 1, 2, 4, 6 ou 8. */
     private fun scalePref(): Int = prefs().getInt("scale_${system.id}", 1).takeIf { it in SCALES } ?: 1

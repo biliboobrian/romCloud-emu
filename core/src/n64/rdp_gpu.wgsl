@@ -212,6 +212,11 @@ fn tshift(v: i32, sh: u32) -> i32 {
     return v << (16u - sh);
 }
 
+// Relief : pente de la hauteur (luminance) au point du dernier filtrage bilinéaire.
+// Pente (s, t) continue, mêlée aux coins de la case (différences avec la colonne et la ligne suivantes).
+var<private> rg: vec2<f32>;
+var<private> rh_ok: bool;
+
 fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
     // Tuile regroupée (4 mots, voir gpu_state_words).
     let pt = s * SW + TILE_PACKED + tile * 4u;
@@ -253,9 +258,104 @@ fn tex_sample(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec4<i32> {
         let wc = (32.0 - gs) * gt;
         let wd = gs * gt;
         let r = vec4<f32>(a) * wa + vec4<f32>(b) * wb + vec4<f32>(c) * wc + vec4<f32>(d) * wd;
+        if (PFLAGS & 33u) == 33u {
+            // Hauteurs h(i, j) de la case (0-1) et de la colonne / ligne suivantes (2) ; pentes avant aux
+            // quatre coins, mêlées comme le filtrage : pente continue d'une case à l'autre.
+            let s2 = u32(wrap(si_ + 2, mask_s, ms, cs, max_s));
+            let t2 = u32(wrap(ti_ + 2, mask_t, mt, ct, max_t));
+            let h00 = tex_lum(a);
+            let h10 = tex_lum(b);
+            let h01 = tex_lum(c);
+            let h11 = tex_lum(d);
+            let h20 = tex_lum(texel(s, kind, base, line, pal, s2, t0));
+            let h21 = tex_lum(texel(s, kind, base, line, pal, s2, t1));
+            let h02 = tex_lum(texel(s, kind, base, line, pal, s0, t2));
+            let h12 = tex_lum(texel(s, kind, base, line, pal, s1, t2));
+            let fx = gs * (1.0 / 32.0);
+            let fy = gt * (1.0 / 32.0);
+            let gx = mix(mix(h10 - h00, h20 - h10, fx), mix(h11 - h01, h21 - h11, fx), fy);
+            let gy = mix(mix(h01 - h00, h11 - h10, fx), mix(h02 - h01, h12 - h11, fx), fy);
+            rg = vec2<f32>(gx, gy);
+            rh_ok = true;
+        }
         return vec4<i32>(floor(r * (1.0 / 1024.0)));
     }
     return texel(s, kind, base, line, pal, u32(wrap(si_, mask_s, ms, cs, max_s)), u32(wrap(ti_, mask_t, mt, ct, max_t)));
+}
+
+// --- Relief des textures (normales de Sobel, lumière du jeu) ---
+
+fn tex_lum(c: vec4<i32>) -> f32 {
+    return (f32(c.x) * 0.30 + f32(c.y) * 0.59 + f32(c.z) * 0.11) * (1.0 / 255.0);
+}
+
+// Pente de la hauteur (luminance) de la texture au texel du point (s, t) : différences centrées, en
+// hauteur par texel selon s et t.
+fn tex_grad(s: u32, tile: u32, kind: u32, s_in: i32, t_in: i32) -> vec2<f32> {
+    let pt = s * SW + TILE_PACKED + tile * 4u;
+    let w0 = states[pt];
+    let w1 = states[pt + 1u];
+    let w2 = bitcast<i32>(states[pt + 2u]);
+    let w3 = states[pt + 3u];
+    let ss = tshift(s_in, w0 & 15u) - (i32(w1 & 0xFFFFu) << 3u);
+    let tt = tshift(t_in, (w0 >> 4u) & 15u) - (i32(w1 >> 16u) << 3u);
+    let si_ = ss >> 5u;
+    let ti_ = tt >> 5u;
+    let max_s = (w2 << 16u) >> 16u;
+    let max_t = w2 >> 16u;
+    let mask_s = (w0 >> 8u) & 15u;
+    let ms = ((w0 >> 17u) & 1u) != 0u;
+    let cs = ((w0 >> 16u) & 1u) != 0u;
+    let mask_t = (w0 >> 12u) & 15u;
+    let mt = ((w0 >> 19u) & 1u) != 0u;
+    let ct = ((w0 >> 18u) & 1u) != 0u;
+    let base = w3 & 0xFFFu;
+    let line = (w3 >> 12u) & 0xFFFu;
+    let pal = (w3 >> 24u) & 15u;
+    // Hauteurs autour de la case (si, ti) (4 × 4 sans les coins), pentes centrées à ses quatre coins,
+    // mêlées selon la position dans la case : pente continue (sans marches d'un texel à l'autre).
+    var h: array<f32, 16>;
+    for (var b = 0; b < 4; b++) {
+        for (var a = 0; a < 4; a++) {
+            if (a == 0 || a == 3) && (b == 0 || b == 3) {
+                continue;
+            }
+            let su = u32(wrap(si_ - 1 + a, mask_s, ms, cs, max_s));
+            let tu = u32(wrap(ti_ - 1 + b, mask_t, mt, ct, max_t));
+            h[b * 4 + a] = tex_lum(texel(s, kind, base, line, pal, su, tu));
+        }
+    }
+    let g00 = vec2<f32>(h[6] - h[4], h[9] - h[1]);
+    let g10 = vec2<f32>(h[7] - h[5], h[10] - h[2]);
+    let g01 = vec2<f32>(h[10] - h[8], h[13] - h[5]);
+    let g11 = vec2<f32>(h[11] - h[9], h[14] - h[6]);
+    let fs = f32(ss & 31) / 32.0;
+    let ft = f32(tt & 31) / 32.0;
+    return mix(mix(g00, g10, fs), mix(g01, g11, fs), ft) * 0.5;
+}
+
+// Facteur d'éclairage du relief : normale tirée de la pente (espace de la texture), orientée à l'écran par
+// les dérivées des coordonnées de texture (j : ds/dx, ds/dy, dt/dx, dt/dy), éclairée par la lumière du jeu
+// (l : direction dans la caméra, y en haut ; part dirigée), rapportée à une surface plate face à la caméra.
+fn relief(g: vec2<f32>, j: vec4<f32>, l: vec4<f32>) -> f32 {
+    let det = j.x * j.w - j.y * j.z;
+    if abs(det) < 1e-12 {
+        return 1.0;
+    }
+    // Directions à l'écran où s et t croissent (colonnes de l'inverse de j), y vers le bas.
+    let es = vec2<f32>(j.w, -j.z) / det;
+    let et = vec2<f32>(-j.y, j.x) / det;
+    let ls_ = length(es);
+    let lt_ = length(et);
+    if ls_ < 1e-12 || lt_ < 1e-12 {
+        return 1.0;
+    }
+    let k = 2.5;
+    let d = -k * (g.x * es / ls_ + g.y * et / lt_);
+    let n = normalize(vec3<f32>(d.x, -d.y, 1.0));
+    let amb = 1.0 - l.w;
+    let flat_ = max(l.w * max(l.z, 0.0) + amb, 0.05);
+    return clamp((l.w * max(dot(n, l.xyz), 0.0) + amb) / flat_, 0.5, 1.5);
 }
 
 // --- Combineur et mélangeur ---
@@ -634,6 +734,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
             shade = clamp(vec4<i32>(i32(attr(p, 0u, dx, dy)), i32(attr(p, 1u, dx, dy)), i32(attr(p, 2u, dx, dy)), i32(attr(p, 3u, dx, dy))), vec4<i32>(0), vec4<i32>(255));
         }
         var t0 = vec4<i32>(0);
+        rh_ok = false;
         var t1 = vec4<i32>(0);
         if (flags & 2u) != 0u {
             var ts = attr(p, 4u, dx, dy);
@@ -647,6 +748,30 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
             let use_t = tex_use(s);
             if use_t.x {
                 t0 = tex_sample(s, tile, KIND0, i32(ts), i32(tt));
+            }
+            // Relief des textures : couleur éclairée par le jeu (ombrage) modulée par la normale de la texture.
+            // Orientation de la texture à l'écran : dérivées de s/w et t/w (quotient ; le facteur 1/w ne
+            // change pas les directions) ; pente : celle de la case bilinéaire déjà lue, sinon les texels voisins.
+            if (PFLAGS & 33u) == 33u && use_t.x {
+                var j = vec4<f32>(pf(p, 27u), pf(p, 28u), pf(p, 30u), pf(p, 31u));
+                if ((mhi(s) >> 19u) & 1u) != 0u {
+                    let w = attr(p, 6u, dx, dy);
+                    if abs(w) > 1e-6 {
+                        let sw = attr(p, 4u, dx, dy) / w;
+                        let tw = attr(p, 5u, dx, dy) / w;
+                        let wx = pf(p, 33u);
+                        let wy = pf(p, 34u);
+                        j = vec4<f32>(j.x - sw * wx, j.y - sw * wy, j.z - tw * wx, j.w - tw * wy);
+                    }
+                }
+                var g: vec2<f32>;
+                if rh_ok {
+                    g = rg;
+                } else {
+                    g = tex_grad(s, tile, KIND0, i32(ts), i32(tt));
+                }
+                let f = relief(g, j, vec4<f32>(pf(p, 38u), pf(p, 39u), pf(p, 40u), pf(p, 41u)));
+                shade = vec4<i32>(clamp(vec3<i32>(vec3<f32>(shade.xyz) * f), vec3<i32>(0), vec3<i32>(255)), shade.w);
             }
             if use_t.y {
                 t1 = tex_sample(s, (tile + 1u) & 7u, KIND1, i32(ts), i32(tt));

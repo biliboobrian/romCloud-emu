@@ -200,6 +200,7 @@ impl GpuView {
             }
             Window::Win32(hwnd) => {
                 let nz = std::num::NonZeroIsize::new(hwnd).ok_or("fenêtre nulle")?;
+                #[cfg_attr(not(windows), allow(unused_mut))]
                 let mut h = rwh::Win32WindowHandle::new(nz);
                 // Module de la fenêtre : sans lui, pas de surface Vulkan (elle n'était faite que pour Direct3D 12,
                 // et l'adaptateur Vulkan ne pouvait pas y montrer : images relues, saccades en haute résolution).
