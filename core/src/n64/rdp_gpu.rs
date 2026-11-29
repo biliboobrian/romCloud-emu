@@ -475,7 +475,7 @@ impl GpuRdp {
             let _ = std::thread::Builder::new().name("cache rdp".into()).spawn(move || {
                 for (p, d) in files {
                     // Écrit à côté puis renommé : jamais de fichier à moitié écrit.
-                    let tmp = p.with_extension("tmp");
+                    let tmp = p.with_extension("tmp2");
                     if std::fs::write(&tmp, &d).is_ok() {
                         let _ = std::fs::rename(&tmp, &p);
                     }

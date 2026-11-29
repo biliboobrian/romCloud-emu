@@ -54,6 +54,9 @@ pub struct N64 {
     code_vr: Vec<(u32, u32, u64, Vec<u8>)>,
     code_rsp: Vec<(u32, Vec<u32>, Vec<u8>)>,
     code_unsaved: bool,
+    /// Premier et dernier blocs traduits pas encore écrits : le fichier du code est aussi écrit pendant la
+    /// partie (3 s sans bloc nouveau, 30 s au plus) ; un arrêt brutal le perdait.
+    code_new_at: Option<(std::time::Instant, std::time::Instant)>,
     /// Blocs traduits sous le TLB : (adresse virtuelle, physique) → fonction, et l'inverse par clé.
     /// Blocs des adresses traduites par le TLB : (PC, adresse physique | mode FPU, adresse physique du
     /// créneau d'un saut en fin de page ou 0).
@@ -420,6 +423,7 @@ impl N64 {
             code_vr: Vec::new(),
             code_rsp: Vec::new(),
             code_unsaved: false,
+            code_new_at: None,
             tlb_blocks: HashMap::new(),
             rsp_by_code: HashMap::new(),
             tlb_keys: HashMap::new(),
@@ -729,6 +733,7 @@ impl N64 {
                 let words: Vec<u32> = (0..built.instructions as u32 + 1).map(|i| word(&self.bus.imem, pc + 4 * i)).collect();
                 self.code_rsp.push((pc, words.clone(), bytes));
                 self.code_unsaved = true;
+                self.note_new_code();
                 self.rsp_by_code.entry(pc).or_default().push((words, f));
                 f
             }
@@ -1028,6 +1033,7 @@ impl N64 {
                 self.tlb_retired.entry(tk).or_default().push((f, len, h, sw));
                 self.code_tlb.push((tk, len, h, sw, bytes.clone()));
                 self.code_unsaved = true;
+                self.note_new_code();
             }
         }
         if (paddr as usize) < bus::RDRAM_SIZE {
@@ -1037,6 +1043,7 @@ impl N64 {
                 self.block_info.insert(key, (f, len, h));
                 self.code_vr.push((key, len, h, bytes));
                 self.code_unsaved = true;
+                self.note_new_code();
             }
             self.mark_code(key, paddr, len);
         }
@@ -1152,11 +1159,44 @@ impl N64 {
     }
 
     /// Code traduit écrit dans le dossier du jeu (s'il y en a de nouveau).
+    fn note_new_code(&mut self) {
+        let now = std::time::Instant::now();
+        self.code_new_at = Some((self.code_new_at.map_or(now, |t| t.0), now));
+    }
+
+    /// Fichier du code écrit en cours de partie quand le moment s'y prête (voir `code_new_at`).
+    fn save_code_maybe(&mut self) {
+        let Some((first, last)) = self.code_new_at else { return };
+        if last.elapsed().as_secs() < 3 && first.elapsed().as_secs() < 30 {
+            return;
+        }
+        self.code_new_at = None;
+        if let Some((path, out)) = self.code_image() {
+            self.code_unsaved = false;
+            let _ = std::thread::Builder::new().name("cache code".into()).spawn(move || {
+                let tmp = path.with_extension("tmp2");
+                if std::fs::write(&tmp, &out).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            });
+        }
+    }
+
     fn save_code(&mut self) {
         if !self.code_unsaved {
             return;
         }
-        let Some(path) = self.code_file() else { return };
+        self.code_new_at = None;
+        let Some((path, out)) = self.code_image() else { return };
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            self.code_unsaved = false;
+        }
+    }
+
+    /// Contenu du fichier du code traduit (et son chemin).
+    fn code_image(&self) -> Option<(std::path::PathBuf, Vec<u8>)> {
+        let path = self.code_file()?;
         let mut out = Vec::new();
         out.extend_from_slice(&Self::code_build().to_le_bytes());
         out.extend_from_slice(&crate::jit::hash(&self.bus.rom).to_le_bytes());
@@ -1188,10 +1228,7 @@ impl N64 {
             out.extend_from_slice(&(code.len() as u32).to_le_bytes());
             out.extend_from_slice(code);
         }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            self.code_unsaved = false;
-        }
+        Some((path, out))
     }
 
     /// Blocs des pages de RDRAM réécrites oubliés.
@@ -1529,6 +1566,7 @@ impl N64 {
 
 impl N64 {
     fn run_frame_inner(&mut self, buttons: u32) {
+        self.save_code_maybe();
         self.bus.buttons = buttons & 0x3FFF;
         // Stick analogique : directions de la croix en attendant le stick de l'application.
         let axis = |neg: u32, pos: u32| -> i8 {
