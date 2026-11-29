@@ -127,6 +127,7 @@ struct HwImg {
     z: Rep,
 }
 
+const HW_MIN_K: u32 = 3;
 const HW_COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const HW_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
 const HW_FEATURES: wgpu::Features = wgpu::Features::DUAL_SOURCE_BLENDING.union(wgpu::Features::CLIP_DISTANCES).union(wgpu::Features::DEPTH_CLIP_CONTROL);
@@ -973,7 +974,10 @@ impl GpuRdp {
                 _ => runs.push((i, i + 1, key)),
             }
         }
-        if self.hw.is_some() {
+        // Rasteriseur matériel à partir de ×3 : en dessous, son coût fixe par segment (passes de rendu,
+        // textures entières chargées et rangées) dépasse ce qu'il fait gagner (téléphone, OoT ×1/×2 : +10 %,
+        // ×3 : −41 %, ×4 : −50 %).
+        if self.hw.is_some() && self.k >= HW_MIN_K {
             self.flush_hw(caddr, z, coff, width, bpp, zoff, &runs);
             self.prims.clear();
             self.states.clear();
