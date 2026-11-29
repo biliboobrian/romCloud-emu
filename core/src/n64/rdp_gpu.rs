@@ -145,6 +145,10 @@ pub struct GpuRdp {
     pcache: Option<wgpu::PipelineCache>,
     cache_path: Option<std::path::PathBuf>,
     cache_new: bool,
+    /// Premier et dernier programmes nouveaux pas encore écrits : le cache est écrit pendant la partie,
+    /// 2 s après le dernier ou 10 s après le premier (un arrêt brutal de l'application, sans pause, le
+    /// perdait).
+    new_at: Option<(std::time::Instant, std::time::Instant)>,
     readback: std::cell::RefCell<(wgpu::Buffer, u64)>,
     pending: std::collections::VecDeque<Pending>,
     /// Compteur des écritures possibles en RDRAM (instructions du processeur + écritures du runtime et
@@ -232,10 +236,16 @@ impl GpuRdp {
             ..Default::default()
         }))
         .map_err(|e| format!("processeur graphique refusé : {e}"))?;
+        // Nom du fichier : processeur graphique et pilote (wgpu ne distingue que le premier : le pilote du
+        // système et Turnip écrasaient alors le cache l'un de l'autre, et tout était recompilé).
         let cache_path = match (cache_ok, dir, wgpu::util::pipeline_cache_key(&info)) {
-            (true, Some(d), Some(key)) => Some(d.join(key)),
+            (true, Some(d), Some(key)) => Some(d.join(format!("{key}_{:08x}", crate::jit::hash_fast(format!("{}|{}", info.driver, info.driver_info).as_bytes()) as u32))),
             _ => None,
         };
+        // Ancien nom (sans le pilote) : retiré.
+        if let (Some(d), Some(key)) = (dir, wgpu::util::pipeline_cache_key(&info)) {
+            let _ = std::fs::remove_file(d.join(key));
+        }
         let pcache = cache_path.as_ref().map(|p| {
             let data = std::fs::read(p).ok();
             // SAFETY : données écrites par `get_data` d'un cache précédent (ou rien) ; repli sur un cache
@@ -388,6 +398,7 @@ impl GpuRdp {
             pcache,
             cache_path,
             cache_new: false,
+            new_at: None,
             readback: std::cell::RefCell::new((readback, 8 << 20)),
             pending: std::collections::VecDeque::new(),
             epoch: 0,
@@ -439,6 +450,38 @@ impl GpuRdp {
             }
         }
         self.cache_new = false;
+    }
+
+    /// Comme `save_cache`, fichiers écrits par un fil à part (le cache fait quelques mégaoctets).
+    fn save_cache_background(&mut self) {
+        let mut files: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
+        if self.keys_new {
+            if let Some(p) = &self.keys_path {
+                let mut keys: Vec<[u32; 22]> = self.variants.keys().copied().collect();
+                keys.extend(self.prebuilt.lock().unwrap().keys().copied());
+                files.push((p.clone(), keys.iter().flat_map(|k| k.iter().flat_map(|v| v.to_le_bytes())).collect()));
+            }
+            self.keys_new = false;
+        }
+        if self.cache_new {
+            if let (Some(c), Some(p)) = (&self.pcache, &self.cache_path) {
+                if let Some(data) = c.get_data() {
+                    files.push((p.clone(), data));
+                }
+            }
+            self.cache_new = false;
+        }
+        if !files.is_empty() {
+            let _ = std::thread::Builder::new().name("cache rdp".into()).spawn(move || {
+                for (p, d) in files {
+                    // Écrit à côté puis renommé : jamais de fichier à moitié écrit.
+                    let tmp = p.with_extension("tmp");
+                    if std::fs::write(&tmp, &d).is_ok() {
+                        let _ = std::fs::rename(&tmp, &p);
+                    }
+                }
+            });
+        }
     }
 
     /// Résolution interne changée : les images sont refaites (reprises de la RDRAM).
@@ -548,6 +591,8 @@ impl GpuRdp {
             Some(p) => p,
             None => {
                 self.cache_new = true;
+                let now = std::time::Instant::now();
+                self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
                 self.keys_new = true;
                 make_variant(&self.device, &self.pipeline_layout, &self.module, self.pcache.as_ref(), key)
             }
@@ -775,6 +820,10 @@ impl GpuRdp {
 
     /// Segment en cours envoyé au processeur graphique.
     pub fn flush(&mut self) {
+        if self.new_at.is_some_and(|t| t.1.elapsed().as_secs() >= 2 || t.0.elapsed().as_secs() >= 10) {
+            self.new_at = None;
+            self.save_cache_background();
+        }
         let t0 = std::time::Instant::now();
         self.flush_inner();
         self.prof[0] += t0.elapsed();
