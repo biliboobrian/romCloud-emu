@@ -79,8 +79,10 @@ struct Inner {
 }
 
 /// Images d'avance permises au processeur sur le processeur graphique : au-delà, il attend (sinon le
-/// travail en file grossirait sans fin quand le dessin est plus lent que l'émulation).
-const IN_FLIGHT: usize = 2;
+/// travail en file grossirait sans fin quand le dessin est plus lent que l'émulation). 3 plutôt que 2 :
+/// avec 2, le processeur graphique restait parfois sans travail (OoT ×4 sur le téléphone : 11,0 → 9,9 s ;
+/// au-delà de 3, rien de plus) ; le délai d'affichage ne change pas quand le dessin suit.
+const IN_FLIGHT: usize = 3;
 
 pub struct GpuView {
     instance: wgpu::Instance,
