@@ -76,6 +76,11 @@ struct Inner {
     slots: Vec<(Option<(wgpu::Buffer, u64)>, u32, u32)>,
     /// Images rangées pas encore finies par le processeur graphique (au plus `IN_FLIGHT`).
     flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
+    /// Présentation par un autre fil (RDP de la Nintendo 64) : images demandées et faites ; captures
+    /// demandées avant que leur image soit faite (image, emplacement), faites à sa présentation.
+    seq_req: u64,
+    seq_done: u64,
+    deferred: Vec<(u64, usize)>,
 }
 
 /// Images d'avance permises au processeur sur le processeur graphique : au-delà, il attend (sinon le
@@ -130,7 +135,7 @@ impl GpuView {
             module,
             bgl,
             layout,
-            inner: Mutex::new(Inner { cur: None, cur_wh: (0, 0), slots: (0..SLOTS).map(|_| (None, 0, 0)).collect(), flight: Default::default() }),
+            inner: Mutex::new(Inner { cur: None, cur_wh: (0, 0), slots: (0..SLOTS).map(|_| (None, 0, 0)).collect(), flight: Default::default(), seq_req: 0, seq_done: 0, deferred: Vec::new() }),
             surf: Mutex::new(None),
         }
     }
@@ -164,11 +169,24 @@ impl GpuView {
         self.inner.lock().unwrap().cur_wh
     }
 
-    /// Image courante rangée dans l'emplacement `slot` (copie sur le processeur graphique).
+    /// Image courante rangée dans l'emplacement `slot` (copie sur le processeur graphique) ; si l'image
+    /// demandée n'est pas encore faite (présentation par un autre fil), la copie se fera à sa présentation.
     pub fn capture(&self, slot: usize) {
         let mut g = self.inner.lock().unwrap();
-        let i = &mut *g;
-        let Some((cur, _)) = &i.cur else { return };
+        if g.seq_done < g.seq_req {
+            let seq = g.seq_req;
+            g.deferred.push((seq, slot));
+            return;
+        }
+        let old = self.capture_now(&mut g, slot);
+        drop(g);
+        if let Some(idx) = old {
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None });
+        }
+    }
+
+    fn capture_now(&self, i: &mut Inner, slot: usize) -> Option<wgpu::SubmissionIndex> {
+        let (cur, _) = i.cur.as_ref()?;
         let (w, h) = i.cur_wh;
         let bytes = (w * h) as u64 * 4;
         let s = &mut i.slots[slot % SLOTS];
@@ -181,9 +199,38 @@ impl GpuView {
             let idx = self.queue.submit([enc.finish()]);
             i.flight.push_back(idx);
         }
-        let old = if i.flight.len() > IN_FLIGHT { i.flight.pop_front() } else { None };
+        if i.flight.len() > IN_FLIGHT {
+            i.flight.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Une image de plus sera présentée par un autre fil (voir `presented`) : rend son numéro.
+    pub fn request(&self) -> u64 {
+        let mut g = self.inner.lock().unwrap();
+        g.seq_req += 1;
+        g.seq_req
+    }
+
+    /// L'image `seq` est l'image courante : captures qui l'attendaient faites.
+    pub fn presented(&self, seq: u64) {
+        let mut g = self.inner.lock().unwrap();
+        g.seq_done = g.seq_done.max(seq);
+        let ready: Vec<usize> = {
+            let done = g.seq_done;
+            let (now, later): (Vec<_>, Vec<_>) = g.deferred.drain(..).partition(|d| d.0 <= done);
+            g.deferred = later;
+            now.into_iter().map(|d| d.1).collect()
+        };
+        let mut waits = Vec::new();
+        for slot in ready {
+            if let Some(idx) = self.capture_now(&mut g, slot) {
+                waits.push(idx);
+            }
+        }
         drop(g);
-        if let Some(idx) = old {
+        for idx in waits {
             let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None });
         }
     }
@@ -375,6 +422,13 @@ impl GpuView {
 
     /// Pixels d'un emplacement relus (rare : image figée sous un texte, capture d'écran).
     pub fn read(&self, slot: usize) -> Option<(Vec<u32>, u32, u32)> {
+        // Capture de cet emplacement encore attendue (présentation par un autre fil) : faite d'abord.
+        for _ in 0..2000 {
+            if !self.inner.lock().unwrap().deferred.iter().any(|d| d.1 % SLOTS == slot % SLOTS) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let (b, w, h) = {
             let i = self.inner.lock().unwrap();
             let s = &i.slots[slot % SLOTS];

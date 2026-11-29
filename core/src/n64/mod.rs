@@ -273,12 +273,19 @@ type RdpBatch = Vec<u64>;
 
 /// Commandes (et marqueurs : [u64::MAX, écritures en RDRAM], [u64::MAX − 1, lumière], [u64::MAX − 2,
 /// lissage 2D]) d'un paquet à plat données au RDP.
-fn run_batch(rdp: &mut Rdp, batch: &[u64], rdram: &mut [u8]) {
+/// Rend le nombre d'images présentées (repères [u64::MAX − 3, origine, octets, largeur, w, h, numéro]).
+fn run_batch(rdp: &mut Rdp, batch: &[u64], rdram: &mut [u8]) -> u64 {
     let mut i = 0;
+    let mut shown = 0;
     while i < batch.len() {
         let n = batch[i] as usize;
         let words = &batch[i + 1..i + 1 + n];
         i += 1 + n;
+        if n == 7 && words[0] == u64::MAX - 3 {
+            present_on_worker(rdp, words, rdram);
+            shown += 1;
+            continue;
+        }
         if n == 2 && words[0] == u64::MAX {
             if let Some(g) = &rdp.gpu {
                 g.lock().unwrap().epoch = words[1];
@@ -296,6 +303,52 @@ fn run_batch(rdp: &mut Rdp, batch: &[u64], rdram: &mut [u8]) {
         rdp.needs_sync(words, rdram);
         rdp.command(words, rdram);
     }
+    shown
+}
+
+/// Image du VI présentée par le fil du RDP (dans l'ordre des commandes, sans que la console l'attende) :
+/// l'image dessinée par le processeur graphique, sinon celle de la RDRAM (le jeu l'a écrite lui-même).
+fn present_on_worker(rdp: &mut Rdp, w: &[u64], rdram: &mut [u8]) {
+    let (origin, bpp, fb_w, ww, hh, seq) = (w[1] as u32, w[2] as u32, w[3] as u32, w[4] as u32, w[5] as u32, w[6]);
+    let Some(g) = &rdp.gpu else { return };
+    let mut g = g.lock().unwrap();
+    let Some(view) = g.view.clone() else { return };
+    g.apply_ready(rdram, false);
+    let shown = bpp != 0 && g.present_view(origin, bpp, fb_w, ww, hh).is_some();
+    if !shown {
+        let (px, pw, ph) = vi_cpu_frame(rdram, origin, bpp, fb_w, ww, hh);
+        view.upload(&px, pw, ph);
+        g.forget_shown();
+    }
+    drop(g);
+    view.presented(seq);
+}
+
+/// Image du VI lue en RDRAM (bpp 0 : écran noir de 320 × 240).
+fn vi_cpu_frame(rdram: &[u8], origin: u32, bpp: u32, fb_w: u32, w: u32, h: u32) -> (Vec<u32>, u32, u32) {
+    if bpp == 0 {
+        return (vec![0xFF00_0000; 320 * 240], 320, 240);
+    }
+    let mut frame = Vec::with_capacity((w * h) as usize);
+    let m = rdram.len() - 1;
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * fb_w + x;
+            let px = if bpp == 4 {
+                let a = (origin + i * 4) as usize & m;
+                let (r, g, b) = (rdram[a], rdram[(a + 1) & m], rdram[(a + 2) & m]);
+                0xFF00_0000 | (b as u32) << 16 | (g as u32) << 8 | r as u32
+            } else {
+                let a = (origin + i * 2) as usize & m;
+                let c = u16::from_be_bytes([rdram[a], rdram[(a + 1) & m]]) as u32;
+                let (r, g, b) = ((c >> 11) & 31, (c >> 6) & 31, (c >> 1) & 31);
+                let e = |v: u32| (v << 3) | (v >> 2);
+                0xFF00_0000 | e(b) << 16 | e(g) << 8 | e(r)
+            };
+            frame.push(px);
+        }
+    }
+    (frame, w, h)
 }
 type GpuShared = std::sync::Arc<std::sync::Mutex<rdp_gpu::GpuRdp>>;
 
@@ -307,6 +360,8 @@ struct RdpWorker {
     /// Commandes gardées jusqu'à former un paquet (fin d'image ou 512 commandes) : GoldenEye en envoie
     /// des milliers de petits morceaux par image.
     queued: std::cell::RefCell<Vec<u64>>,
+    /// Images demandées au fil et pas encore présentées.
+    frames: std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
 }
 
 struct RdramPtr(*mut u8, usize);
@@ -318,6 +373,8 @@ impl RdpWorker {
         let pending = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
         let (tx, rx) = std::sync::mpsc::channel::<RdpBatch>();
         let p2 = pending.clone();
+        let frames = std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
+        let f2 = frames.clone();
         let mem = RdramPtr(rdram.as_mut_ptr(), rdram.len());
         std::thread::spawn(move || {
             // Android : priorité de l'affichage (comme le fil de l'émulation), sinon le fil peut tomber sur
@@ -331,13 +388,18 @@ impl RdpWorker {
             // SAFETY : voir RdramPtr.
             let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };
             while let Ok(batch) = rx.recv() {
-                run_batch(&mut rdp, &batch, rdram);
+                let shown = run_batch(&mut rdp, &batch, rdram);
+                if shown > 0 {
+                    let (m, cv) = &*f2;
+                    *m.lock().unwrap() -= shown;
+                    cv.notify_all();
+                }
                 let (m, cv) = &*p2;
                 *m.lock().unwrap() -= 1;
                 cv.notify_all();
             }
         });
-        RdpWorker { tx, pending, queued: std::cell::RefCell::new(Vec::new()) }
+        RdpWorker { tx, pending, queued: std::cell::RefCell::new(Vec::new()), frames }
     }
 
     /// Commandes à dessiner (paquet à plat, marqueurs `head` en tête) : envoyées en paquet à la fin d'une
@@ -363,6 +425,22 @@ impl RdpWorker {
         *self.pending.0.lock().unwrap() += 1;
         if self.tx.send(batch).is_err() {
             *self.pending.0.lock().unwrap() -= 1;
+        }
+    }
+
+    /// Image à présenter par le fil (envoyée tout de suite) ; au-delà de deux images d'avance, attend.
+    fn present(&self, marker: [u64; 7]) {
+        {
+            let (m, _) = &*self.frames;
+            *m.lock().unwrap() += 1;
+        }
+        let mut b = vec![7u64];
+        b.extend_from_slice(&marker);
+        self.send(&[], &b, true);
+        let (m, cv) = &*self.frames;
+        let mut n = m.lock().unwrap();
+        while *n > 2 {
+            n = cv.wait(n).unwrap();
         }
     }
 
@@ -885,8 +963,8 @@ impl N64 {
         match &self.rdp_worker {
             Some(w) => w.send(&head, &batch, sync_full),
             None => {
-                run_batch(&mut self.rdp, &head, &mut self.bus.rdram);
-                run_batch(&mut self.rdp, &batch, &mut self.bus.rdram);
+                let _ = run_batch(&mut self.rdp, &head, &mut self.bus.rdram);
+                let _ = run_batch(&mut self.rdp, &batch, &mut self.bus.rdram);
             }
         }
     }
@@ -1485,9 +1563,14 @@ impl N64 {
 
     /// Image de la RDRAM désignée par le VI (16 ou 32 bits par pixel).
     fn scan_out(&mut self) {
-        // Le dessin en cours sur l'autre cœur doit être terminé.
-        if let Some(w) = &self.rdp_worker {
-            w.wait_idle();
+        // Affichage sur le processeur graphique avec le RDP sur un autre cœur : l'image est présentée par
+        // ce fil, dans l'ordre des commandes, sans que la console l'attende.
+        let on_worker = self.rdp_worker.is_some() && self.view.is_some() && self.gpu.is_some();
+        // Sinon le dessin en cours sur l'autre cœur doit être terminé.
+        if !on_worker {
+            if let Some(w) = &self.rdp_worker {
+                w.wait_idle();
+            }
         }
         let vi = &self.bus.vi;
         let ctrl = vi[0];
@@ -1501,6 +1584,13 @@ impl N64 {
         let y_scale = (vi[13] & 0xFFF).max(1);
         let w = (((h_end.saturating_sub(h_start)) * x_scale) >> 10).clamp(1, 640);
         let h = ((((v_end.saturating_sub(v_start)) >> 1) * y_scale) >> 10).clamp(1, 480);
+        if on_worker {
+            let blank = ctrl & 3 < 2 || origin == 0;
+            let bpp = if blank { 0 } else if ctrl & 3 == 3 { 4 } else { 2 };
+            let seq = self.view.as_ref().unwrap().request();
+            self.rdp_worker.as_ref().unwrap().present([u64::MAX - 3, origin as u64, bpp, fb_w as u64, w as u64, h as u64, seq]);
+            return;
+        }
         if ctrl & 3 < 2 || origin == 0 {
             self.width = 320;
             self.height = 240;
