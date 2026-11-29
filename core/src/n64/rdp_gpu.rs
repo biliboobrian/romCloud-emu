@@ -78,7 +78,29 @@ struct Tq {
     t: std::cell::RefCell<[f64; 4]>,
 }
 
+/// Dessin par le rasteriseur du processeur graphique (voir rdp_gpu_hw.wgsl).
+struct Hw {
+    module: wgpu::ShaderModule,
+    /// Groupe 0 du rendu (tampons des primitives, arène, paramètres) ; groupe 1 du repli (textures).
+    layout: wgpu::BindGroupLayout,
+    tex_layout: wgpu::BindGroupLayout,
+    rpl: wgpu::PipelineLayout,
+    pack: wgpu::ComputePipeline,
+    unpack: wgpu::RenderPipeline,
+    unpack_z: wgpu::RenderPipeline,
+    variants: HashMap<([u32; 22], bool), wgpu::RenderPipeline>,
+    /// Textures de couleur et de profondeur de la taille de la zone (arrondie à 32 pixels), groupe du repli :
+    /// une cible plus grande que la zone faisait passer toute sa surface par la mémoire à chaque segment.
+    tex: HashMap<(u32, u32), (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+    bg: Option<wgpu::BindGroup>,
+}
+
+const HW_COLOR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const HW_DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth16Unorm;
+const HW_FEATURES: wgpu::Features = wgpu::Features::DUAL_SOURCE_BLENDING.union(wgpu::Features::CLIP_DISTANCES).union(wgpu::Features::DEPTH_CLIP_CONTROL);
+
 pub struct GpuRdp {
+    hw: Option<Hw>,
     tq: Option<Tq>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -229,10 +251,12 @@ impl GpuRdp {
         // téléphone la première fois.
         let cache_ok = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let time_ok = std::env::var_os("N64_GPU_TIME").is_some() && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        // Rasteriseur matériel (essai : N64_HWRAST=1) s'il a ce qu'il faut.
+        let hw_ok = std::env::var_os("N64_HWRAST").is_some() && adapter.features().contains(HW_FEATURES);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rdp"),
             required_limits: limits.clone(),
-            required_features: (if cache_ok { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() }) | if time_ok { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() },
+            required_features: (if cache_ok { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() }) | (if time_ok { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() }) | if hw_ok { HW_FEATURES } else { wgpu::Features::empty() },
             ..Default::default()
         }))
         .map_err(|e| format!("processeur graphique refusé : {e}"))?;
@@ -281,6 +305,7 @@ impl GpuRdp {
             })
         };
         let (resolve, upload, present) = (pipe("resolve"), pipe("upload"), pipe("present"));
+        let hw = if hw_ok { Some(Hw::new(&device, &layout)) } else { None };
         // Programmes employés aux parties précédentes : créés d'avance (fil à part, pendant le démarrage du jeu).
         let keys_path = dir.map(|d| d.join("programmes-rdp.bin"));
         let prebuilt = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
@@ -347,6 +372,7 @@ impl GpuRdp {
             t: Default::default(),
         });
         Ok(GpuRdp {
+            hw,
             tq,
             instance,
             adapter,
@@ -864,6 +890,14 @@ impl GpuRdp {
                 _ => runs.push((i, i + 1, key)),
             }
         }
+        if self.hw.is_some() {
+            self.flush_hw(coff, width, bpp, zoff, &runs);
+            self.prims.clear();
+            self.states.clear();
+            self.tmems.clear();
+            self.boxes.clear();
+            return;
+        }
         // Pour chaque suite : rectangle de tuiles, listes des tuiles (dans un seul tampon), paramètres.
         let k = self.k;
         let mut bins: Vec<u32> = Vec::new();
@@ -948,18 +982,7 @@ impl GpuRdp {
             // cher sur le téléphone.
             // Rectangle de chaque primitive en pixels fins (mots 48 à 51) : découpe exacte (comme le
             // nuanceur la calculait, état lu à chaque pixel) ∩ largeur de l'image ∩ rectangle englobant.
-            let ki = k as i32;
-            for i in 0..n {
-                let si = self.prims[i * PW + 2] as usize;
-                let st = &self.states[si * SW..(si + 1) * SW];
-                let (xh, yh, xl, yl) = (st[40] as i32, st[41] as i32, st[42] as i32, st[43] as i32);
-                let b = self.boxes[i];
-                let x0 = ((xh * ki) >> 2).max(b.0 * ki);
-                let y0 = ((yh * ki) >> 2).max(b.1 * ki);
-                let x1 = ((xl * ki) >> 2).min(st[38] as i32 * ki).min(b.2 * ki);
-                let y1 = ((yl * ki) >> 2).min(b.3 * ki);
-                self.prims[i * PW + 48..i * PW + 52].copy_from_slice(&[x0 as u32, y0 as u32, x1 as u32, y1 as u32]);
-            }
+            self.clip_words(n);
             let prims = std::mem::take(&mut self.prims);
             let states = std::mem::take(&mut self.states);
             let tmems = std::mem::take(&mut self.tmems);
@@ -997,6 +1020,144 @@ impl GpuRdp {
         self.states.clear();
         self.tmems.clear();
         self.boxes.clear();
+    }
+
+    /// Rectangle de chaque primitive en pixels fins (mots 48 à 51) : découpe exacte ∩ largeur de l'image ∩
+    /// rectangle englobant.
+    fn clip_words(&mut self, n: usize) {
+        let ki = self.k as i32;
+        for i in 0..n {
+            let si = self.prims[i * PW + 2] as usize;
+            let st = &self.states[si * SW..(si + 1) * SW];
+            let (xh, yh, xl, yl) = (st[40] as i32, st[41] as i32, st[42] as i32, st[43] as i32);
+            let b = self.boxes[i];
+            let x0 = ((xh * ki) >> 2).max(b.0 * ki);
+            let y0 = ((yh * ki) >> 2).max(b.1 * ki);
+            let x1 = ((xl * ki) >> 2).min(st[38] as i32 * ki).min(b.2 * ki);
+            let y1 = ((yl * ki) >> 2).min(b.3 * ki);
+            self.prims[i * PW + 48..i * PW + 52].copy_from_slice(&[x0 as u32, y0 as u32, x1 as u32, y1 as u32]);
+        }
+    }
+
+    /// Segment dessiné par le rasteriseur matériel : zone dépliée de l'arène dans les textures, suites de
+    /// primitives (une instance par primitive), zone repliée dans l'arène.
+    fn flush_hw(&mut self, coff: u32, width: u32, bpp: u32, zoff: u32, runs: &[(usize, usize, [u32; 22])]) {
+        let n = self.boxes.len();
+        let k = self.k;
+        self.clip_words(n);
+        let (iw, ih) = (width * k, ROWS * k);
+        let (mut rx0, mut ry0, mut rx1, mut ry1) = (iw, ih, 0u32, 0u32);
+        for i in 0..n {
+            let w = &self.prims[i * PW + 48..i * PW + 52];
+            let (x0, y0) = ((w[0] as i32).max(0) as u32, (w[1] as i32).max(0) as u32);
+            let (x1, y1) = ((w[2] as i32).clamp(0, iw as i32) as u32, (w[3] as i32).clamp(0, ih as i32) as u32);
+            if x0 < x1 && y0 < y1 {
+                rx0 = rx0.min(x0);
+                ry0 = ry0.min(y0);
+                rx1 = rx1.max(x1);
+                ry1 = ry1.max(y1);
+            }
+        }
+        self.st_prims += n as u64;
+        self.st_runs += runs.len() as u64;
+        if rx0 >= rx1 || ry0 >= ry1 {
+            return;
+        }
+        let (rw, rh) = (rx1 - rx0, ry1 - ry0);
+        let has_z = zoff != NONE;
+        let device = self.device.clone();
+        let (tw, th) = (rw.next_multiple_of(32), rh.next_multiple_of(32));
+        self.hw.as_mut().unwrap().textures(&device, tw, th);
+        let mut v = [0u32; 64];
+        v[..16].copy_from_slice(&[coff, iw, (bpp == 4) as u32, zoff, k, width, ROWS, tw, th, rx0, ry0, rw, 0, rh, std::env::var_os("N64_HW_FLAT").is_some() as u32, 0]);
+        let prims = std::mem::take(&mut self.prims);
+        let states = std::mem::take(&mut self.states);
+        let tmems = std::mem::take(&mut self.tmems);
+        let mut grown = false;
+        grown |= self.pool_write(0, &prims, wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(1, &states, wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(2, &tmems, wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(3, &[], wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(4, &v, wgpu::BufferUsages::UNIFORM);
+        self.prims = prims;
+        self.states = states;
+        self.tmems = tmems;
+        if grown || self.pool_bg.is_none() || self.hw.as_ref().unwrap().bg.is_none() {
+            let b = |i: usize| self.pool[i].as_ref().unwrap().0.clone();
+            let (pb, sb, tb, bb, parb) = (b(0), b(1), b(2), b(3), b(4));
+            let iob = self.buf(&[], wgpu::BufferUsages::STORAGE);
+            self.pool_bg = Some(self.bind([&pb, &sb, &tb, &bb, &iob], &parb, &iob));
+            fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+                wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+            }
+            let rbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &self.hw.as_ref().unwrap().layout,
+                entries: &[
+                    e(0, &pb),
+                    e(1, &sb),
+                    e(2, &tb),
+                    e(4, &self.arena),
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &parb, offset: 0, size: wgpu::BufferSize::new(64) }) },
+                    e(8, &self.hires),
+                ],
+            });
+            self.hw.as_mut().unwrap().bg = Some(rbg);
+        }
+        let tc = std::time::Instant::now();
+        let pcache = self.pcache.clone();
+        let before = self.hw.as_ref().unwrap().variants.len();
+        let pipes: Vec<wgpu::RenderPipeline> = runs.iter().map(|r| self.hw.as_mut().unwrap().variant(&device, pcache.as_ref(), &r.2, has_z)).collect();
+        if self.hw.as_ref().unwrap().variants.len() != before {
+            // Programmes nouveaux : cache des programmes à écrire (sinon recompilés à chaque partie).
+            self.cache_new = true;
+            let now = std::time::Instant::now();
+            self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
+        }
+        self.t_compile += tc.elapsed();
+        let hw = self.hw.as_ref().unwrap();
+        let (cview, dview, tex_bg) = &hw.tex[&(tw, th)];
+        let rbg = hw.bg.as_ref().unwrap();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("dessin matériel"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cview,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: has_z.then(|| wgpu::RenderPassDepthStencilAttachment {
+                    view: dview,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, rbg, &[0]);
+            pass.set_viewport(0.0, 0.0, tw as f32, th as f32, 0.0, 1.0);
+            pass.set_scissor_rect(0, 0, rw, rh);
+            pass.set_pipeline(if has_z { &hw.unpack_z } else { &hw.unpack });
+            if std::env::var_os("N64_HW_NOUNPACK").is_none() { pass.draw(0..3, 0..1); }
+            for (i, (a, b, _)) in runs.iter().enumerate() {
+                if std::env::var_os("N64_HW_NODRAW").is_some() { break; }
+                pass.set_pipeline(&pipes[i]);
+                pass.draw(0..12, *a as u32..*b as u32);
+            }
+        }
+        {
+            let mut pass = enc.begin_compute_pass(&self.cpd());
+            pass.set_pipeline(&hw.pack);
+            pass.set_bind_group(0, self.pool_bg.as_ref().unwrap(), &[0]);
+            pass.set_bind_group(1, tex_bg, &[]);
+            if std::env::var_os("N64_HW_NOPACK").is_none() { pass.dispatch_workgroups(rw.div_ceil(8), rh.div_ceil(8), 1); }
+        }
+        self.tq_end(&mut enc);
+        self.submit(enc.finish());
+        self.tq_collect(0);
     }
 
     /// Lecture d'un tampon du processeur graphique (attend la fin du travail en cours).
@@ -1487,4 +1648,129 @@ fn make_variant(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &w
         compilation_options: wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() },
         cache,
     })
+}
+
+impl Hw {
+    fn new(device: &wgpu::Device, compute_layout: &wgpu::BindGroupLayout) -> Hw {
+        let src = format!("enable dual_source_blending;\nenable clip_distances;\n{}\n{}", include_str!("rdp_gpu.wgsl"), include_str!("rdp_gpu_hw.wgsl"));
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rdp matériel"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
+        let buf = |binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: binding == 6, min_binding_size: if binding == 6 { wgpu::BufferSize::new(64) } else { None } },
+            count: None,
+        };
+        let ro = wgpu::BufferBindingType::Storage { read_only: true };
+        let rw = wgpu::BufferBindingType::Storage { read_only: false };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rdp matériel"),
+            entries: &[buf(0, vf, ro), buf(1, vf, ro), buf(2, vf, ro), buf(4, wgpu::ShaderStages::FRAGMENT, rw), buf(6, vf, wgpu::BufferBindingType::Uniform), buf(8, wgpu::ShaderStages::FRAGMENT, ro)],
+        });
+        let tex = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
+        let tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rdp repli"),
+            entries: &[tex(0, wgpu::TextureSampleType::Float { filterable: false }), tex(1, wgpu::TextureSampleType::Depth)],
+        });
+        let rpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp matériel"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
+        let ppl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp repli"), bind_group_layouts: &[Some(compute_layout), Some(&tex_layout)], ..Default::default() });
+        let pack = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("repli"), layout: Some(&ppl), module: &module, entry_point: Some("pack"), compilation_options: Default::default(), cache: None });
+        let unpack_pipe = |z: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("dépliage"),
+                layout: Some(&rpl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(if z { "fs_unpack_z" } else { "fs_unpack" }),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: HW_COLOR, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: z.then(|| wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let (unpack, unpack_z) = (unpack_pipe(false), unpack_pipe(true));
+        Hw { module, layout, tex_layout, rpl, pack, unpack, unpack_z, variants: HashMap::new(), tex: HashMap::new(), bg: None }
+    }
+
+    /// Programme de rendu pour ces réglages (avec ou sans profondeur).
+    fn variant(&mut self, device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, key: &[u32; 22], z: bool) -> wgpu::RenderPipeline {
+        if let Some(p) = self.variants.get(&(*key, z)) {
+            return p.clone();
+        }
+        let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
+        let mut consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
+        consts.push(("HW", 1.0));
+        let mlo = key[16];
+        let discard = mlo & 1 != 0 || (mlo & (1 << 13) != 0 && mlo & (1 << 14) == 0);
+        consts.push(("HWD", discard as u32 as f64));
+        let (compare, update) = (mlo & (1 << 4) != 0, mlo & (1 << 5) != 0);
+        let opts = wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() };
+        // Mélange : couleur × poids + image × (1 − poids) (poids : alpha de la seconde sortie) ; alpha écrit.
+        let blend = wgpu::BlendState {
+            color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Src1Alpha, dst_factor: wgpu::BlendFactor::OneMinusSrc1Alpha, operation: wgpu::BlendOperation::Add },
+            alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add },
+        };
+        let p = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dessin matériel"),
+            layout: Some(&self.rpl),
+            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_prim"), compilation_options: opts.clone(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.module,
+                entry_point: Some("fs_prim"),
+                compilation_options: opts,
+                targets: &[Some(wgpu::ColorTargetState { format: HW_COLOR, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), unclipped_depth: true, ..Default::default() },
+            depth_stencil: z.then(|| wgpu::DepthStencilState {
+                format: HW_DEPTH,
+                depth_write_enabled: Some(update),
+                depth_compare: Some(if compare { wgpu::CompareFunction::LessEqual } else { wgpu::CompareFunction::Always }),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache,
+        });
+        self.variants.insert((*key, z), p.clone());
+        p
+    }
+
+    /// Textures de `w` × `h` pixels fins (gardées par taille).
+    fn textures(&mut self, device: &wgpu::Device, w: u32, h: u32) {
+        if self.tex.contains_key(&(w, h)) {
+            return;
+        }
+        let mk = |format: wgpu::TextureFormat| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("rdp matériel"),
+                    size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let (c, d) = (mk(HW_COLOR), mk(HW_DEPTH));
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.tex_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&c) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&d) }],
+        });
+        self.tex.insert((w, h), (c, d, bg));
+    }
 }

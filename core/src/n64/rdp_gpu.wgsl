@@ -38,6 +38,9 @@ override KIND0: u32 = 0u;
 override KIND1: u32 = 0u;
 override PKIND: u32 = 0u;
 override PFLAGS: u32 = 0u;
+// Dessin par le rasteriseur du processeur graphique (programme de rdp_gpu_hw.wgsl) : la couverture vient
+// du matériel, profondeur et mélange avec l'image des unités fixes ; le nuanceur ne lit pas l'arène.
+override HW: bool = false;
 
 fn cc(i: u32) -> u32 {
     switch i {
@@ -574,6 +577,9 @@ var<private> lci: u32;
 var<private> lzi: u32;
 
 fn ld() {
+    if HW {
+        return;
+    }
     if !loaded {
         loaded = true;
         col = arena[lci];
@@ -592,7 +598,19 @@ fn read_color() -> vec4<i32> {
     return from5551(col);
 }
 
+// Sortie du rasteriseur matériel : couleur, poids de la couleur face à l'image (mélange fait par les unités
+// fixes : couleur · poids + image · (1 − poids)), pixel écrit.
+var<private> hw_c: vec4<i32>;
+var<private> hw_w: f32;
+var<private> hw_ok: bool;
+
 fn write_color(c: vec4<i32>) {
+    if HW {
+        hw_c = c;
+        hw_w = 1.0;
+        hw_ok = true;
+        return;
+    }
     if bpp32() {
         let q = vec4<u32>(clamp(c, vec4<i32>(0), vec4<i32>(255)));
         col = (q.x << 24u) | (q.y << 16u) | (q.z << 8u) | q.w;
@@ -603,6 +621,9 @@ fn write_color(c: vec4<i32>) {
 }
 
 fn z_test(s: u32, z: u32) -> bool {
+    if HW {
+        return true;
+    }
     let m = mlo(s);
     let compare = (m & (1u << 4u)) != 0u;
     let update = (m & (1u << 5u)) != 0u;
@@ -634,6 +655,9 @@ fn z_test(s: u32, z: u32) -> bool {
 // Pixel caché (comparaison de profondeur ratée, sans rien changer) : testé avant les textures et le
 // combineur, qui ne servent alors à rien (le pixel est rejeté quoi qu'il arrive).
 fn z_hidden(s: u32, z_in: u32) -> bool {
+    if HW {
+        return false;
+    }
     let m = mlo(s);
     if (m & (1u << 4u)) == 0u || !has_z {
         return false;
@@ -650,6 +674,89 @@ fn z_hidden(s: u32, z_in: u32) -> bool {
     return zz > old;
 }
 
+// Mélange d'un cycle avec l'image inconnue (unités fixes) : couleur et poids de la part qui ne vient pas de
+// l'image ; l'alpha de l'image (couverture) compte pour 255.
+fn hw_blend(s: u32, cycle: u32, pix: vec4<i32>, shade_a: i32) {
+    let m = mlo(s);
+    let sh = select(2u, 0u, cycle == 0u);
+    let p_sel = (m >> (30u - sh)) & 3u;
+    let a_sel = (m >> (26u - sh)) & 3u;
+    let m_sel = (m >> (22u - sh)) & 3u;
+    let b_sel = (m >> (18u - sh)) & 3u;
+    var a = 0;
+    switch a_sel {
+        case 0u: { a = pix.w; }
+        case 1u: { a = si(s, 31u); }
+        case 2u: { a = shade_a; }
+        default: { a = 0; }
+    }
+    var b = 0;
+    switch b_sel {
+        case 0u: { b = 255 - a; }
+        case 1u: { b = 255; }
+        case 2u: { b = 255; }
+        default: { b = 0; }
+    }
+    hw_ok = true;
+    if p_sel == 1u && m_sel == 1u {
+        hw_c = pix;
+        hw_w = 0.0;
+        return;
+    }
+    if p_sel != 1u && m_sel != 1u {
+        hw_c = blend_pixel(s, cycle, pix, vec4<i32>(0, 0, 0, 255), shade_a);
+        hw_w = 1.0;
+        return;
+    }
+    // Une part vient de l'image : l'autre (P ou M) avec son poids, comme blend_pixel (cas extrêmes compris).
+    let own = select(blend_col(s, m_sel, pix, pix), blend_col(s, p_sel, pix, pix), m_sel == 1u);
+    let wo = select(b, a, m_sel == 1u);
+    let wm = select(a, b, m_sel == 1u);
+    hw_c = vec4<i32>(own.xyz, pix.w);
+    if wo + wm == 0 {
+        hw_w = 1.0;
+    } else {
+        hw_w = f32(wo) / f32(wo + wm);
+    }
+}
+
+fn hw_shade(s: u32, c: vec4<i32>, shade_a: i32) {
+    let m = mlo(s);
+    let two = cycle_type(s) == 1u;
+    let force_blend = (m & (1u << 14u)) != 0u;
+    if force_blend {
+        if two {
+            // Premier cycle sans l'image (brouillard en général), second avec.
+            let b = blend_pixel(s, 0u, c, vec4<i32>(0, 0, 0, 255), shade_a);
+            hw_blend(s, 1u, b, shade_a);
+        } else {
+            hw_blend(s, 0u, c, shade_a);
+        }
+        return;
+    }
+    if two {
+        if blend_reads_mem(s, 0u) {
+            hw_blend(s, 0u, c, shade_a);
+        } else {
+            let b = blend_pixel(s, 0u, c, vec4<i32>(0, 0, 0, 255), shade_a);
+            hw_ok = true;
+            hw_w = 1.0;
+            switch (m >> 28u) & 3u {
+                case 0u: { hw_c = b; }
+                case 1u: { hw_c = b; hw_w = 0.0; }
+                case 2u: { hw_c = vec4<i32>(sc(s, 32u).xyz, b.w); }
+                default: { hw_c = vec4<i32>(sc(s, 28u).xyz, b.w); }
+            }
+        }
+        return;
+    }
+    if ((m >> 30u) & 3u) == 3u {
+        hw_blend(s, 0u, c, shade_a);
+        return;
+    }
+    write_color(c);
+}
+
 fn shade_pixel(s: u32, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>, z_in: u32) {
     let two = cycle_type(s) == 1u;
     var c = combine(s, 0u, vec4<i32>(0), shade, t0, t1);
@@ -662,6 +769,10 @@ fn shade_pixel(s: u32, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>, z_in: u32
         return;
     }
     if (m & (1u << 13u)) != 0u && (m & (1u << 14u)) == 0u && (c.w >> 5u) == 0 {
+        return;
+    }
+    if HW {
+        hw_shade(s, c, shade.w);
         return;
     }
     var z = z_in;
@@ -725,7 +836,13 @@ fn tex_use(s: u32) -> vec2<bool> {
 }
 
 // Attribut i (0-3 couleur, 4-6 s t w, 7 z) : (valeur, pente en x, pente le long du bord).
+// Rasteriseur matériel : attributs 0 à 6 interpolés par le matériel (voir rdp_gpu_hw.wgsl).
+var<private> hw_attr: array<f32, 7>;
+
 fn attr(p: u32, i: u32, dx: f32, dy: f32) -> f32 {
+    if HW && i < 7u {
+        return hw_attr[i];
+    }
     let o = 14u + i * 3u;
     return pf(p, o) + pf(p, o + 2u) * dy + pf(p, o + 1u) * dx;
 }
@@ -743,7 +860,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     // Drapeaux du programme (couleur, texture, profondeur) ; côté gauche et tuile de la primitive.
     let flags = (pu(p, 1u) & ~7u) | PFLAGS;
     // Découpe ∩ rectangle englobant, en pixels fins (calculés une fois par envoi).
-    if x < pi(p, 48u) || y < pi(p, 49u) || x >= pi(p, 50u) || y >= pi(p, 51u) {
+    if !HW && (x < pi(p, 48u) || y < pi(p, 49u) || x >= pi(p, 50u) || y >= pi(p, 51u)) {
         return;
     }
     let s = pu(p, 2u);
@@ -758,31 +875,34 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         // k puissance de deux : multiplier par 1/k donne exactement la division (bien plus rapide).
         let pow2 = (k & (k - 1)) == 0;
         let ik = 1.0 / kf;
-        var yc = (f32(y) + 0.5) * ik;
-        if !pow2 {
-            yc = (f32(y) + 0.5) / kf;
-        }
-        if yc < yh || yc >= yl {
-            return;
-        }
         let xh = pf(p, 8u);
         let dxhdy = pf(p, 9u);
-        let dyc = yc - y_top;
-        let x_major = xh + dxhdy * dyc;
-        var x_minor = pf(p, 12u) + pf(p, 13u) * (yc - ym);
-        if yc < ym {
-            x_minor = pf(p, 10u) + pf(p, 11u) * dyc;
-        }
-        let lft = (flags & 8u) != 0u;
-        let left = select(x_minor, x_major, lft);
-        let right = select(x_major, x_minor, lft);
-        if right <= left {
-            return;
-        }
-        let xs = i32(ceil(left * kf - 0.5));
-        let xe = i32(ceil(right * kf - 0.5));
-        if x < xs || x >= xe {
-            return;
+        // Couverture (le rasteriseur matériel la fait lui-même).
+        if !HW {
+            var yc = (f32(y) + 0.5) * ik;
+            if !pow2 {
+                yc = (f32(y) + 0.5) / kf;
+            }
+            if yc < yh || yc >= yl {
+                return;
+            }
+            let dyc = yc - y_top;
+            let x_major = xh + dxhdy * dyc;
+            var x_minor = pf(p, 12u) + pf(p, 13u) * (yc - ym);
+            if yc < ym {
+                x_minor = pf(p, 10u) + pf(p, 11u) * dyc;
+            }
+            let lft = (flags & 8u) != 0u;
+            let left = select(x_minor, x_major, lft);
+            let right = select(x_major, x_minor, lft);
+            if right <= left {
+                return;
+            }
+            let xs = i32(ceil(left * kf - 0.5));
+            let xe = i32(ceil(right * kf - 0.5));
+            if x < xs || x >= xe {
+                return;
+            }
         }
         ld();
         var fy = f32(y) * ik;
@@ -856,7 +976,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
     let y0 = pi(p, 39u);
     let x1 = pi(p, 40u);
     let y1 = pi(p, 41u);
-    if x < x0 || x >= x1 || y < y0 || y >= y1 {
+    if !HW && (x < x0 || x >= x1 || y < y0 || y >= y1) {
         return;
     }
     ld();
@@ -864,6 +984,14 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         // Remplissage.
         if cycle_type(s) == 3u {
             let fc = su(s, 36u);
+            if HW {
+                if bpp32() {
+                    write_color(vec4<i32>(i32(fc >> 24u), i32((fc >> 16u) & 0xFFu), i32((fc >> 8u) & 0xFFu), i32(fc & 0xFFu)));
+                } else {
+                    write_color(from5551(select(fc & 0xFFFFu, fc >> 16u, ((x / k) & 1) == 0)));
+                }
+                return;
+            }
             if bpp32() {
                 col = fc;
             } else if ((x / k) & 1) == 0 {
