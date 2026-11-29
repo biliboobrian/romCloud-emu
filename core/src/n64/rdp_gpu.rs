@@ -86,6 +86,9 @@ struct Hw {
     tex_layout: wgpu::BindGroupLayout,
     rpl: wgpu::PipelineLayout,
     pack: wgpu::ComputePipeline,
+    /// Recopie et affichage tirés des textures (plus récentes que l'arène) : pas de repli.
+    resolve_tex: wgpu::ComputePipeline,
+    present_tex: wgpu::ComputePipeline,
     /// Dépliages : sans profondeur ; avec profondeur : couleur et profondeur, couleur seule, profondeur seule.
     unpack: wgpu::RenderPipeline,
     unpack_cz: wgpu::RenderPipeline,
@@ -1154,6 +1157,25 @@ impl GpuRdp {
         pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
+    /// Texture de l'image plus récente que l'arène (zone dessinée pas repliée) : (profondeur ?, groupe 1 du
+    /// repli qui la lit) ; None si l'arène est à jour.
+    fn hw_source(&self, addr: u32) -> Option<(bool, wgpu::BindGroup)> {
+        let hw = self.hw.as_ref()?;
+        let e = hw.imgs.get(&addr)?;
+        if self.images.get(&addr).is_none_or(|i| i.off != e.off) {
+            return None;
+        }
+        let depth = if e.c.dirty.is_some() { false } else if e.z.dirty.is_some() { true } else { return None };
+        let cv = if depth { &hw.dummy.0 } else { e.color.as_ref()? };
+        let dv = if depth { e.depth.as_ref()? } else { &hw.dummy.1 };
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &hw.tex_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(cv) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(dv) }],
+        });
+        Some((depth, bg))
+    }
+
     /// Image changée dans l'arène (report des écritures du processeur) : ses textures seront dépliées.
     fn hw_invalidate(&mut self, addr: u32) {
         if let Some(e) = self.hw.as_mut().and_then(|h| h.imgs.get_mut(&addr)) {
@@ -1385,12 +1407,11 @@ impl GpuRdp {
 
     fn resolve_inner(&mut self, rdram: &mut [u8], sync: bool) {
         let dirty: Vec<u32> = self.images.iter().filter(|(_, i)| i.dirty).map(|(a, _)| *a).collect();
-        self.hw_pack_submit(&dirty);
         let k = self.k;
         // Toutes les images dans un tampon (régions alignées sur 256 octets), puis une seule lecture.
         let mut items: Vec<Resolved> = Vec::new();
         let mut total = 0u64;
-        let mut work: Vec<(u32, u32, u32, u32, u32, u64, u64)> = Vec::new();
+        let mut work: Vec<(u32, u32, u32, u32, u32, u64, u64, u32)> = Vec::new();
         for addr in dirty {
             let (off, width, bpp, (r0, r1)) = {
                 let i = self.images.get_mut(&addr).unwrap();
@@ -1405,7 +1426,7 @@ impl GpuRdp {
             let n = (width * (r1 - r0)) as u64;
             // 32 bits : deux mots par pixel ; 16 bits : deux pixels par mot.
             let bytes = if bpp == 4 { n * 8 } else { n.div_ceil(2) * 4 };
-            work.push((off, width, bpp, r0, r1, total, bytes));
+            work.push((off, width, bpp, r0, r1, total, bytes, addr));
             items.push(Resolved { addr, first: (r0 * width) as usize, n: n as usize, bpp, at: total as usize });
             total += bytes.div_ceil(256) * 256;
         }
@@ -1415,10 +1436,12 @@ impl GpuRdp {
         let iob = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: total, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let mut enc = self.device.create_command_encoder(&Default::default());
         let empty = self.buf(&[], wgpu::BufferUsages::STORAGE);
-        for (off, width, bpp, r0, r1, at, bytes) in work {
+        for (off, width, bpp, r0, r1, at, bytes, addr) in work {
             let n = width * (r1 - r0);
             let (gx, gy, line) = Self::groups(if bpp == 4 { n } else { n.div_ceil(2) });
-            let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, r1 - r0, 0, 0, 0, r0, 0, line, 0, 0, 0]);
+            // Rasteriseur matériel : texture plus récente que l'arène lue directement.
+            let src = self.hw_source(addr);
+            let params = self.params([off, width * k, (bpp == 4) as u32, NONE, k, width, r1 - r0, 0, 0, 0, r0, 0, line, 0, src.as_ref().map_or(0, |s| s.0 as u32), 0]);
             fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
                 wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
             }
@@ -1438,7 +1461,13 @@ impl GpuRdp {
                 ],
             });
             let mut pass = enc.begin_compute_pass(&self.cpd());
-            pass.set_pipeline(&self.resolve);
+            match &src {
+                Some((_, bg1)) => {
+                    pass.set_pipeline(&self.hw.as_ref().unwrap().resolve_tex);
+                    pass.set_bind_group(1, bg1, &[]);
+                }
+                None => pass.set_pipeline(&self.resolve),
+            }
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
@@ -1660,7 +1689,12 @@ impl GpuRdp {
         let t0 = std::time::Instant::now();
         let view = self.view.clone()?;
         let addr = *self.images.iter().filter(|(a, i)| i.bpp == bpp && i.width == fb_w && origin >= **a && origin < **a + i.width * ROWS * i.bpp).max_by_key(|(a, _)| **a)?.0;
-        self.hw_pack_submit(&[addr]);
+        // Rasteriseur matériel : texture de couleur plus récente lue directement (profondeur : repliée).
+        let mut src = self.hw_source(addr);
+        if src.as_ref().is_some_and(|s| s.0) {
+            self.hw_pack_submit(&[addr]);
+            src = None;
+        }
         let img = &self.images[&addr];
         let k = self.k;
         let (ow, oh) = (w * k, h * k);
@@ -1680,7 +1714,13 @@ impl GpuRdp {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&self.cpd());
-            pass.set_pipeline(&self.present);
+            match &src {
+                Some((_, bg1)) => {
+                    pass.set_pipeline(&self.hw.as_ref().unwrap().present_tex);
+                    pass.set_bind_group(1, bg1, &[]);
+                }
+                None => pass.set_pipeline(&self.present),
+            }
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
         }
@@ -1862,7 +1902,8 @@ impl Hw {
         });
         let rpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp matériel"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let ppl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp repli"), bind_group_layouts: &[Some(compute_layout), Some(&tex_layout)], ..Default::default() });
-        let pack = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("repli"), layout: Some(&ppl), module: &module, entry_point: Some("pack"), compilation_options: Default::default(), cache: None });
+        let cpipe = |name: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&ppl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None });
+        let (pack, resolve_tex, present_tex) = (cpipe("pack"), cpipe("resolve_tex"), cpipe("present_tex"));
         // (profondeur jointe, programme, couleur écrite, profondeur écrite)
         let unpack_pipe = |z: bool, entry: &str, color: bool, depth: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1887,7 +1928,7 @@ impl Hw {
         let unpack_c = unpack_pipe(true, "fs_unpack", true, false);
         let unpack_d = unpack_pipe(true, "fs_unpack_d", false, true);
         let dummy = (hw_texture(device, HW_COLOR, 1, 1), hw_texture(device, HW_DEPTH, 1, 1));
-        Hw { module, layout, tex_layout, rpl, pack, unpack, unpack_cz, unpack_c, unpack_d, variants: HashMap::new(), imgs: HashMap::new(), dummy, bg: None }
+        Hw { module, layout, tex_layout, rpl, pack, resolve_tex, present_tex, unpack, unpack_cz, unpack_c, unpack_d, variants: HashMap::new(), imgs: HashMap::new(), dummy, bg: None }
     }
 
     /// Programme de rendu pour ces réglages (avec ou sans profondeur).

@@ -222,3 +222,81 @@ fn pack(@builtin(global_invocation_id) g: vec3<u32>) {
         arena[par(3u) + y * par(1u) + x] = u32(round(d * 65535.0));
     }
 }
+
+// Couleur d'un texel de la texture de couleur, au format de l'image (16 bits : ramenée à 5 bits comme au
+// repli, pour que l'affichage et la RDRAM voient les mêmes couleurs que par l'arène).
+fn tex_word(x: u32, y: u32) -> u32 {
+    let c = vec4<u32>(clamp(vec4<i32>(round(textureLoad(ctex, vec2<u32>(x, y), 0) * 255.0)), vec4<i32>(0), vec4<i32>(255)));
+    if bpp32() {
+        return (c.x << 24u) | (c.y << 16u) | (c.z << 8u) | c.w;
+    }
+    let q = c >> vec4<u32>(3u);
+    return (q.x << 11u) | (q.y << 6u) | (q.z << 1u) | select(0u, 1u, c.w >= 128u);
+}
+
+// Affichage tiré de la texture de couleur (plus récente que l'arène) : mêmes paramètres que `present`.
+@compute @workgroup_size(64)
+fn present_tex(@builtin(global_invocation_id) g: vec3<u32>) {
+    let ow = par(8u);
+    let i = g.x + g.y * par(12u);
+    if i >= ow * par(9u) {
+        return;
+    }
+    let x = i % ow;
+    let y = i / ow;
+    let k = par(4u);
+    let c = tex_word(par(11u) * k + x, par(10u) * k + y);
+    var r = 0u;
+    var gg = 0u;
+    var b = 0u;
+    if bpp32() {
+        r = c >> 24u;
+        gg = (c >> 16u) & 0xFFu;
+        b = (c >> 8u) & 0xFFu;
+    } else {
+        let c5 = from5551(c);
+        r = u32(c5.x);
+        gg = u32(c5.y);
+        b = u32(c5.z);
+    }
+    io[i] = 0xFF000000u | (b << 16u) | (gg << 8u) | r;
+}
+
+// Recopie tirée de la texture de couleur (paramètre 14 = 0) ou de profondeur (1) : mêmes sorties que
+// `resolve` (32 bits : le drapeau vaut toujours 1, la copie native départage).
+@compute @workgroup_size(64)
+fn resolve_tex(@builtin(global_invocation_id) g: vec3<u32>) {
+    let w = par(5u);
+    let i = g.x + g.y * par(12u);
+    let k = par(4u);
+    let depth = par(14u) == 1u;
+    if !bpp32() {
+        let total = w * par(6u);
+        let p0 = 2u * i;
+        if p0 >= total {
+            return;
+        }
+        var pair = 0u;
+        for (var h = 0u; h < 2u; h++) {
+            let p = p0 + h;
+            if p < total {
+                let x = (p % w) * k;
+                let y = (par(10u) + p / w) * k;
+                var v = 0u;
+                if depth {
+                    v = u32(round(textureLoad(dtex, vec2<u32>(x, y), 0) * 65535.0));
+                } else {
+                    v = tex_word(x, y);
+                }
+                pair |= (v & 0xFFFFu) << (16u * h);
+            }
+        }
+        io[i] = pair;
+        return;
+    }
+    if i >= w * par(6u) {
+        return;
+    }
+    io[2u * i] = tex_word((i % w) * k, (par(10u) + i / w) * k);
+    io[2u * i + 1u] = 1u;
+}
