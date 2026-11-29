@@ -172,6 +172,17 @@ fn fs_unpack_z(@builtin(position) pos: vec4<f32>) -> UOut {
     return o;
 }
 
+// Profondeur seule (la couleur n'est pas écrite : masque vide).
+@fragment
+fn fs_unpack_d(@builtin(position) pos: vec4<f32>) -> UOut {
+    let x = u32(pos.x) + par(9u);
+    let y = u32(pos.y) + par(10u);
+    var o: UOut;
+    o.c = vec4<f32>(0.0);
+    o.d = f32(arena[par(3u) + y * par(1u) + x] & 0xFFFFu) / 65535.0;
+    return o;
+}
+
 @fragment
 fn fs_unpack(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return unpack_color(u32(pos.x) + par(9u), u32(pos.y) + par(10u));
@@ -186,24 +197,28 @@ fn pack(@builtin(global_invocation_id) g: vec3<u32>) {
     if g.x >= par(11u) || g.y >= par(13u) {
         return;
     }
+    // Zone (origine 9 et 10) de la texture de l'image, aux mêmes coordonnées dans l'arène ; couleur si le
+    // paramètre 0 la désigne, profondeur si le paramètre 3.
     let x = par(9u) + g.x;
     let y = par(10u) + g.y;
-    let c = vec4<i32>(round(textureLoad(ctex, g.xy, 0) * 255.0));
-    let ci = par(0u) + y * par(1u) + x;
-    if bpp32() {
-        let q = vec4<u32>(clamp(c, vec4<i32>(0), vec4<i32>(255)));
-        let v = (q.x << 24u) | (q.y << 16u) | (q.z << 8u) | q.w;
-        if v != arena[ci] {
-            arena[ci] = v;
-            mark(ci);
+    if par(0u) != NONE {
+        let c = vec4<i32>(round(textureLoad(ctex, vec2<u32>(x, y), 0) * 255.0));
+        let ci = par(0u) + y * par(1u) + x;
+        if bpp32() {
+            let q = vec4<u32>(clamp(c, vec4<i32>(0), vec4<i32>(255)));
+            let v = (q.x << 24u) | (q.y << 16u) | (q.z << 8u) | q.w;
+            if v != arena[ci] {
+                arena[ci] = v;
+                mark(ci);
+            }
+        } else {
+            // Bit d'alpha gardé tel quel (pixels non dessinés : valeur d'origine exacte).
+            let q = vec4<u32>(clamp(c, vec4<i32>(0), vec4<i32>(255))) >> vec4<u32>(3u);
+            arena[ci] = (q.x << 11u) | (q.y << 6u) | (q.z << 1u) | select(0u, 1u, c.w >= 128);
         }
-    } else {
-        // Bit d'alpha gardé tel quel (pixels non dessinés : valeur d'origine exacte).
-        let q = vec4<u32>(clamp(c, vec4<i32>(0), vec4<i32>(255))) >> vec4<u32>(3u);
-        arena[ci] = (q.x << 11u) | (q.y << 6u) | (q.z << 1u) | select(0u, 1u, c.w >= 128);
     }
     if par(3u) != NONE {
-        let d = textureLoad(dtex, g.xy, 0);
+        let d = textureLoad(dtex, vec2<u32>(x, y), 0);
         arena[par(3u) + y * par(1u) + x] = u32(round(d * 65535.0));
     }
 }
