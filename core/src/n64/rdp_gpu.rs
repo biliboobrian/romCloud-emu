@@ -94,6 +94,12 @@ struct Hw {
     unpack_cz: wgpu::RenderPipeline,
     unpack_c: wgpu::RenderPipeline,
     unpack_d: wgpu::RenderPipeline,
+    /// Remplissage écrit dans la texture de profondeur (effacement de la profondeur dessiné en couleur).
+    fill_z: wgpu::RenderPipeline,
+    unpack_dz: wgpu::RenderPipeline,
+    /// Pixels changés par le processeur reportés dans les textures de couleur et de profondeur.
+    upload_c: wgpu::RenderPipeline,
+    upload_z: wgpu::RenderPipeline,
     variants: HashMap<([u32; 22], bool), wgpu::RenderPipeline>,
     /// Textures de chaque image (par adresse) : elles font foi tant qu'elles ont des zones pas repliées.
     imgs: HashMap<u32, HwImg>,
@@ -277,8 +283,9 @@ impl GpuRdp {
         // téléphone la première fois.
         let cache_ok = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let time_ok = std::env::var_os("N64_GPU_TIME").is_some() && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        // Rasteriseur matériel (essai : N64_HWRAST=1) s'il a ce qu'il faut.
-        let hw_ok = std::env::var_os("N64_HWRAST").is_some() && adapter.features().contains(HW_FEATURES);
+        // Rasteriseur matériel si le processeur graphique a ce qu'il faut (deux sources de mélange, distances
+        // de découpe, profondeur bornée) ; sinon (ou N64_HWRAST=0) le dessin par nuanceur de calcul.
+        let hw_ok = std::env::var("N64_HWRAST").map_or(true, |v| v != "0") && adapter.features().contains(HW_FEATURES);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("rdp"),
             required_limits: limits.clone(),
@@ -725,12 +732,6 @@ impl GpuRdp {
         self.st_cmp.0 += 1;
         self.st_cmp.1 += changed.len() as u64;
         let (Some(&r0), Some(&r1)) = (changed.first(), changed.last()) else { return };
-        // Rasteriseur matériel : zones dessinées repliées d'abord (l'arène doit être à jour), textures à
-        // redéplier ensuite (l'arène va changer).
-        if self.hw.is_some() {
-            self.hw_pack_submit(&[addr]);
-            self.hw_invalidate(addr);
-        }
         let img = self.images.get_mut(&addr).unwrap();
         let nrows = (r1 - r0 + 1) as u32;
         let mut io: Vec<u32> = vec![0; (width * nrows * 2) as usize];
@@ -767,6 +768,49 @@ impl GpuRdp {
             pass.set_pipeline(&self.upload);
             pass.set_bind_group(0, &bg, &[0]);
             pass.dispatch_workgroups(gx, gy, 1);
+        }
+        // Rasteriseur matériel : les mêmes pixels reportés dans les textures à jour de l'image (elles restent
+        // à jour : ni repli ni dépliage).
+        if let Some(e) = self.hw.as_ref().and_then(|h| h.imgs.get(&addr)).filter(|e| e.off == off) {
+            let hw = self.hw.as_ref().unwrap();
+            fn ent(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+                wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+            }
+            let rbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &hw.layout,
+                entries: &[
+                    ent(0, &empty),
+                    ent(1, &empty),
+                    ent(2, &empty),
+                    ent(4, &self.arena),
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &params, offset: 0, size: wgpu::BufferSize::new(64) }) },
+                    ent(7, &iob),
+                    ent(8, &self.hires),
+                ],
+            });
+            let (iw, ih) = (e.w, e.h);
+            let (y0, y1) = ((r0 as u32 * k).min(ih), ((r1 as u32 + 1) * k).min(ih));
+            for (view, depth) in [(e.color.as_ref().filter(|_| e.c.valid), false), (e.depth.as_ref().filter(|_| e.z.valid), true)] {
+                let Some(view) = view else { continue };
+                if y1 <= y0 {
+                    continue;
+                }
+                let ca = [Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })];
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("report dans la texture"),
+                    color_attachments: if depth { &[] } else { &ca },
+                    depth_stencil_attachment: depth.then(|| wgpu::RenderPassDepthStencilAttachment { view, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(if depth { &hw.upload_z } else { &hw.upload_c });
+                pass.set_bind_group(0, &rbg, &[0]);
+                pass.set_viewport(0.0, 0.0, iw as f32, ih as f32, 0.0, 1.0);
+                pass.set_scissor_rect(0, y0, iw, y1 - y0);
+                pass.draw(0..3, 0..1);
+            }
         }
         if self.tq.is_some() {
             self.tq_end(&mut enc);
@@ -1176,14 +1220,6 @@ impl GpuRdp {
         Some((depth, bg))
     }
 
-    /// Image changée dans l'arène (report des écritures du processeur) : ses textures seront dépliées.
-    fn hw_invalidate(&mut self, addr: u32) {
-        if let Some(e) = self.hw.as_mut().and_then(|h| h.imgs.get_mut(&addr)) {
-            e.c = Rep::default();
-            e.z = Rep::default();
-        }
-    }
-
     /// Segment dessiné par le rasteriseur matériel dans les textures de l'image (et de la profondeur),
     /// dépliées de l'arène seulement si elles ne sont pas à jour ; repli dans l'arène remis à plus tard.
     fn flush_hw(&mut self, caddr: u32, za: Option<u32>, coff: u32, width: u32, bpp: u32, zoff: u32, runs: &[(usize, usize, [u32; 22])]) {
@@ -1210,6 +1246,13 @@ impl GpuRdp {
         }
         let (rw, rh) = (rx1 - rx0, ry1 - ry0);
         let has_z = za.is_some() && zoff != NONE;
+        // Remplissages seuls sur une image déjà employée comme profondeur : écrits dans sa texture de
+        // profondeur (sinon chaque effacement faisait replier la profondeur et déplier la couleur, et l'inverse).
+        let fill_only = bpp == 2 && !has_z && runs.iter().all(|r| r.2[20] == 2 && (r.2[17] >> 20) & 3 == 3);
+        if fill_only && self.hw.as_ref().unwrap().imgs.get(&caddr).is_some_and(|e| e.depth.is_some()) {
+            self.hw_fill_z(caddr, coff, width, bpp, runs, (rx0, ry0, rx1, ry1));
+            return;
+        }
         // L'autre texture de chaque image (même mémoire) repliée d'abord si elle a des zones dessinées.
         self.hw_pack_submit_one(caddr, true);
         if let Some(za) = za.filter(|_| has_z) {
@@ -1221,7 +1264,7 @@ impl GpuRdp {
         }
         let device = self.device.clone();
         let mut v = [0u32; 64];
-        v[..16].copy_from_slice(&[coff, iw, (bpp == 4) as u32, zoff, k, width, ROWS, iw, ih, 0, 0, iw, 0, ih, std::env::var_os("N64_HW_FLAT").is_some() as u32, 0]);
+        v[..16].copy_from_slice(&[coff, iw, (bpp == 4) as u32, zoff, k, width, ROWS, iw, ih, 0, 0, iw, 0, ih, 0, 0]);
         let prims = std::mem::take(&mut self.prims);
         let states = std::mem::take(&mut self.states);
         let tmems = std::mem::take(&mut self.tmems);
@@ -1235,26 +1278,7 @@ impl GpuRdp {
         self.states = states;
         self.tmems = tmems;
         if grown || self.pool_bg.is_none() || self.hw.as_ref().unwrap().bg.is_none() {
-            let b = |i: usize| self.pool[i].as_ref().unwrap().0.clone();
-            let (pb, sb, tb, bb, parb) = (b(0), b(1), b(2), b(3), b(4));
-            let iob = self.buf(&[], wgpu::BufferUsages::STORAGE);
-            self.pool_bg = Some(self.bind([&pb, &sb, &tb, &bb, &iob], &parb, &iob));
-            fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
-                wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
-            }
-            let rbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: None,
-                layout: &self.hw.as_ref().unwrap().layout,
-                entries: &[
-                    e(0, &pb),
-                    e(1, &sb),
-                    e(2, &tb),
-                    e(4, &self.arena),
-                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &parb, offset: 0, size: wgpu::BufferSize::new(64) }) },
-                    e(8, &self.hires),
-                ],
-            });
-            self.hw.as_mut().unwrap().bg = Some(rbg);
+            self.hw_bind_groups();
         }
         let tc = std::time::Instant::now();
         let pcache = self.pcache.clone();
@@ -1312,9 +1336,6 @@ impl GpuRdp {
             }
             pass.set_scissor_rect(rx0, ry0, rw, rh);
             for (i, (a, b, _)) in runs.iter().enumerate() {
-                if std::env::var_os("N64_HW_NODRAW").is_some() {
-                    break;
-                }
                 pass.set_pipeline(&pipes[i]);
                 pass.draw(0..12, *a as u32..*b as u32);
             }
@@ -1335,13 +1356,98 @@ impl GpuRdp {
         }
     }
 
+    /// Segment de remplissages écrit dans la texture de profondeur de l'image (voir `flush_hw`).
+    fn hw_fill_z(&mut self, addr: u32, off: u32, width: u32, bpp: u32, runs: &[(usize, usize, [u32; 22])], region: (u32, u32, u32, u32)) {
+        let k = self.k;
+        let (iw, ih) = (width * k, ROWS * k);
+        // Couleur dessinée et pas repliée : repliée d'abord (la profondeur sera alors dépliée).
+        self.hw_pack_submit_one(addr, false);
+        self.hw_img(addr, true);
+        let mut v = [0u32; 64];
+        v[..16].copy_from_slice(&[off, iw, (bpp == 4) as u32, off, k, width, ROWS, iw, ih, 0, 0, iw, 0, ih, 0, 0]);
+        let prims = std::mem::take(&mut self.prims);
+        let states = std::mem::take(&mut self.states);
+        let tmems = std::mem::take(&mut self.tmems);
+        let mut grown = false;
+        grown |= self.pool_write(0, &prims, wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(1, &states, wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(2, &tmems, wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(3, &[], wgpu::BufferUsages::STORAGE);
+        grown |= self.pool_write(4, &v, wgpu::BufferUsages::UNIFORM);
+        self.prims = prims;
+        self.states = states;
+        self.tmems = tmems;
+        if grown || self.pool_bg.is_none() || self.hw.as_ref().unwrap().bg.is_none() {
+            self.hw_bind_groups();
+        }
+        let hw = self.hw.as_ref().unwrap();
+        let e = &hw.imgs[&addr];
+        let dview = e.depth.clone().unwrap();
+        let z_need = !e.z.valid;
+        let (rx0, ry0, rx1, ry1) = region;
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("remplissage de la profondeur"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &dview, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, hw.bg.as_ref().unwrap(), &[0]);
+            pass.set_viewport(0.0, 0.0, iw as f32, ih as f32, 0.0, 1.0);
+            // Profondeur pas à jour (couleur repliée ci-dessus) : toute l'image dépliée d'abord.
+            if z_need {
+                pass.set_pipeline(&hw.unpack_dz);
+                pass.draw(0..3, 0..1);
+            }
+            pass.set_pipeline(&hw.fill_z);
+            pass.set_scissor_rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+            for (a, b, _) in runs {
+                pass.draw(0..12, *a as u32..*b as u32);
+            }
+        }
+        self.submit(enc.finish());
+        let hw = self.hw.as_mut().unwrap();
+        let e = hw.imgs.get_mut(&addr).unwrap();
+        e.z.valid = true;
+        e.z.dirty = Some(e.z.dirty.map_or(region, |d| (d.0.min(rx0), d.1.min(ry0), d.2.max(rx1), d.3.max(ry1))));
+    }
+
+    /// Groupes de liaison des tampons gardés (calcul et rendu), refaits quand un tampon a grandi.
+    fn hw_bind_groups(&mut self) {
+        let b = |i: usize| self.pool[i].as_ref().unwrap().0.clone();
+        let (pb, sb, tb, bb, parb) = (b(0), b(1), b(2), b(3), b(4));
+        let iob = self.buf(&[], wgpu::BufferUsages::STORAGE);
+        let iob2 = self.buf(&[], wgpu::BufferUsages::STORAGE);
+        self.pool_bg = Some(self.bind([&pb, &sb, &tb, &bb, &iob], &parb, &iob));
+        fn e(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+            wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
+        }
+        let rbg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.hw.as_ref().unwrap().layout,
+            entries: &[
+                e(0, &pb),
+                e(1, &sb),
+                e(2, &tb),
+                e(4, &self.arena),
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &parb, offset: 0, size: wgpu::BufferSize::new(64) }) },
+                e(7, &iob2),
+                e(8, &self.hires),
+            ],
+        });
+        self.hw.as_mut().unwrap().bg = Some(rbg);
+        }
+
     /// Repli d'une seule texture (couleur, ou profondeur si `depth`) de l'image, envoyé tout de suite.
     fn hw_pack_submit_one(&mut self, addr: u32, depth: bool) {
-        let mut enc: Option<wgpu::CommandEncoder> = None;
-        self.hw_pack(&mut enc, addr, depth);
-        if let Some(enc) = enc {
-            self.submit(enc.finish());
-        }
+    let mut enc: Option<wgpu::CommandEncoder> = None;
+    self.hw_pack(&mut enc, addr, depth);
+    if let Some(enc) = enc {
+        self.submit(enc.finish());
+    }
     }
 
     /// Lecture d'un tampon du processeur graphique (attend la fin du travail en cours).
@@ -1888,7 +1994,7 @@ impl Hw {
         let rw = wgpu::BufferBindingType::Storage { read_only: false };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("rdp matériel"),
-            entries: &[buf(0, vf, ro), buf(1, vf, ro), buf(2, vf, ro), buf(4, wgpu::ShaderStages::FRAGMENT, rw), buf(6, vf, wgpu::BufferBindingType::Uniform), buf(8, wgpu::ShaderStages::FRAGMENT, ro)],
+            entries: &[buf(0, vf, ro), buf(1, vf, ro), buf(2, vf, ro), buf(4, wgpu::ShaderStages::FRAGMENT, rw), buf(6, vf, wgpu::BufferBindingType::Uniform), buf(7, wgpu::ShaderStages::FRAGMENT, rw), buf(8, wgpu::ShaderStages::FRAGMENT, ro)],
         });
         let tex = |binding: u32, sample_type: wgpu::TextureSampleType| wgpu::BindGroupLayoutEntry {
             binding,
@@ -1928,7 +2034,48 @@ impl Hw {
         let unpack_c = unpack_pipe(true, "fs_unpack", true, false);
         let unpack_d = unpack_pipe(true, "fs_unpack_d", false, true);
         let dummy = (hw_texture(device, HW_COLOR, 1, 1), hw_texture(device, HW_DEPTH, 1, 1));
-        Hw { module, layout, tex_layout, rpl, pack, resolve_tex, present_tex, unpack, unpack_cz, unpack_c, unpack_d, variants: HashMap::new(), imgs: HashMap::new(), dummy, bg: None }
+        let unpack_dz = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dépliage de la profondeur"),
+            layout: Some(&rpl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_unpack_dz"), compilation_options: Default::default(), targets: &[] }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let simple = |entry: &str, color: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&rpl),
+                vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: if color { &[Some(wgpu::ColorTargetState { format: HW_COLOR, blend: None, write_mask: wgpu::ColorWrites::ALL })] } else { &[] },
+                }),
+                primitive: Default::default(),
+                depth_stencil: (!color).then(|| wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let (upload_c, upload_z) = (simple("fs_upload", true), simple("fs_upload_z", false));
+        let fill_z = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("remplissage de la profondeur"),
+            layout: Some(&rpl),
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_prim"), compilation_options: wgpu::PipelineCompilationOptions { constants: &[("HW", 1.0)], ..Default::default() }, buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_fill_z"), compilation_options: wgpu::PipelineCompilationOptions { constants: &[("HW", 1.0)], ..Default::default() }, targets: &[] }),
+            primitive: wgpu::PrimitiveState { front_face: wgpu::FrontFace::Cw, cull_mode: Some(wgpu::Face::Back), unclipped_depth: true, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Hw { module, layout, tex_layout, rpl, pack, resolve_tex, present_tex, unpack, unpack_cz, unpack_c, unpack_d, fill_z, unpack_dz, upload_c, upload_z, variants: HashMap::new(), imgs: HashMap::new(), dummy, bg: None }
     }
 
     /// Programme de rendu pour ces réglages (avec ou sans profondeur).

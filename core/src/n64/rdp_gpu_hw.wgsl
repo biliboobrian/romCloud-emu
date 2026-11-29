@@ -110,12 +110,6 @@ struct FOut {
 @fragment
 fn fs_prim(@builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) p: u32, @location(1) @interpolate(linear) shade: vec4<f32>, @location(2) @interpolate(linear) stw: vec4<f32>) -> FOut {
     hw_attr = array<f32, 7>(shade.x, shade.y, shade.z, shade.w, stw.x, stw.y, stw.z);
-    if par(14u) != 0u {
-        var t: FOut;
-        t.c = vec4<f32>(f32(p & 255u) / 255.0, 0.5, 0.5, 1.0);
-        t.w = vec4<f32>(1.0);
-        return t;
-    }
     hw_ok = false;
     hw_w = 1.0;
     prim(p, i32(pos.x) + i32(par(9u)), i32(pos.y) + i32(par(10u)), i32(par(4u)));
@@ -299,4 +293,59 @@ fn resolve_tex(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     io[2u * i] = tex_word((i % w) * k, (par(10u) + i / w) * k);
     io[2u * i + 1u] = 1u;
+}
+
+// Remplissage d'une image qui sert de profondeur (effacement par un rectangle de remplissage) : écrit dans
+// la texture de profondeur (valeur brute de 16 bits, comme dans l'arène), sans passer par la couleur.
+@fragment
+fn fs_fill_z(@builtin(position) pos: vec4<f32>, @location(0) @interpolate(flat) p: u32) -> @builtin(frag_depth) f32 {
+    let fc = su(pu(p, 2u), 36u);
+    let x = i32(pos.x) + i32(par(9u));
+    let v = select(fc & 0xFFFFu, fc >> 16u, ((x / i32(par(4u))) & 1) == 0);
+    return f32(v) / 65535.0;
+}
+
+// Profondeur seule dépliée, sans couleur jointe.
+@fragment
+fn fs_unpack_dz(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let x = u32(pos.x) + par(9u);
+    let y = u32(pos.y) + par(10u);
+    return f32(arena[par(3u) + y * par(1u) + x] & 0xFFFFu) / 65535.0;
+}
+
+// Pixels changés par le processeur (mêmes données que `upload` : valeur et drapeau par pixel natif, lignes
+// à partir du paramètre 10) reportés aussi dans les textures à jour de l'image (sans repli ni dépliage).
+fn upload_px(pos: vec4<f32>) -> vec2<u32> {
+    let k = par(4u);
+    let nx = u32(pos.x) / k;
+    let ny = u32(pos.y) / k;
+    if ny < par(10u) || ny - par(10u) >= par(6u) || nx >= par(5u) {
+        return vec2<u32>(0u);
+    }
+    let i = (ny - par(10u)) * par(5u) + nx;
+    return vec2<u32>(io[2u * i], io[2u * i + 1u]);
+}
+
+@fragment
+fn fs_upload(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let u = upload_px(pos);
+    if u.y == 0u {
+        discard;
+    }
+    var c: vec4<i32>;
+    if bpp32() {
+        c = vec4<i32>(i32(u.x >> 24u), i32((u.x >> 16u) & 0xFFu), i32((u.x >> 8u) & 0xFFu), i32(u.x & 0xFFu));
+    } else {
+        c = from5551(u.x & 0xFFFFu);
+    }
+    return vec4<f32>(c) / 255.0;
+}
+
+@fragment
+fn fs_upload_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
+    let u = upload_px(pos);
+    if u.y == 0u {
+        discard;
+    }
+    return f32(u.x & 0xFFFFu) / 65535.0;
 }
