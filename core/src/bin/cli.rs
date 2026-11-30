@@ -87,7 +87,7 @@ fn main() {
     inputs.sort();
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
-        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
+        run_generic(&system, rom_path, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
         return;
     }
     if let Some(dir) = &cache {
@@ -140,11 +140,13 @@ fn main() {
 }
 
 /// Autres systèmes : par l'interface commune des machines.
-fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, view: bool) {
+fn run_generic(system: &str, path: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, view: bool) {
     if let Some(d) = dir {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    // Arcade : les archives du système (neogeo.zip) sont cherchées autour du jeu.
+    let opened = if system == "arcade" { romcloud_emu::arcade::open_path(std::path::Path::new(path), dir) } else { romcloud_emu::system::open(system, rom, dir, true) };
+    let mut m = opened.expect("jeu");
     m.set_verify(verify);
     m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     m.set_internal_scale(scale);
