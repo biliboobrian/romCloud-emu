@@ -1,7 +1,9 @@
 //! Processeur Motorola 68000 de la Mega Drive : registres, routines partagées avec le recompilateur
 //! (décalages, BCD, division, exceptions) et interpréteur de référence, qui ne sert qu'aux essais : le
 //! recompilateur (recomp.rs) est comparé à lui bloc par bloc. Durées approchées : 4 cycles par accès mémoire de 16 bits, plus le temps
-//! interne des instructions longues (multiplications, divisions, décalages).
+//! interne des instructions longues (multiplications, divisions, décalages) ; en mode `exact` (arcade),
+//! durées et exceptions du manuel (m68k_info.rs).
+use super::m68k_info as info;
 
 pub trait Bus68k {
     fn read8(&mut self, a: u32) -> u8;
@@ -31,6 +33,29 @@ pub struct M68k {
     pub cycles: u32,
     /// Fonctions du runtime appelées par le code recompilé.
     pub helpers: [usize; 16],
+    /// Bornes d'arcade : durées du manuel, erreurs d'adresse, privilèges, trace, instructions invalides.
+    /// (Mega Drive : faux, durées approchées, adresses impaires tolérées.)
+    pub exact: bool,
+    /// Accès directs du code recompilé : tables de 4096 pages de 4 Ko (adresse de l'hôte, 0 : runtime).
+    pub read_map: usize,
+    pub write_map: usize,
+    fault: Option<Box<Fault>>,
+    program: bool,
+    /// Double faute : arrêt définitif.
+    pub halted: bool,
+}
+
+/// Accès à une adresse impaire : registres à ce moment (la suite de l'instruction est sans effet).
+#[derive(Clone)]
+struct Fault {
+    addr: u32,
+    read: bool,
+    program: bool,
+    d: [u32; 8],
+    a: [u32; 8],
+    other_sp: u32,
+    sr: u16,
+    pc: u32,
 }
 
 pub mod offsets {
@@ -42,6 +67,9 @@ pub mod offsets {
     pub const PC: i32 = offset_of!(M68k, pc) as i32;
     pub const SR: i32 = offset_of!(M68k, sr) as i32;
     pub const HELPERS: i32 = offset_of!(M68k, helpers) as i32;
+    pub const CYCLES: i32 = offset_of!(M68k, cycles) as i32;
+    pub const READ_MAP: i32 = offset_of!(M68k, read_map) as i32;
+    pub const WRITE_MAP: i32 = offset_of!(M68k, write_map) as i32;
 }
 
 /// Décalage ou rotation `kind` (0 ASx, 1 LSx, 2 ROXx, 3 ROx) de `count` positions : valeur et SR.
@@ -116,35 +144,27 @@ pub fn shift_op(kind: u16, left: bool, size: u32, count: u32, v: u32, sr: u16) -
 
 /// ABCD (`add`) ou SBCD / NBCD : résultat et SR.
 pub fn bcd_op(add: bool, d: u32, s: u32, sr: u16) -> (u32, u16) {
-    let x = (sr & X != 0) as i32;
-    let (r, c) = if add {
-        let mut lo = (d & 0xF) as i32 + (s & 0xF) as i32 + x;
-        let mut hi = (d >> 4) as i32 + (s >> 4) as i32;
-        if lo > 9 {
-            lo -= 10;
-            hi += 1;
-        }
-        let c = hi > 9;
-        if c {
-            hi -= 10;
-        }
-        ((((hi << 4) | lo) & 0xFF) as u32, c)
+    let x = (sr & X != 0) as u32;
+    // Chiffres invalides et V compris, comme le circuit.
+    let (r, c, v) = if add {
+        let t = s + d + x;
+        let bc = ((s & d) | (!t & (s | d))) & 0x88;
+        let dc = (((t + 0x66) ^ t) & 0x110) >> 1;
+        let corr = (bc | dc) - ((bc | dc) >> 2);
+        let r = t.wrapping_add(corr);
+        (r & 0xFF, (bc | (t & !r)) & 0x80 != 0, !t & r & 0x80 != 0)
     } else {
-        let mut lo = (d & 0xF) as i32 - (s & 0xF) as i32 - x;
-        let mut hi = (d >> 4) as i32 - (s >> 4) as i32;
-        if lo < 0 {
-            lo += 10;
-            hi -= 1;
-        }
-        let c = hi < 0;
-        if c {
-            hi += 10;
-        }
-        ((((hi << 4) | lo) & 0xFF) as u32, c)
+        let t = d.wrapping_sub(s).wrapping_sub(x);
+        let bc = ((!d & s) | (t & (!d | s))) & 0x88;
+        let r = t.wrapping_sub(bc - (bc >> 2));
+        (r & 0xFF, (bc | (!t & r)) & 0x80 != 0, t & !r & 0x80 != 0)
     };
-    let mut sr = sr & !(C | X | N);
+    let mut sr = sr & !(C | X | N | V);
     if c {
         sr |= C | X;
+    }
+    if v {
+        sr |= V;
     }
     if r != 0 {
         sr &= !Z;
@@ -160,6 +180,10 @@ enum Ea {
     D(usize),
     A(usize),
     Mem(u32),
+    /// Long prédécrémenté : le mot faible passe d'abord (mode exact).
+    Dec(u32),
+    /// Long postincrémenté : registre avancé après l'accès (mode exact).
+    Inc(u32, usize),
     Imm(u32),
 }
 
@@ -194,6 +218,63 @@ impl M68k {
         self.a[7] = ((bus.read16(0) as u32) << 16) | bus.read16(2) as u32;
         self.pc = ((bus.read16(4) as u32) << 16) | bus.read16(6) as u32;
         self.stopped = false;
+    }
+
+    /// Cycles approchés (sans effet en mode exact : durées de `info::cycles` et `ex`).
+    #[inline]
+    fn cy(&mut self, n: u32) {
+        if !self.exact {
+            self.cycles += n;
+        }
+    }
+    /// Cycles variables du mode exact.
+    #[inline]
+    fn ex(&mut self, n: u32) {
+        if self.exact {
+            self.cycles = self.cycles.wrapping_add(n);
+        }
+    }
+    /// Mode exact : note un accès impair ; vrai si l'accès ne doit pas avoir lieu.
+    fn bad(&mut self, a: u32, odd: bool, read: bool) -> bool {
+        if !self.exact {
+            return false;
+        }
+        if self.fault.is_none() && odd && a & 1 != 0 {
+            let (d, r, other_sp, sr, pc) = (self.d, self.a, self.other_sp, self.sr, self.pc);
+            self.fault = Some(Box::new(Fault { addr: a, read, program: self.program, d, a: r, other_sp, sr, pc }));
+        }
+        self.fault.is_some()
+    }
+    fn r8<B: Bus68k>(&mut self, bus: &mut B, a: u32) -> u8 {
+        if self.bad(a, false, true) {
+            return 0;
+        }
+        bus.read8(a)
+    }
+    fn r16<B: Bus68k>(&mut self, bus: &mut B, a: u32) -> u16 {
+        if self.bad(a, true, true) {
+            return 0;
+        }
+        bus.read16(a)
+    }
+    fn w8<B: Bus68k>(&mut self, bus: &mut B, a: u32, v: u8) {
+        if !self.bad(a, false, false) {
+            bus.write8(a, v)
+        }
+    }
+    fn w16<B: Bus68k>(&mut self, bus: &mut B, a: u32, v: u16) {
+        if !self.bad(a, true, false) {
+            bus.write16(a, v)
+        }
+    }
+    /// PC écrit par un saut : une cible impaire est une erreur d'adresse (lecture du programme).
+    fn jump(&mut self, to: u32) {
+        if self.exact && to & 1 != 0 {
+            let p = std::mem::replace(&mut self.program, true);
+            self.bad(to, true, true);
+            self.program = p;
+        }
+        self.pc = to;
     }
 
     #[inline]
@@ -249,11 +330,38 @@ impl M68k {
         if level <= mask && level != 7 {
             return false;
         }
+        if self.halted {
+            return false;
+        }
         self.stopped = false;
         self.exception(bus, 24 + level as u32);
         self.sr = (self.sr & !0x0700) | ((level as u16) << 8);
-        self.cycles += 44;
+        self.cy(44);
+        self.ex(10);
+        self.finish_fault(bus, 0);
         true
+    }
+
+    /// Erreur d'adresse : exception 3 et sa pile de 14 octets.
+    pub(crate) fn address_error<B: Bus68k>(&mut self, bus: &mut B, addr: u32, read: bool, program: bool, ir: u16) {
+        let old = self.sr;
+        self.set_sr((self.sr | S) & !0x8000);
+        if self.a[7] & 1 != 0 {
+            // Double faute : le processeur s'arrête.
+            self.halted = true;
+            self.stopped = true;
+            self.cycles += 50;
+            return;
+        }
+        let fc = if program { 2 } else { 1 } + if old & S != 0 { 4 } else { 0 };
+        let pc = self.pc;
+        self.push32(bus, pc);
+        self.push16(bus, old);
+        self.push16(bus, ir);
+        self.push32(bus, addr);
+        self.push16(bus, (ir & 0xFFE0) | (read as u16) << 4 | fc);
+        self.pc = ((self.r16(bus, 12) as u32) << 16) | self.r16(bus, 14) as u32;
+        self.cycles += 50;
     }
 
     pub(crate) fn exception<B: Bus68k>(&mut self, bus: &mut B, vector: u32) {
@@ -261,35 +369,89 @@ impl M68k {
         self.set_sr((self.sr | S) & !0x8000);
         self.push32(bus, self.pc);
         self.push16(bus, old);
-        self.pc = ((bus.read16(vector * 4) as u32) << 16) | bus.read16(vector * 4 + 2) as u32;
+        let pc = ((self.r16(bus, vector * 4) as u32) << 16) | self.r16(bus, vector * 4 + 2) as u32;
+        self.jump(pc);
         self.cycles += 34;
+    }
+
+    // --- Runtime du code recompilé (mode exact) ---
+
+    /// Exception ; rend ses cycles (une pile ou un vecteur impairs donnent une erreur d'adresse).
+    pub fn raise<B: Bus68k>(&mut self, bus: &mut B, vector: u32) -> u32 {
+        self.cycles = 0;
+        self.program = false;
+        self.fault = None;
+        self.exception(bus, vector);
+        self.finish_fault(bus, 0);
+        self.cycles
+    }
+    fn finish_fault<B: Bus68k>(&mut self, bus: &mut B, ir: u16) -> bool {
+        match self.fault.take() {
+            Some(f) => {
+                (self.d, self.a, self.other_sp, self.sr, self.pc) = (f.d, f.a, f.other_sp, f.sr, f.pc);
+                self.cycles = 0;
+                self.address_error(bus, f.addr, f.read, f.program, ir);
+                true
+            }
+            None => false,
+        }
+    }
+    pub fn raise_address<B: Bus68k>(&mut self, bus: &mut B, addr: u32, info: u32) -> u32 {
+        self.cycles = 0;
+        self.fault = None;
+        self.address_error(bus, addr, info & 0x1_0000 != 0, info & 0x2_0000 != 0, info as u16);
+        self.cycles
+    }
+    /// RTE ; rend 0, ou les cycles d'une erreur d'adresse.
+    pub fn rte<B: Bus68k>(&mut self, bus: &mut B) -> u32 {
+        self.program = false;
+        self.fault = None;
+        let sr = self.pop16(bus);
+        let pc = self.pop32(bus);
+        if self.fault.is_none() {
+            self.set_sr(sr);
+        }
+        self.jump(pc);
+        if self.finish_fault(bus, 0x4E73) {
+            self.cycles
+        } else {
+            0
+        }
+    }
+    /// Division ; cycles | exception << 16.
+    pub fn divide_rt<B: Bus68k>(&mut self, bus: &mut B, info: u32, s: u32) -> u32 {
+        self.cycles = 0;
+        self.fault = None;
+        let exc = self.divide(bus, (info & 7) as usize, info & 0x100 != 0, s);
+        self.finish_fault(bus, 0);
+        self.cycles | (exc as u32) << 16
     }
 
     fn push16<B: Bus68k>(&mut self, bus: &mut B, v: u16) {
         self.a[7] = self.a[7].wrapping_sub(2);
-        bus.write16(self.a[7], v);
+        self.w16(bus, self.a[7], v);
     }
     fn push32<B: Bus68k>(&mut self, bus: &mut B, v: u32) {
         self.a[7] = self.a[7].wrapping_sub(4);
-        bus.write16(self.a[7], (v >> 16) as u16);
-        bus.write16(self.a[7].wrapping_add(2), v as u16);
+        self.w16(bus, self.a[7], (v >> 16) as u16);
+        self.w16(bus, self.a[7].wrapping_add(2), v as u16);
     }
     pub(crate) fn pop16<B: Bus68k>(&mut self, bus: &mut B) -> u16 {
-        let v = bus.read16(self.a[7]);
+        let v = self.r16(bus, self.a[7]);
         self.a[7] = self.a[7].wrapping_add(2);
         v
     }
     pub(crate) fn pop32<B: Bus68k>(&mut self, bus: &mut B) -> u32 {
-        let hi = bus.read16(self.a[7]) as u32;
-        let lo = bus.read16(self.a[7].wrapping_add(2)) as u32;
+        let hi = self.r16(bus, self.a[7]) as u32;
+        let lo = self.r16(bus, self.a[7].wrapping_add(2)) as u32;
         self.a[7] = self.a[7].wrapping_add(4);
         (hi << 16) | lo
     }
 
     fn fetch16<B: Bus68k>(&mut self, bus: &mut B) -> u16 {
-        let v = bus.read16(self.pc);
+        let v = self.r16(bus, self.pc);
         self.pc = self.pc.wrapping_add(2);
-        self.cycles += 4;
+        self.cy(4);
         v
     }
     fn fetch32<B: Bus68k>(&mut self, bus: &mut B) -> u32 {
@@ -305,19 +467,23 @@ impl M68k {
         if ext & 0x0800 == 0 {
             x = x as u16 as i16 as i32 as u32;
         }
-        self.cycles += 2;
+        self.cy(2);
         base.wrapping_add(x).wrapping_add(ext as u8 as i8 as i32 as u32)
     }
 
     /// Opérande désigné par le mode `mode` et le registre `reg`.
     fn ea<B: Bus68k>(&mut self, bus: &mut B, mode: u16, reg: u16, size: u32) -> Ea {
         let r = reg as usize;
+        self.program = mode == 7 && (reg == 2 || reg == 3);
         match mode {
             0 => Ea::D(r),
             1 => Ea::A(r),
             2 => Ea::Mem(self.a[r]),
             3 => {
                 let a = self.a[r];
+                if self.exact && size == 4 {
+                    return Ea::Inc(a, r);
+                }
                 let step = if size == 1 && r == 7 { 2 } else { size };
                 self.a[r] = a.wrapping_add(step);
                 Ea::Mem(a)
@@ -325,7 +491,10 @@ impl M68k {
             4 => {
                 let step = if size == 1 && r == 7 { 2 } else { size };
                 self.a[r] = self.a[r].wrapping_sub(step);
-                self.cycles += 2;
+                self.cy(2);
+                if self.exact && size == 4 {
+                    return Ea::Dec(self.a[r]);
+                }
                 Ea::Mem(self.a[r])
             }
             5 => {
@@ -356,23 +525,54 @@ impl M68k {
         }
     }
 
+    /// -(An) lu par ADDX et SUBX : en long et en mode exact, mot faible d'abord, registre modifié après.
+    fn read_dec<B: Bus68k>(&mut self, bus: &mut B, r: usize, size: u32) -> u32 {
+        if size == 4 && self.exact {
+            let a = self.a[r].wrapping_sub(4);
+            let lo = self.r16(bus, a.wrapping_add(2)) as u32;
+            let v = ((self.r16(bus, a) as u32) << 16) | lo;
+            self.a[r] = a;
+            return v;
+        }
+        let ea = self.ea(bus, 4, r as u16, size);
+        self.read(bus, ea, size)
+    }
+
+    /// (An)+ lu par CMPM ; mode exact : sur une adresse impaire, An n'a avancé que de `partial`.
+    fn read_inc<B: Bus68k>(&mut self, bus: &mut B, r: usize, size: u32, partial: u32) -> u32 {
+        if size > 1 && self.exact {
+            let a = self.a[r];
+            self.a[r] = a.wrapping_add(partial);
+            let hi = self.r16(bus, a) as u32;
+            let v = if size == 4 { (hi << 16) | self.r16(bus, a.wrapping_add(2)) as u32 } else { hi };
+            self.a[r] = a.wrapping_add(size);
+            return v;
+        }
+        let ea = self.ea(bus, 3, r as u16, size);
+        self.read(bus, ea, size)
+    }
+
     fn read<B: Bus68k>(&mut self, bus: &mut B, ea: Ea, size: u32) -> u32 {
         match ea {
             Ea::D(r) => self.d[r] & mask(size),
             Ea::A(r) => self.a[r] & mask(size),
             Ea::Imm(v) => v,
-            Ea::Mem(a) => match size {
+            Ea::Mem(a) | Ea::Dec(a) | Ea::Inc(a, _) => match size {
                 1 => {
-                    self.cycles += 4;
-                    bus.read8(a) as u32
+                    self.cy(4);
+                    self.r8(bus, a) as u32
                 }
                 2 => {
-                    self.cycles += 4;
-                    bus.read16(a) as u32
+                    self.cy(4);
+                    self.r16(bus, a) as u32
                 }
                 _ => {
-                    self.cycles += 8;
-                    ((bus.read16(a) as u32) << 16) | bus.read16(a.wrapping_add(2)) as u32
+                    self.cy(8);
+                    let v = ((self.r16(bus, a) as u32) << 16) | self.r16(bus, a.wrapping_add(2)) as u32;
+                    if let Ea::Inc(_, r) = ea {
+                        self.a[r] = a.wrapping_add(4);
+                    }
+                    v
                 }
             },
         }
@@ -383,19 +583,30 @@ impl M68k {
             Ea::D(r) => self.d[r] = (self.d[r] & !mask(size)) | (v & mask(size)),
             Ea::A(r) => self.a[r] = sext(v, size),
             Ea::Imm(_) => {}
-            Ea::Mem(a) => match size {
+            Ea::Mem(a) | Ea::Dec(a) | Ea::Inc(a, _) => match size {
                 1 => {
-                    self.cycles += 4;
-                    bus.write8(a, v as u8)
+                    self.cy(4);
+                    self.w8(bus, a, v as u8)
                 }
                 2 => {
-                    self.cycles += 4;
-                    bus.write16(a, v as u16)
+                    self.cy(4);
+                    self.w16(bus, a, v as u16);
+                    if let Ea::Inc(_, r) = ea {
+                        self.a[r] = a.wrapping_add(2);
+                    }
                 }
                 _ => {
-                    self.cycles += 8;
-                    bus.write16(a, (v >> 16) as u16);
-                    bus.write16(a.wrapping_add(2), v as u16);
+                    self.cy(8);
+                    if let Ea::Dec(_) = ea {
+                        self.w16(bus, a.wrapping_add(2), v as u16);
+                        self.w16(bus, a, (v >> 16) as u16);
+                        return;
+                    }
+                    self.w16(bus, a, (v >> 16) as u16);
+                    self.w16(bus, a.wrapping_add(2), v as u16);
+                    if let Ea::Inc(_, r) = ea {
+                        self.a[r] = a.wrapping_add(4);
+                    }
                 }
             },
         }
@@ -440,6 +651,47 @@ impl M68k {
         if self.stopped {
             return 4;
         }
+        if self.exact {
+            let trace = self.sr & 0x8000 != 0;
+            let vector = self.step_exact(bus);
+            if trace && vector == 0 {
+                self.exception(bus, 9);
+            }
+            return self.cycles;
+        }
+        self.instr(bus);
+        self.cycles.max(4)
+    }
+
+    /// Mode exact : une instruction (sans la trace) ; rend le vecteur d'une instruction refusée, ou 3 pour
+    /// une erreur d'adresse.
+    pub(crate) fn step_exact<B: Bus68k>(&mut self, bus: &mut B) -> u32 {
+        self.cycles = 0;
+        let start = self.pc;
+        self.program = false;
+        self.fault = None;
+        let op = bus.read16(start);
+        let vector = match op >> 12 {
+            0xA => 10,
+            0xF => 11,
+            _ if !info::valid(op) => 4,
+            _ if info::privileged(op) && self.sr & S == 0 => 8,
+            _ => 0,
+        };
+        if vector != 0 {
+            self.exception(bus, vector);
+        } else {
+            self.cycles = info::cycles(op);
+            self.instr(bus);
+        }
+        if self.finish_fault(bus, if vector == 0 { op } else { 0 }) {
+            return 3;
+        }
+        vector
+    }
+
+    /// Une instruction (mode exact : valide et permise).
+    fn instr<B: Bus68k>(&mut self, bus: &mut B) {
         let op = self.fetch16(bus);
         let mode = (op >> 3) & 7;
         let reg = op & 7;
@@ -459,11 +711,21 @@ impl M68k {
                 if dmode == 1 {
                     self.a[rx] = sext(v, size);
                 } else {
-                    let dst = self.ea(bus, dmode, rx as u16, size);
-                    self.write(bus, dst, size, v);
-                    let c = self.sr & X;
+                    if self.exact && size == 4 && dmode == 4 {
+                        // Long prédécrémenté : mot faible d'abord, registre modifié après.
+                        self.program = false;
+                        let a = self.a[rx].wrapping_sub(4);
+                        self.nz(v, size);
+                        self.w16(bus, a.wrapping_add(2), v as u16);
+                        self.w16(bus, a, (v >> 16) as u16);
+                        self.a[rx] = a;
+                        return;
+                    }
+                    self.program = false;
+                    let dst = if self.exact && dmode == 3 && size == 2 { Ea::Inc(self.a[rx], rx) } else { self.ea(bus, dmode, rx as u16, size) };
+                    // Drapeaux calculés avant l'écriture (visibles si elle échoue).
                     self.nz(v, size);
-                    self.sr |= c;
+                    self.write(bus, dst, size, v);
                 }
             }
             0x4 => self.group4(bus, op, mode, reg, rx),
@@ -476,20 +738,30 @@ impl M68k {
                         if !self.cond(c) {
                             let r = reg as usize;
                             let v = (self.d[r] as u16).wrapping_sub(1);
+                            let to = self.pc.wrapping_sub(2).wrapping_add(disp);
+                            if v != 0xFFFF {
+                                self.jump(to);
+                            }
                             self.d[r] = (self.d[r] & 0xFFFF_0000) | v as u32;
                             if v != 0xFFFF {
-                                self.pc = self.pc.wrapping_sub(2).wrapping_add(disp);
-                                self.cycles += 6;
+                                self.cy(6);
                             } else {
-                                self.cycles += 10;
+                                self.cy(10);
+                                self.ex(4);
                             }
                         } else {
-                            self.cycles += 8;
+                            self.cy(8);
+                            self.ex(2);
                         }
                     } else {
                         // Scc
                         let ea = self.ea(bus, mode, reg, 1);
                         let v = if self.cond(c) { 0xFF } else { 0 };
+                        if self.exact && mode != 0 {
+                            self.read(bus, ea, 1);
+                        } else if v != 0 {
+                            self.ex(2);
+                        }
                         self.write(bus, ea, 1, v);
                     }
                 } else {
@@ -499,7 +771,7 @@ impl M68k {
                     if mode == 1 {
                         let r = reg as usize;
                         self.a[r] = if op & 0x100 == 0 { self.a[r].wrapping_add(q) } else { self.a[r].wrapping_sub(q) };
-                        self.cycles += 4;
+                        self.cy(4);
                     } else {
                         let ea = self.ea(bus, mode, reg, size);
                         let d = self.read(bus, ea, size);
@@ -516,13 +788,14 @@ impl M68k {
                 if c == 1 {
                     let pc = self.pc;
                     self.push32(bus, pc);
-                    self.pc = base.wrapping_add(disp);
-                    self.cycles += 10;
+                    self.jump(base.wrapping_add(disp));
+                    self.cy(10);
                 } else if self.cond(c) {
-                    self.pc = base.wrapping_add(disp);
-                    self.cycles += 6;
+                    self.jump(base.wrapping_add(disp));
+                    self.cy(6);
                 } else {
-                    self.cycles += 4;
+                    self.cy(4);
+                    self.ex(if op & 0xFF == 0 { 2 } else { u32::MAX - 1 });
                 }
             }
             0x7 => {
@@ -540,7 +813,7 @@ impl M68k {
                     let ea = self.ea(bus, mode, reg, size);
                     let s = sext(self.read(bus, ea, size), size);
                     self.a[rx] = if sub { self.a[rx].wrapping_sub(s) } else { self.a[rx].wrapping_add(s) };
-                    self.cycles += 4;
+                    self.cy(4);
                 } else if opmode >= 4 && (mode == 0 || mode == 1) {
                     // SUBX / ADDX
                     let size = Self::size_bits(opmode - 4);
@@ -550,10 +823,9 @@ impl M68k {
                         let r = if sub { self.sub(d, s, size, x, true, false) } else { self.add(d, s, size, x, true) };
                         self.d[rx] = (self.d[rx] & !mask(size)) | r;
                     } else {
-                        let src = self.ea(bus, 4, reg, size);
-                        let s = self.read(bus, src, size);
-                        let dst = self.ea(bus, 4, rx as u16, size);
-                        let d = self.read(bus, dst, size);
+                        let s = self.read_dec(bus, reg as usize, size);
+                        let d = self.read_dec(bus, rx, size);
+                        let dst = if size == 4 && self.exact { Ea::Dec(self.a[rx]) } else { Ea::Mem(self.a[rx]) };
                         let r = if sub { self.sub(d, s, size, x, true, false) } else { self.add(d, s, size, x, true) };
                         self.write(bus, dst, size, r);
                     }
@@ -587,10 +859,8 @@ impl M68k {
                     let size = Self::size_bits(opmode - 4);
                     if mode == 1 {
                         // CMPM
-                        let src = self.ea(bus, 3, reg, size);
-                        let s = self.read(bus, src, size);
-                        let dst = self.ea(bus, 3, rx as u16, size);
-                        let d = self.read(bus, dst, size);
+                        let s = self.read_inc(bus, reg as usize, size, 2);
+                        let d = self.read_inc(bus, rx, size, 0);
                         self.sub(d, s, size, false, false, true);
                     } else {
                         // EOR Dn, <ea>
@@ -619,7 +889,6 @@ impl M68k {
                 self.exception(bus, 11);
             }
         }
-        self.cycles.max(4)
     }
 
     /// Groupe 0 : opérations immédiates, bits, MOVEP.
@@ -634,16 +903,16 @@ impl M68k {
                 if op & 0x80 == 0 {
                     let mut v = 0u32;
                     for i in 0..n {
-                        v = (v << 8) | bus.read8(addr.wrapping_add(i * 2)) as u32;
+                        v = (v << 8) | self.r8(bus, addr.wrapping_add(i * 2)) as u32;
                     }
                     self.d[rx] = if long { v } else { (self.d[rx] & 0xFFFF_0000) | v };
                 } else {
                     let v = self.d[rx];
                     for i in 0..n {
-                        bus.write8(addr.wrapping_add(i * 2), (v >> (8 * (n - 1 - i))) as u8);
+                        self.w8(bus, addr.wrapping_add(i * 2), (v >> (8 * (n - 1 - i))) as u8);
                     }
                 }
-                self.cycles += 8 * n;
+                self.cy(8 * n);
                 return;
             }
             // BTST, BCHG, BCLR, BSET (numéro dans Dn, ou immédiat)
@@ -653,13 +922,16 @@ impl M68k {
                 let r = reg as usize;
                 let b = bit & 31;
                 self.set_flag(Z, self.d[r] & (1 << b) == 0);
+                if kind != 0 && b > 15 {
+                    self.ex(2);
+                }
                 match kind {
                     1 => self.d[r] ^= 1 << b,
                     2 => self.d[r] &= !(1 << b),
                     3 => self.d[r] |= 1 << b,
                     _ => {}
                 }
-                self.cycles += 2;
+                self.cy(2);
             } else {
                 let ea = self.ea(bus, mode, reg, 1);
                 let b = bit & 7;
@@ -742,8 +1014,14 @@ impl M68k {
             let ea = self.ea(bus, mode, reg, 2);
             let bound = self.read(bus, ea, 2) as i16;
             let v = self.d[rx] as i16;
+            if self.exact {
+                let x = self.sr & X;
+                self.nz(v as u32, 2);
+                self.sr = (self.sr & !N) | x;
+            }
             if v < 0 || v > bound {
                 self.set_flag(N, v < 0);
+                self.ex(if v > bound || bound.wrapping_sub(v) < 0 { u32::MAX - 5 } else { u32::MAX - 3 });
                 self.exception(bus, 6);
             }
             return;
@@ -751,7 +1029,7 @@ impl M68k {
         match op {
             0x4E70 => {
                 // RESET
-                self.cycles += 128;
+                self.cy(128);
                 return;
             }
             0x4E71 => return,
@@ -763,25 +1041,33 @@ impl M68k {
             }
             0x4E73 => {
                 let sr = self.pop16(bus);
-                self.pc = self.pop32(bus);
-                self.set_sr(sr);
+                let pc = self.pop32(bus);
+                if self.fault.is_none() {
+                    self.set_sr(sr);
+                }
+                self.jump(pc);
                 return;
             }
             0x4E75 => {
-                self.pc = self.pop32(bus);
-                self.cycles += 8;
+                let pc = self.pop32(bus);
+                self.jump(pc);
+                self.cy(8);
                 return;
             }
             0x4E76 => {
                 if self.flag(V) {
+                    self.cycles = 0;
                     self.exception(bus, 7);
                 }
                 return;
             }
             0x4E77 => {
                 let ccr = self.pop16(bus);
-                self.sr = (self.sr & 0xFF00) | (ccr & 0x1F);
-                self.pc = self.pop32(bus);
+                if self.fault.is_none() {
+                    self.sr = (self.sr & 0xFF00) | (ccr & 0x1F);
+                }
+                let pc = self.pop32(bus);
+                self.jump(pc);
                 return;
             }
             0x4AFC => {
@@ -793,6 +1079,9 @@ impl M68k {
         }
         match op & 0xFFF0 {
             0x4E40 => {
+                if self.exact {
+                    self.cycles = 0;
+                }
                 self.exception(bus, 32 + (op & 15) as u32);
                 return;
             }
@@ -809,8 +1098,11 @@ impl M68k {
             0x4E50 => {
                 // UNLK
                 let r = reg as usize;
-                self.a[7] = self.a[r];
-                self.a[r] = self.pop32(bus);
+                let sp = self.a[r];
+                let hi = self.r16(bus, sp) as u32;
+                let v = (hi << 16) | self.r16(bus, sp.wrapping_add(2)) as u32;
+                self.a[7] = sp.wrapping_add(4);
+                self.a[r] = v;
                 return;
             }
             0x4E60 => {
@@ -829,18 +1121,22 @@ impl M68k {
                 // JSR, JMP
                 let ea = self.ea(bus, mode, reg, 4);
                 if let Ea::Mem(a) = ea {
+                    // Cible impaire : l'erreur d'adresse passe avant l'empilement.
+                    let pc = self.pc;
+                    self.jump(a);
                     if op & 0x40 == 0 {
-                        let pc = self.pc;
                         self.push32(bus, pc);
                     }
-                    self.pc = a;
                 }
-                self.cycles += 4;
+                self.cy(4);
                 return;
             }
             0x40C0 => {
                 // MOVE from SR
                 let ea = self.ea(bus, mode, reg, 2);
+                if self.exact && mode != 0 {
+                    self.read(bus, ea, 2);
+                }
                 let v = self.sr as u32;
                 self.write(bus, ea, 2, v);
                 return;
@@ -967,13 +1263,17 @@ impl M68k {
                 if list & (1 << (15 - i)) != 0 {
                     a = a.wrapping_sub(size);
                     let v = if i < 8 { self.d[i] } else { self.a[i - 8] };
-                    if size == 4 {
-                        bus.write16(a, (v >> 16) as u16);
-                        bus.write16(a.wrapping_add(2), v as u16);
+                    if size == 4 && self.exact {
+                        self.w16(bus, a.wrapping_add(2), v as u16);
+                        self.w16(bus, a, (v >> 16) as u16);
+                    } else if size == 4 {
+                        self.w16(bus, a, (v >> 16) as u16);
+                        self.w16(bus, a.wrapping_add(2), v as u16);
                     } else {
-                        bus.write16(a, v as u16);
+                        self.w16(bus, a, v as u16);
                     }
-                    self.cycles += size * 2;
+                    self.cy(size * 2);
+                    self.ex(size * 2);
                 }
             }
             self.a[r] = a;
@@ -991,7 +1291,7 @@ impl M68k {
                 continue;
             }
             if to_regs {
-                let v = if size == 4 { ((bus.read16(a) as u32) << 16) | bus.read16(a.wrapping_add(2)) as u32 } else { bus.read16(a) as i16 as i32 as u32 };
+                let v = if size == 4 { ((self.r16(bus, a) as u32) << 16) | self.r16(bus, a.wrapping_add(2)) as u32 } else { self.r16(bus, a) as i16 as i32 as u32 };
                 if i < 8 {
                     self.d[i] = v;
                 } else {
@@ -1000,14 +1300,15 @@ impl M68k {
             } else {
                 let v = if i < 8 { self.d[i] } else { self.a[i - 8] };
                 if size == 4 {
-                    bus.write16(a, (v >> 16) as u16);
-                    bus.write16(a.wrapping_add(2), v as u16);
+                    self.w16(bus, a, (v >> 16) as u16);
+                    self.w16(bus, a.wrapping_add(2), v as u16);
                 } else {
-                    bus.write16(a, v as u16);
+                    self.w16(bus, a, v as u16);
                 }
             }
             a = a.wrapping_add(size);
-            self.cycles += size * 2;
+            self.cy(size * 2);
+            self.ex(size * 2);
         }
         if mode == 3 {
             self.a[r] = a;
@@ -1027,12 +1328,19 @@ impl M68k {
 
     /// DIVU / DIVS de Dn par `s` (16 bits) ; vrai si une exception (division par zéro) a été prise.
     pub(crate) fn divide<B: Bus68k>(&mut self, bus: &mut B, rx: usize, signed: bool, s: u32) -> bool {
-        self.cycles += 136;
+        self.cy(136);
         if s == 0 {
+            if self.exact {
+                let x = self.sr & X;
+                self.nz(0, 2);
+                self.sr = (self.sr & !Z) | x;
+            }
+            self.ex(4);
             self.exception(bus, 5);
             return true;
         }
         let d = self.d[rx];
+        self.ex(info::div_cycles(d, s, signed));
         if signed {
             let (q, rem) = ((d as i32).wrapping_div(s as i16 as i32), (d as i32).wrapping_rem(s as i16 as i32));
             if !(-32768..=32767).contains(&q) {
@@ -1040,7 +1348,9 @@ impl M68k {
                 return false;
             }
             self.d[rx] = ((rem as u32 & 0xFFFF) << 16) | (q as u32 & 0xFFFF);
+            let x = self.sr & X;
             self.nz(q as u32, 2);
+            self.sr |= x;
         } else {
             let (q, rem) = (d / s, d % s);
             if q > 0xFFFF {
@@ -1048,7 +1358,9 @@ impl M68k {
                 return false;
             }
             self.d[rx] = (rem << 16) | q;
+            let x = self.sr & X;
             self.nz(q, 2);
+            self.sr |= x;
         }
         false
     }
@@ -1065,7 +1377,8 @@ impl M68k {
                 let r = if signed { ((self.d[rx] as i16 as i32) * (s as i16 as i32)) as u32 } else { (self.d[rx] & 0xFFFF) * s };
                 self.d[rx] = r;
                 self.nz(r, 4);
-                self.cycles += 66;
+                self.cy(66);
+                self.ex(info::mul_cycles(s, signed));
             } else {
                 self.divide(bus, rx, signed, s);
             }
@@ -1129,7 +1442,10 @@ impl M68k {
             None => self.d[reg as usize] & mask(size),
         };
         let m = mask(size);
-        self.cycles += 2 * count + 2;
+        self.cy(2 * count + 2);
+        if target.is_none() {
+            self.ex(2 * count);
+        }
         let (v, sr) = shift_op(kind, left, size, count, v, self.sr);
         self.sr = sr;
         match target {
