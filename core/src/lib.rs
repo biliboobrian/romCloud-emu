@@ -12,6 +12,7 @@ pub mod jit;
 pub mod md;
 pub mod n64;
 pub mod nes;
+pub mod psx;
 pub mod sms;
 pub mod snes;
 pub mod system;
