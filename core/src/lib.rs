@@ -4,6 +4,7 @@
 //! - `system` : ce que fournit chaque système, et leur liste ;
 //! - un module par système (`gb`, `snes`, `md`) ;
 //! - `jni` : interface de l'application Android.
+pub mod arm;
 pub mod filter;
 pub mod xbrz;
 pub mod gb;
