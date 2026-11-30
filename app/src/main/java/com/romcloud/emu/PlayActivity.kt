@@ -263,6 +263,17 @@ class PlayActivity : Activity() {
                 paused = false
             }
         }
+        val discs = Native.discCount(handle)
+        if (discs > 1) entries += "Changer de disque" to {
+            AlertDialog.Builder(this)
+                .setTitle("Changer de disque")
+                .setItems(Array(discs) { "Disque ${it + 1}" }) { _, which ->
+                    Native.setDisc(handle, which)
+                    paused = false
+                }
+                .setOnCancelListener { paused = false }
+                .show()
+        }
         entries += "Quitter" to { finish() }
         AlertDialog.Builder(this)
             .setTitle(game.title)
@@ -463,7 +474,8 @@ class PlayActivity : Activity() {
                     }
                     val lead = if (track != null) written - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) else 0L
                     val showAt = if (track != null) System.nanoTime() + lead.coerceAtLeast(0) * 1_000_000_000L / rate else next + period
-                    if (gpu != null) gpu.submit(showAt) else screen.submit(frame!!, showAt)
+                    // Image d'une autre taille que le tampon (changée pendant cette image) : pas montrée.
+                    if (gpu != null) gpu.submit(showAt) else if (Native.size(handle) == size) screen.submit(frame!!, showAt)
                     // Mesure (journal) : durée de l'émulation et de l'affichage, tampon du son vidé.
                     statFrames++
                     statEmu += t1 - t0

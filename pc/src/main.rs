@@ -46,7 +46,8 @@ const ID_RECENT: usize = 110; // 110..120
 const ID_PAUSE: usize = 200;
 const ID_RESET: usize = 201;
 const ID_INFO: usize = 202;
-const ID_SYSTEM: usize = 210; // 210..220 : rouvrir le jeu comme ce système
+const ID_DISC: usize = 240; // 240..250
+const ID_SYSTEM: usize = 210; // 210..240 : rouvrir le jeu comme ce système
 const ID_FILTER: usize = 300; // 300..314
 const ID_SCALE: usize = 340; // 340..345
 const ID_RELIEF: usize = 350;
@@ -387,6 +388,14 @@ impl App {
             add(sys, ID_SYSTEM + i, s.name, check(current) | gray(self.last_path.is_some()));
         }
         sub(game, sys, "Ouvrir comme &système");
+        let discs = self.game.as_ref().map_or(1, |g| g.machine.disc_count());
+        if discs > 1 {
+            let m = CreatePopupMenu();
+            for i in 0..discs.min(10) {
+                add(m, ID_DISC + i, &format!("Disque &{}", i + 1), 0);
+            }
+            sub(game, m, "Changer de &disque");
+        }
         sub(bar, game, "&Jeu");
 
         let view = CreatePopupMenu();
@@ -482,7 +491,8 @@ impl App {
     }
 
     fn try_open(&mut self, path: &str, forced: Option<&'static System>) -> Result<(), String> {
-        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let disc = forced.or_else(|| systems::for_extension(&archive::extension(path))).is_some_and(|s| s.disc);
+        let data = if disc { file_head(path) } else { std::fs::read(path) }.map_err(|e| e.to_string())?;
         let (name, rom) = if archive::extension(path) == "zip" {
             archive::zip_find(&data, |n| forced.is_some() || systems::for_extension(&archive::extension(n)).is_some())?
         } else {
@@ -497,7 +507,7 @@ impl App {
         let first = !dir.exists();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
         self.set_center(&format!("{stem}\n\nPréparation du jeu…"));
-        let mut machine = catch_unwind(AssertUnwindSafe(|| romcloud_emu::open(sys.id, rom, Some(&dir), true)))
+        let mut machine = catch_unwind(AssertUnwindSafe(|| if disc { romcloud_emu::system::open_path(sys.id, path.as_ref(), Some(&dir), true) } else { romcloud_emu::open(sys.id, rom, Some(&dir), true) }))
             .map_err(|_| "erreur interne du moteur".to_string())??;
         if first {
             // Comme à l'import sur Android : le code que l'on peut atteindre est traduit d'avance.
@@ -608,6 +618,7 @@ impl App {
             .filter(|(c, _)| self.input.held(*c))
             .filter_map(|(_, b)| g.sys.button(b))
             .fold(0, |m, b| m | b.bit);
+        let keys = if g.sys.analog { keys | (self.input.stick.0 as u8 as u32) << 16 | (self.input.stick.1 as u8 as u32) << 24 } else { keys };
         keys | if g.sys.touch { self.pen(g.sys.aspect) } else { 0 }
     }
 
@@ -1036,6 +1047,11 @@ impl App {
                     self.open(&p, Some(s));
                 }
             }
+            _ if (ID_DISC..ID_DISC + 10).contains(&id) => {
+                if let Some(g) = &mut self.game {
+                    g.machine.set_disc(id - ID_DISC);
+                }
+            }
             ID_INFO => {
                 if self.game.is_some() {
                     message(self.hwnd, &self.info(), false);
@@ -1107,6 +1123,15 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// Début d'un gros fichier (disque) : sert à reconnaître le jeu sans tout lire.
+fn file_head(path: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    let mut v = f.metadata()?.len().to_le_bytes().to_vec();
+    f.take(1 << 20).read_to_end(&mut v)?;
+    Ok(v)
 }
 
 fn main() {

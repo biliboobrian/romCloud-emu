@@ -85,11 +85,11 @@ fn main() {
         i += 1;
     }
     inputs.sort();
-    let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
-        run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
+        run_generic(&system, rom_path, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
         return;
     }
+    let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if let Some(dir) = &cache {
         std::fs::create_dir_all(dir).unwrap();
     }
@@ -140,11 +140,11 @@ fn main() {
 }
 
 /// Autres systèmes : par l'interface commune des machines.
-fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, view: bool) {
+fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, view: bool) {
     if let Some(d) = dir {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    let mut m = romcloud_emu::system::open_path(system, path.as_ref(), dir, true).expect("jeu");
     m.set_verify(verify);
     m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     m.set_internal_scale(scale);

@@ -84,15 +84,8 @@ fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_open(env: Env, _: JObject, system: JObject, rom: JObject, dir: JObject, recompile: u8) -> i64 {
     let (system, rom, dir) = (string(env, system), string(env, rom), string(env, dir));
     guard(0, || {
-        let data = match std::fs::read(&rom) {
-            Ok(d) => d,
-            Err(e) => {
-                set_error(format!("{rom} : {e}"));
-                return 0;
-            }
-        };
         let dir = if dir.is_empty() { None } else { Some(Path::new(&dir)) };
-        match system::open(&system, data, dir, recompile != 0) {
+        match system::open_path(&system, Path::new(&rom), dir, recompile != 0) {
             Ok(machine) => Box::into_raw(Box::new(Handle { machine, audio: Vec::with_capacity(8192), filter: Default::default(), scaled: Vec::new(), tmp: Vec::new() })) as i64,
             Err(e) => {
                 set_error(e);
@@ -156,6 +149,19 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setSmooth2d(_: Env, _
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setTextureRelief(_: Env, _: JObject, h: i64, on: bool) {
     if let Some(h) = handle(h) {
         h.machine.set_texture_relief(on);
+    }
+}
+
+/// Jeux en plusieurs disques : nombre, et changement de disque.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_discCount(_: Env, _: JObject, h: i64) -> i32 {
+    handle(h).map(|h| h.machine.disc_count() as i32).unwrap_or(1)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setDisc(_: Env, _: JObject, h: i64, i: i32) {
+    if let Some(h) = handle(h) {
+        guard((), || h.machine.set_disc(i.max(0) as usize));
     }
 }
 

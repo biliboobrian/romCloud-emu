@@ -61,13 +61,15 @@ pub fn name(code: u32) -> String {
 pub struct Input {
     pub keys: HashSet<u32>,
     pad: HashSet<u32>,
+    /// Stick gauche (x vers la droite, y vers le bas, -127 à 127), zone morte retirée.
+    pub stick: (i8, i8),
     connected: [bool; 4],
     last_scan: Option<Instant>,
 }
 
 impl Input {
     pub fn new() -> Input {
-        Input { keys: HashSet::new(), pad: HashSet::new(), connected: [false; 4], last_scan: None }
+        Input { keys: HashSet::new(), pad: HashSet::new(), stick: (0, 0), connected: [false; 4], last_scan: None }
     }
 
     /// Lit les manettes ; rend les boutons qui viennent d'être enfoncés.
@@ -78,6 +80,7 @@ impl Input {
             self.last_scan = Some(Instant::now());
         }
         let mut now = HashSet::new();
+        self.stick = (0, 0);
         for i in 0..4 {
             if !self.connected[i] && !rescan {
                 continue;
@@ -86,6 +89,10 @@ impl Input {
             self.connected[i] = unsafe { XInputGetState(i as u32, &mut st) } == 0;
             if self.connected[i] {
                 pad_codes(&st.Gamepad, &mut now);
+                let (x, y) = (st.Gamepad.sThumbLX as f32 / 32767.0, st.Gamepad.sThumbLY as f32 / 32767.0);
+                if x.hypot(y) > 0.12 {
+                    self.stick = ((x * 127.0) as i8, (-y * 127.0) as i8);
+                }
             }
         }
         let pressed = now.difference(&self.pad).copied().collect();

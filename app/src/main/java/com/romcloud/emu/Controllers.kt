@@ -66,9 +66,16 @@ class Controllers(private val context: Context, private val system: EmuSystem) {
     /** Axes d'une manette : croix analogique (HAT) et stick gauche vers la croix. */
     fun onMotion(event: MotionEvent): Boolean {
         if (event.source and InputDevice.SOURCE_JOYSTICK != InputDevice.SOURCE_JOYSTICK) return false
-        val x = event.getAxisValue(MotionEvent.AXIS_HAT_X).takeIf { it != 0f } ?: event.getAxisValue(MotionEvent.AXIS_X)
-        val y = event.getAxisValue(MotionEvent.AXIS_HAT_Y).takeIf { it != 0f } ?: event.getAxisValue(MotionEvent.AXIS_Y)
+        val sx = event.getAxisValue(MotionEvent.AXIS_X)
+        val sy = event.getAxisValue(MotionEvent.AXIS_Y)
+        // Stick analogique envoyé tel quel (zone morte de 12 %) ; sinon il commande la croix.
+        val x = event.getAxisValue(MotionEvent.AXIS_HAT_X).takeIf { it != 0f || system.analog } ?: sx
+        val y = event.getAxisValue(MotionEvent.AXIS_HAT_Y).takeIf { it != 0f || system.analog } ?: sy
         var m = 0
+        if (system.analog && kotlin.math.hypot(sx, sy) > 0.12f) {
+            val byte = { v: Float -> (v * 127).toInt().coerceIn(-127, 127) and 0xFF }
+            m = (byte(sx) shl 16) or (byte(sy) shl 24)
+        }
         val t = 0.5f
         if (x > t) m = m or (system.button("RIGHT")?.bit ?: 0)
         if (x < -t) m = m or (system.button("LEFT")?.bit ?: 0)

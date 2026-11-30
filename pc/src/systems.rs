@@ -25,6 +25,10 @@ pub struct System {
     pub layers: bool,
     /// Écran tactile : moitié basse de l'image, commandée à la souris.
     pub touch: bool,
+    /// Stick analogique gauche : x en bits 16-23, y en bits 24-31 (octets signés).
+    pub analog: bool,
+    /// Jeu sur disque, trop gros pour la mémoire : lu au fur et à mesure.
+    pub disc: bool,
 }
 
 const fn b(id: &'static str, label: &'static str, bit: u32) -> Button {
@@ -94,8 +98,8 @@ const GB_KEYS: &[(u32, &str)] = keys! {
 };
 
 pub const ALL: &[System] = &[
-    System { id: "gb", name: "Game Boy", short: "GB", extensions: &["gb", "dmg", "sgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false, touch: false },
-    System { id: "gbc", name: "Game Boy Color", short: "GBC", extensions: &["gbc", "cgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false, touch: false },
+    System { id: "gb", name: "Game Boy", short: "GB", extensions: &["gb", "dmg", "sgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false, touch: false, analog: false, disc: false },
+    System { id: "gbc", name: "Game Boy Color", short: "GBC", extensions: &["gbc", "cgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false, touch: false, analog: false, disc: false },
     System {
         id: "snes",
         name: "Super Nintendo",
@@ -124,6 +128,8 @@ pub const ALL: &[System] = &[
         aspect: 4.0 / 3.0,
         layers: true,
         touch: false,
+        analog: false,
+        disc: false,
     },
     System {
         id: "md",
@@ -148,6 +154,8 @@ pub const ALL: &[System] = &[
         aspect: 4.0 / 3.0,
         layers: false,
         touch: false,
+        analog: false,
+        disc: false,
     },
     System {
         id: "sms",
@@ -170,6 +178,8 @@ pub const ALL: &[System] = &[
         aspect: 4.0 / 3.0,
         layers: false,
         touch: false,
+        analog: false,
+        disc: false,
     },
     System {
         id: "nes",
@@ -193,6 +203,8 @@ pub const ALL: &[System] = &[
         aspect: 4.0 / 3.0,
         layers: false,
         touch: false,
+        analog: false,
+        disc: false,
     },
     System {
         id: "n64",
@@ -230,6 +242,8 @@ pub const ALL: &[System] = &[
         aspect: 4.0 / 3.0,
         layers: false,
         touch: false,
+        analog: false,
+        disc: false,
     },
     System {
         id: "nds",
@@ -259,6 +273,48 @@ pub const ALL: &[System] = &[
         aspect: 256.0 / 384.0,
         layers: false,
         touch: true,
+        analog: false,
+        disc: false,
+    },
+    System {
+        id: "psx",
+        name: "PlayStation",
+        short: "PS1",
+        extensions: &["chd", "cue", "m3u", "iso", "img", "psexe", "bin"],
+        // Bits de core/src/psx/mod.rs.
+        buttons: &[
+            b("SELECT", "Select", 1 << 0),
+            b("L3", "L3", 1 << 1),
+            b("R3", "R3", 1 << 2),
+            b("START", "Start", 1 << 3),
+            b("UP", "Haut", 1 << 4),
+            b("RIGHT", "Droite", 1 << 5),
+            b("DOWN", "Bas", 1 << 6),
+            b("LEFT", "Gauche", 1 << 7),
+            b("L2", "L2", 1 << 8),
+            b("R2", "R2", 1 << 9),
+            b("L1", "L1", 1 << 10),
+            b("R1", "R1", 1 << 11),
+            b("TRIANGLE", "Triangle", 1 << 12),
+            b("CIRCLE", "Rond", 1 << 13),
+            b("CROSS", "Croix", 1 << 14),
+            b("SQUARE", "Carré", 1 << 15),
+        ],
+        // Par position. Le stick gauche n'est pas associé à la croix : il est envoyé tel quel.
+        keys: &[
+            (K_UP, "UP"), (K_DOWN, "DOWN"), (K_LEFT, "LEFT"), (K_RIGHT, "RIGHT"),
+            (PAD_UP, "UP"), (PAD_DOWN, "DOWN"), (PAD_LEFT, "LEFT"), (PAD_RIGHT, "RIGHT"),
+            (PAD_A, "CROSS"), (PAD_B, "CIRCLE"), (PAD_X, "SQUARE"), (PAD_Y, "TRIANGLE"),
+            (PAD_LB, "L1"), (PAD_RB, "R1"), (PAD_LT, "L2"), (PAD_RT, "R2"), (PAD_L3, "L3"), (PAD_R3, "R3"),
+            (PAD_START, "START"), (PAD_BACK, "SELECT"),
+            (K_Z, "CROSS"), (K_X, "CIRCLE"), (K_A, "SQUARE"), (K_S, "TRIANGLE"), (K_Q, "L1"), (K_W, "R1"),
+            (K_D, "L2"), (K_C, "R2"), (K_ENTER, "START"), (K_RSHIFT, "SELECT"),
+        ],
+        aspect: 4.0 / 3.0,
+        layers: false,
+        touch: false,
+        analog: true,
+        disc: true,
     },
 ];
 

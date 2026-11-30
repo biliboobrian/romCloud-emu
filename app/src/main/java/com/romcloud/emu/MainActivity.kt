@@ -111,11 +111,11 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
         }
     }
 
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
             busy = "Copie du jeu…"
-            val p = withContext(Dispatchers.IO) { runCatching { library.prepare(uri) }.getOrNull() }
+            val p = withContext(Dispatchers.IO) { runCatching { library.prepare(uris) }.getOrNull() }
             busy = null
             when {
                 p == null -> message = "Aucun jeu trouvé dans ce fichier."

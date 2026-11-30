@@ -47,6 +47,11 @@ pub trait Machine {
     fn render_layers(&mut self, _n: usize, _out: &mut Vec<u32>) -> Option<(usize, usize)> {
         None
     }
+    /// Jeux en plusieurs disques : leur nombre, et changement (couvercle ouvert puis refermé).
+    fn disc_count(&self) -> usize {
+        1
+    }
+    fn set_disc(&mut self, _i: usize) {}
     /// Différences trouvées en mode `set_verify`.
     fn verify_report(&self) -> Vec<String> {
         Vec::new()
@@ -54,11 +59,14 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx"];
+
+static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
 /// Dossier des BIOS de l'utilisateur, à donner avant `open` (systèmes qui en ont besoin).
 pub fn set_bios_dir(dir: &Path) {
     crate::nds::set_bios_dir(Some(dir));
+    *BIOS_DIR.lock().unwrap() = Some(dir.to_path_buf());
 }
 
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
@@ -72,5 +80,13 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
+    }
+}
+
+/// Comme `open`, d'après le chemin du jeu : systèmes dont les jeux sont lus au fur et à mesure (disques).
+pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
+    match system {
+        "psx" => Ok(crate::psx::Psx::open(path, BIOS_DIR.lock().unwrap().as_deref(), dir)?),
+        _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }

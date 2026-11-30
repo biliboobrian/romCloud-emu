@@ -37,6 +37,8 @@ data class EmuSystem(
     val recompiled: Boolean = false,
     /** Écran tactile : moitié basse de l'image (Nintendo DS). */
     val touch: Boolean = false,
+    /** Stick analogique gauche : x en bits 16-23, y en bits 24-31 (octets signés). */
+    val analog: Boolean = false,
 ) {
     fun button(id: String) = buttons.firstOrNull { it.id == id }
 }
@@ -353,7 +355,66 @@ object Systems {
     fun touchMask(x: Float, y: Float): Int =
         (1 shl 12) or ((x * 256).toInt().coerceIn(0, 255) shl 13) or ((y * 192).toInt().coerceIn(0, 191) shl 21)
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS)
+    /** Manette de Sony, par position : croix en bas, rond à droite, carré à gauche, triangle en haut. */
+    private val sonyKeys = mapOf(
+        KeyEvent.KEYCODE_BUTTON_A to "CROSS",
+        KeyEvent.KEYCODE_BUTTON_B to "CIRCLE",
+        KeyEvent.KEYCODE_BUTTON_X to "SQUARE",
+        KeyEvent.KEYCODE_BUTTON_Y to "TRIANGLE",
+        KeyEvent.KEYCODE_BUTTON_L1 to "L1",
+        KeyEvent.KEYCODE_BUTTON_R1 to "R1",
+        KeyEvent.KEYCODE_BUTTON_L2 to "L2",
+        KeyEvent.KEYCODE_BUTTON_R2 to "R2",
+        KeyEvent.KEYCODE_BUTTON_THUMBL to "L3",
+        KeyEvent.KEYCODE_BUTTON_THUMBR to "R3",
+        KeyEvent.KEYCODE_BUTTON_START to "START",
+        KeyEvent.KEYCODE_BUTTON_SELECT to "SELECT",
+        KeyEvent.KEYCODE_DPAD_UP to "UP",
+        KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+        KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+        KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+        KeyEvent.KEYCODE_Z to "CROSS",
+        KeyEvent.KEYCODE_X to "CIRCLE",
+        KeyEvent.KEYCODE_A to "SQUARE",
+        KeyEvent.KEYCODE_S to "TRIANGLE",
+        KeyEvent.KEYCODE_Q to "L1",
+        KeyEvent.KEYCODE_W to "R1",
+        KeyEvent.KEYCODE_ENTER to "START",
+        KeyEvent.KEYCODE_SHIFT_RIGHT to "SELECT",
+    )
+
+    /** PlayStation (bits de core/src/psx/mod.rs). */
+    val PSX = EmuSystem(
+        id = "psx",
+        name = "PlayStation",
+        shortName = "PS1",
+        extensions = listOf("chd", "cue", "m3u", "iso", "img", "bin", "exe", "psexe"),
+        buttons = listOf(
+            PadButton("SELECT", "SELECT", 1 shl 0),
+            PadButton("L3", "L3", 1 shl 1),
+            PadButton("R3", "R3", 1 shl 2),
+            PadButton("START", "START", 1 shl 3),
+            PadButton("UP", "↑", 1 shl 4),
+            PadButton("RIGHT", "→", 1 shl 5),
+            PadButton("DOWN", "↓", 1 shl 6),
+            PadButton("LEFT", "←", 1 shl 7),
+            PadButton("L2", "L2", 1 shl 8),
+            PadButton("R2", "R2", 1 shl 9),
+            PadButton("L1", "L1", 1 shl 10),
+            PadButton("R1", "R1", 1 shl 11),
+            PadButton("TRIANGLE", "△", 1 shl 12),
+            PadButton("CIRCLE", "○", 1 shl 13),
+            PadButton("CROSS", "✕", 1 shl 14),
+            PadButton("SQUARE", "□", 1 shl 15),
+        ),
+        pad = PadLayout(face = listOf("SQUARE", "CROSS", "TRIANGLE", "CIRCLE"), center = listOf("SELECT", "START"), shoulders = listOf("L1", "R1", "L2", "R2")),
+        defaultKeys = sonyKeys,
+        aspect = 4f / 3f,
+        recompiled = true,
+        analog = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS, PSX)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

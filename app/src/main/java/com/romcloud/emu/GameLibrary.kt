@@ -17,7 +17,14 @@ data class Game(val id: String, val title: String, val systemId: String, val dir
  * Fichier choisi, copié dans le dossier de l'application, avant le choix de son système : [candidates],
  * les systèmes qui reconnaissent son extension (un seul : choix automatique).
  */
-data class PendingImport(val file: File, val title: String, val extension: String, val candidates: List<EmuSystem>)
+data class PendingImport(
+    val file: File,
+    val title: String,
+    val extension: String,
+    val candidates: List<EmuSystem>,
+    /** Autres fichiers du jeu (disques, pistes), gardés sous leur nom. */
+    val extra: List<File> = emptyList(),
+)
 
 class GameLibrary(private val context: Context) {
     private val root = File(context.filesDir, "games").apply { mkdirs() }
@@ -80,12 +87,42 @@ class GameLibrary(private val context: Context) {
         return PendingImport(out, name.substringBeforeLast('.'), ext, Systems.forExtension(ext))
     }
 
+    /**
+     * Jeu en plusieurs fichiers choisis ensemble (disques .chd, .cue et .bin) : copiés sous leur nom. Le
+     * fichier ouvert est le .m3u, sinon le .cue (un seul), sinon une liste .m3u des disques, dans l'ordre des noms.
+     */
+    fun prepare(uris: List<Uri>): PendingImport? {
+        if (uris.size == 1) return prepare(uris[0])
+        val tmp = File(context.cacheDir, "import").apply { mkdirs() }
+        tmp.listFiles()?.forEach { it.delete() }
+        val files = uris.mapNotNull { uri ->
+            val out = File(tmp, (displayName(uri) ?: return@mapNotNull null).replace('/', '_'))
+            context.contentResolver.openInputStream(uri)?.use { input -> out.outputStream().use { input.copyTo(it) } } ?: return@mapNotNull null
+            out
+        }.sortedBy { it.name.lowercase() }
+        val cues = files.filter { it.extension.lowercase() == "cue" }
+        val main = files.firstOrNull { it.extension.lowercase() == "m3u" } ?: cues.singleOrNull() ?: File(tmp, "jeu.m3u").also { m ->
+            m.writeText(cues.ifEmpty { files }.joinToString("\n") { it.name })
+        }
+        val first = files.firstOrNull() ?: return null
+        val ext = first.extension.lowercase()
+        return PendingImport(main, first.nameWithoutExtension, main.extension.lowercase(), Systems.forExtension(main.extension).ifEmpty { Systems.forExtension(ext) }, files - main)
+    }
+
+    /** Déplace un fichier (même volume : sans copie). */
+    private fun move(from: File, to: File) {
+        if (!from.renameTo(to)) {
+            from.copyTo(to, overwrite = true)
+            from.delete()
+        }
+    }
+
     /** Ajoute le jeu à la bibliothèque, pour le système [system]. */
     fun add(pending: PendingImport, system: EmuSystem): Game {
         val dir = File(root, UUID.randomUUID().toString().take(8)).apply { mkdirs() }
         val rom = File(dir, "jeu.${pending.extension.ifEmpty { "bin" }}")
-        pending.file.copyTo(rom, overwrite = true)
-        pending.file.delete()
+        move(pending.file, rom)
+        pending.extra.forEach { move(it, File(dir, it.name)) }
         val game = Game(dir.name, pending.title, system.id, dir, rom)
         write(game)
         return game

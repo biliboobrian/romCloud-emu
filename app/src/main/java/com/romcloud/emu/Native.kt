@@ -16,6 +16,9 @@ object Native {
     @JvmStatic external fun lastError(): String
     /** Largeur << 16 | hauteur de l'image. */
     @JvmStatic external fun size(handle: Long): Int
+    /** Jeu en plusieurs disques : leur nombre (1 sinon), et changement de disque. */
+    @JvmStatic external fun discCount(handle: Long): Int
+    @JvmStatic external fun setDisc(handle: Long, disc: Int)
     @JvmStatic external fun sampleRate(handle: Long): Int
     /** Agrandissement de l'image : 0 aucun, 1 Scale2x, 2 Scale3x, 3 Scale4x ([size] en tient compte). */
     @JvmStatic external fun setFilter(handle: Long, filter: Int)
