@@ -67,6 +67,8 @@ pub struct Arm {
     /// Un octet par tranche de 16 octets de l'arène : elle porte du code traduit.
     pub code_map: *mut u8,
     pub helpers: [usize; 8],
+    /// Machine qui possède ce processeur (routines).
+    pub owner: usize,
     pub v5: bool,
     pub vectors: u32,
     /// Registres de banque : r8-r14 du mode utilisateur, r8-r14 FIQ, r13-r14 des autres modes.
@@ -118,6 +120,7 @@ impl Arm {
             arena: std::ptr::null_mut(),
             code_map: std::ptr::null_mut(),
             helpers: [0; 8],
+            owner: 0,
             v5,
             vectors: if v5 { 0xFFFF_0000 } else { 0 },
             usr: [0; 7],

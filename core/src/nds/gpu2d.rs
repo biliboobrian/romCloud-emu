@@ -1,0 +1,720 @@
+//! Moteurs 2D A et B : fonds (texte, affines, étendus, grande image), objets, fenêtres, mélanges,
+//! capture, luminosité générale. Une ligne à la fois ; couleurs internes : 6 bits par composante
+//! (0x00BBGGRR).
+use super::bus::get;
+use super::mem::{Mem, Zone, BANKS};
+
+pub const W: usize = 256;
+pub const H: usize = 192;
+
+/// Couleur du fond de plan : 5 ; OBJ : 4 ; BG : 0-3 (bits 24-26).
+const LAYER: u32 = 24;
+const SEMI: u32 = 1 << 27;
+const OPAQUE: u32 = 1 << 31;
+
+pub struct Gpu {
+    pub regs: [[u8; 0x70]; 2],
+    pub powcnt: u16,
+    /// Points de référence internes (BG2 x, y, BG3 x, y) de chaque moteur.
+    affine: [[i32; 4]; 2],
+    /// Image : écran du haut puis écran du bas.
+    pub frame: Vec<u32>,
+    /// Ligne en cours du moteur (avant luminosité).
+    lines: [[u32; W]; 2],
+    obj: Box<ObjLine>,
+    bg: Vec<[u32; W]>,
+    pub fifo: Vec<u16>,
+    capture: bool,
+    mosaic_y: [[u32; 2]; 2],
+}
+
+struct ObjLine {
+    color: [u32; W],
+    prio: [u8; W],
+    /// Opacité des objets bitmap (0 : objet ordinaire).
+    alpha: [u8; W],
+    window: [bool; W],
+}
+
+fn rgb6(c: u16) -> u32 {
+    let e = |v: u32| v << 1 | v >> 4;
+    e(c as u32 & 31) | e(c as u32 >> 5 & 31) << 8 | e(c as u32 >> 10 & 31) << 16
+}
+fn rgb8(c: u32) -> u32 {
+    let c = c & 0x3F3F3F;
+    0xFF00_0000 | c << 2 | c >> 4 & 0x030303
+}
+
+impl Gpu {
+    pub fn new() -> Gpu {
+        Gpu {
+            regs: [[0; 0x70]; 2],
+            powcnt: 0x820F,
+            affine: [[0; 4]; 2],
+            frame: vec![0xFF00_0000; W * H * 2],
+            lines: [[0; W]; 2],
+            obj: Box::new(ObjLine { color: [0; W], prio: [4; W], alpha: [0; W], window: [false; W] }),
+            bg: vec![[0; W]; 4],
+            fifo: Vec::new(),
+            capture: false,
+            mosaic_y: [[0; 2]; 2],
+        }
+    }
+    pub fn reg16(&self, e: usize, r: usize) -> u16 {
+        u16::from_le_bytes([self.regs[e][r], self.regs[e][r + 1]])
+    }
+    fn reg32(&self, e: usize, r: usize) -> u32 {
+        self.reg16(e, r) as u32 | (self.reg16(e, r + 2) as u32) << 16
+    }
+    pub fn read_reg(&self, e: usize, r: usize) -> u16 {
+        match r {
+            // Écriture seule.
+            0x10..=0x47 | 0x4C | 0x4E | 0x54..=0x5F | 0x68..=0x6B => 0,
+            _ => self.reg16(e, r),
+        }
+    }
+    pub fn write_reg(&mut self, e: usize, r: usize, v: u16, m: u16) {
+        if e == 1 && (0x60..0x6C).contains(&r) {
+            return;
+        }
+        if r == 0x68 || r == 0x6A {
+            self.fifo.push(v);
+            return;
+        }
+        let n = self.reg16(e, r) & !m | v & m;
+        self.regs[e][r..r + 2].copy_from_slice(&n.to_le_bytes());
+        match r {
+            0x28..=0x2F => self.reload_affine(e, 0, (r - 0x28) / 4),
+            0x38..=0x3F => self.reload_affine(e, 1, (r - 0x38) / 4),
+            _ => {}
+        }
+    }
+    fn reload_affine(&mut self, e: usize, bg: usize, axis: usize) {
+        let v = self.reg32(e, 0x28 + bg * 0x10 + axis * 4);
+        self.affine[e][bg * 2 + axis] = (v << 4) as i32 >> 4;
+    }
+    /// Début d'une image (fin du VBlank).
+    pub fn frame_start(&mut self) {
+        for e in 0..2 {
+            for bg in 0..2 {
+                self.reload_affine(e, bg, 0);
+                self.reload_affine(e, bg, 1);
+            }
+            self.mosaic_y[e] = [0; 2];
+        }
+        // La capture commence avec l'image.
+        self.capture = self.reg32(0, 0x64) & 0x8000_0000 != 0;
+    }
+    pub fn capture_end(&mut self) {
+        if self.capture {
+            self.capture = false;
+            self.regs[0][0x67] &= 0x7F;
+        }
+    }
+    /// La ligne de 3D est-elle utile (fond 0 en 3D ou capture) ?
+    pub fn wants_3d(&self) -> bool {
+        self.reg32(0, 0) & 8 != 0 && self.reg32(0, 0) & 0x100 != 0 || self.capture
+    }
+
+    /// Une ligne des deux écrans ; `gx` : ligne de 3D (6 bits par composante, opacité 0-31 en 24-28).
+    pub fn line(&mut self, y: usize, m: &mut Mem, pal: &[u8], oam: &[u8], gx: &[u32]) {
+        for e in 0..2 {
+            self.mosaic_y[e][0] = y as u32;
+            let on = self.powcnt & if e == 0 { 2 } else { 0x200 } != 0 && self.powcnt & 1 != 0;
+            let dispcnt = self.reg32(e, 0);
+            let mode = if e == 0 { dispcnt >> 16 & 3 } else { dispcnt >> 16 & 1 };
+            let capture = e == 0 && self.capture;
+            if on && (mode == 1 || capture) {
+                self.graphics(e, y, m, &pal[e * 0x400..e * 0x400 + 0x400], &oam[e * 0x400..e * 0x400 + 0x400], gx);
+            }
+            let mut out = [0x3F3F3Fu32; W];
+            if on {
+                match mode {
+                    1 => out = self.lines[e],
+                    2 => {
+                        let (base, size) = BANKS[(dispcnt >> 18 & 3) as usize];
+                        for (x, o) in out.iter_mut().enumerate() {
+                            *o = rgb6(m.r16((base + (((y * W + x) * 2) as u32 & (size - 1))) as usize));
+                        }
+                    }
+                    3 => {
+                        for (x, o) in out.iter_mut().enumerate() {
+                            *o = rgb6(self.fifo.get(x).copied().unwrap_or(0));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                out = [0; W];
+            }
+            if capture {
+                self.capture_line(y, m, gx);
+            }
+            self.advance_affine(e);
+            // Luminosité générale.
+            let mb = self.reg16(e, 0x6C);
+            let f = (mb as u32 & 31).min(16);
+            let top = (self.powcnt & 0x8000 != 0) == (e == 0);
+            let start = if top { 0 } else { W * H } + y * W;
+            let dst = &mut self.frame[start..start + W];
+            match mb >> 14 {
+                1 if f > 0 && on => {
+                    for (d, &c) in dst.iter_mut().zip(&out) {
+                        *d = rgb8(bright_up(c, f));
+                    }
+                }
+                2 if f > 0 && on => {
+                    for (d, &c) in dst.iter_mut().zip(&out) {
+                        *d = rgb8(bright_down(c, f));
+                    }
+                }
+                _ => {
+                    for (d, &c) in dst.iter_mut().zip(&out) {
+                        *d = rgb8(c);
+                    }
+                }
+            }
+        }
+        if self.reg32(0, 0) >> 16 & 3 == 3 {
+            self.fifo.clear();
+        }
+    }
+
+    fn advance_affine(&mut self, e: usize) {
+        for bg in 0..2 {
+            let pb = self.reg16(e, 0x22 + bg * 0x10) as i16 as i32;
+            let pd = self.reg16(e, 0x26 + bg * 0x10) as i16 as i32;
+            self.affine[e][bg * 2] += pb;
+            self.affine[e][bg * 2 + 1] += pd;
+        }
+    }
+
+    fn capture_line(&mut self, y: usize, m: &mut Mem, gx: &[u32]) {
+        let c = self.reg32(0, 0x64);
+        let (w, h) = [(128, 128), (256, 64), (256, 128), (256, 192)][(c >> 20 & 3) as usize];
+        if y >= h {
+            return;
+        }
+        let bank = (c >> 16 & 3) as usize;
+        // La banque d'arrivée doit être en mode LCDC.
+        if m.vramcnt[bank] & 0x87 != 0x80 {
+            return;
+        }
+        let dispcnt = self.reg32(0, 0);
+        let (eva, evb) = ((c & 31).min(16), (c >> 8 & 31).min(16));
+        let woff = (c >> 18 & 3) * 0x8000;
+        let vram_mode = dispcnt >> 16 & 3 == 2;
+        let roff = if vram_mode { 0 } else { (c >> 26 & 3) * 0x8000 };
+        let rbank = BANKS[(dispcnt >> 18 & 3) as usize].0;
+        let hofs = self.reg16(0, 0x10) as usize & 0x1FF;
+        let _ = hofs;
+        for x in 0..w {
+            let a = if c & 1 << 24 != 0 {
+                let p = gx[x];
+                (p >> 1 & 31) | (p >> 9 & 31) << 5 | (p >> 17 & 31) << 10 | if p >> 24 & 31 != 0 { 0x8000 } else { 0 }
+            } else {
+                let p = self.lines[0][x];
+                (p >> 1 & 31) | (p >> 9 & 31) << 5 | (p >> 17 & 31) << 10 | 0x8000
+            };
+            let at = (y * W + x) as u32 * 2;
+            let b = if c & 1 << 25 != 0 { self.fifo.get(x).copied().unwrap_or(0) } else { m.r16((rbank + ((roff + at) & 0x1_FFFF)) as usize) } as u32;
+            let v = match c >> 29 & 3 {
+                0 => a,
+                1 => b,
+                _ => {
+                    let (aa, ba) = (a >> 15, b >> 15);
+                    let f = |s: u32| (((a >> s & 31) * aa * eva + (b >> s & 31) * ba * evb + 8) >> 4).min(31) << s;
+                    let alpha = (aa != 0 && eva > 0) || (ba != 0 && evb > 0);
+                    f(0) | f(5) | f(10) | (alpha as u32) << 15
+                }
+            };
+            let d = BANKS[bank].0 + ((woff + (y * w + x) as u32 * 2) & 0x1_FFFF);
+            m.wr(d as usize, 2, v);
+        }
+    }
+
+    // --- Composition ---
+
+    fn graphics(&mut self, e: usize, y: usize, m: &Mem, pal: &[u8], oam: &[u8], gx: &[u32]) {
+        let dispcnt = self.reg32(e, 0);
+        let bgmode = dispcnt & 7;
+        let use3d = e == 0 && dispcnt & 8 != 0;
+        let forced = dispcnt & 0x80 != 0;
+        if forced {
+            self.lines[e] = [0x3F3F3F; W];
+            return;
+        }
+        let has_obj = dispcnt & 0x1000 != 0;
+        if has_obj {
+            self.objects(e, y, m, pal, oam, dispcnt);
+        }
+        let mut bg = std::mem::take(&mut self.bg);
+        let mut enabled = [false; 4];
+        for n in 0..4 {
+            if dispcnt >> (8 + n) & 1 == 0 {
+                continue;
+            }
+            enabled[n] = true;
+            let out = &mut bg[n];
+            match (n, bgmode) {
+                (0, _) if use3d => {
+                    let h = self.reg16(0, 0x10) as usize & 0x1FF;
+                    for (x, o) in out.iter_mut().enumerate() {
+                        let s = (x + h) & 0x1FF;
+                        let p = if s < W { gx[s] } else { 0 };
+                        *o = if p >> 24 & 31 != 0 { p & 0x3F3F3F | OPAQUE } else { 0 };
+                    }
+                }
+                (0, 6 | 7) if e == 0 => enabled[0] = false,
+                (0 | 1, 0..=5) => self.text(e, n, y, m, pal, out, dispcnt),
+                (2, 0 | 1 | 3) | (3, 0) => self.text(e, n, y, m, pal, out, dispcnt),
+                (2, 2 | 4) | (3, 1 | 2) => self.affine_bg(e, n, m, pal, out, dispcnt),
+                (2, 5) | (3, 3..=5) => self.extended(e, n, m, pal, out, dispcnt),
+                (2, 6) if e == 0 => self.large(e, m, pal, out),
+                _ => enabled[n] = false,
+            }
+        }
+        self.bg = bg;
+        let win = self.windows(e, y, dispcnt, has_obj);
+        let backdrop = rgb6(u16::from_le_bytes([pal[0], pal[1]])) | 5 << LAYER;
+        let mut top = [backdrop; W];
+        let mut second = [backdrop; W];
+        for p in (0..4u8).rev() {
+            for n in (0..4).rev() {
+                if !enabled[n] || self.reg16(e, 8 + 2 * n) as u8 & 3 != p {
+                    continue;
+                }
+                let bit = 1u8 << n;
+                let tag = (n as u32) << LAYER;
+                for x in 0..W {
+                    let c = self.bg[n][x];
+                    if c & OPAQUE != 0 && win[x] & bit != 0 {
+                        second[x] = top[x];
+                        top[x] = c & 0x3F3F3F | tag;
+                    }
+                }
+            }
+            if has_obj {
+                for x in 0..W {
+                    if self.obj.prio[x] == p && win[x] & 16 != 0 {
+                        second[x] = top[x];
+                        top[x] = self.obj.color[x] | 4 << LAYER;
+                    }
+                }
+            }
+        }
+        // Mélanges.
+        let cnt = self.reg16(e, 0x50) as u32;
+        let ab = self.reg16(e, 0x52) as u32;
+        let (eva, evb) = ((ab & 31).min(16), (ab >> 8 & 31).min(16));
+        let evy = (self.reg16(e, 0x54) as u32 & 31).min(16);
+        let mode = cnt >> 6 & 3;
+        let h3 = self.reg16(0, 0x10) as usize & 0x1FF;
+        let out = &mut self.lines[e];
+        for x in 0..W {
+            let (a, b) = (top[x], second[x]);
+            let (la, lb) = (a >> LAYER & 7, b >> LAYER & 7);
+            let target2 = cnt >> (8 + lb) & 1 != 0;
+            out[x] = if la == 4 && (a & SEMI != 0 || self.obj.alpha[x] != 0) && target2 {
+                let al = self.obj.alpha[x] as u32;
+                if al != 0 {
+                    blend(a, b, al, 16 - al)
+                } else {
+                    blend(a, b, eva, evb)
+                }
+            } else if la == 0 && use3d && target2 && gx[(x + h3) & 0xFF] >> 24 & 31 < 31 {
+                let al = (gx[(x + h3) & 0xFF] >> 24 & 31) + 1;
+                blend5(a, b, al, 32 - al)
+            } else if cnt >> la & 1 != 0 && win[x] & 32 != 0 {
+                match mode {
+                    1 if target2 => blend(a, b, eva, evb),
+                    2 => bright_up(a, evy),
+                    3 => bright_down(a, evy),
+                    _ => a,
+                }
+            } else {
+                a
+            } & 0x3F3F3F;
+        }
+    }
+
+    /// Couches permises par pixel : bits 0-3 fonds, 4 objets, 5 effets.
+    fn windows(&self, e: usize, y: usize, dispcnt: u32, has_obj: bool) -> [u8; W] {
+        if dispcnt >> 13 & 7 == 0 {
+            return [0x3F; W];
+        }
+        let (inn, outn) = (self.reg16(e, 0x48), self.reg16(e, 0x4A));
+        let mut w = [outn as u8 & 0x3F; W];
+        if dispcnt & 0x8000 != 0 && has_obj {
+            for (x, v) in w.iter_mut().enumerate() {
+                if self.obj.window[x] {
+                    *v = (outn >> 8) as u8 & 0x3F;
+                }
+            }
+        }
+        for n in [1usize, 0] {
+            if dispcnt >> (13 + n) & 1 == 0 {
+                continue;
+            }
+            let (h, v) = (self.reg16(e, 0x40 + 2 * n), self.reg16(e, 0x44 + 2 * n));
+            let (y1, y2) = ((v >> 8) as usize, (v & 0xFF) as usize);
+            let inside = if y1 <= y2 { y >= y1 && y < y2 } else { y >= y1 || y < y2 };
+            if !inside {
+                continue;
+            }
+            let (x1, x2) = ((h >> 8) as usize, (h & 0xFF) as usize);
+            let bits = (inn >> (8 * n)) as u8 & 0x3F;
+            if x1 <= x2 {
+                w[x1..x2].fill(bits);
+                // x2 = 0 avec x1 = 0 : fenêtre vide.
+            } else {
+                w[x1..].fill(bits);
+                w[..x2].fill(bits);
+            }
+        }
+        w
+    }
+
+    fn mosaic(&self, e: usize, obj: bool) -> (usize, usize) {
+        let m = self.reg16(e, 0x4C) as usize;
+        let m = if obj { m >> 8 } else { m };
+        ((m & 15) + 1, (m >> 4 & 15) + 1)
+    }
+
+    fn zones<'a>(&self, e: usize, m: &'a Mem) -> (&'a Zone, &'a Zone) {
+        if e == 0 {
+            (&m.abg, &m.abgext)
+        } else {
+            (&m.bbg, &m.bbgext)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text(&self, e: usize, n: usize, y: usize, m: &Mem, pal: &[u8], out: &mut [u32; W], dispcnt: u32) {
+        let (z, ext) = self.zones(e, m);
+        let cnt = self.reg16(e, 8 + 2 * n) as u32;
+        let (hofs, vofs) = (self.reg16(e, 0x10 + 4 * n) as u32 & 0x1FF, self.reg16(e, 0x12 + 4 * n) as u32 & 0x1FF);
+        let (mw, mh) = if cnt & 0x40 != 0 { self.mosaic(e, false) } else { (1, 1) };
+        let y = (y - y % mh) as u32;
+        let (cb, sb) = if e == 0 { ((dispcnt >> 24 & 7) << 16, (dispcnt >> 27 & 7) << 16) } else { (0, 0) };
+        let chars = cb + (cnt >> 2 & 15) * 0x4000;
+        let mut map = sb + (cnt >> 8 & 31) * 0x800;
+        let (wide, tall) = (cnt & 0x4000 != 0, cnt & 0x8000 != 0);
+        let ty = (y + vofs) & if tall { 511 } else { 255 };
+        if ty >= 256 {
+            map += if wide { 0x1000 } else { 0x800 };
+        }
+        let row = map + (ty >> 3 & 31) * 64;
+        let deep = cnt & 0x80 != 0;
+        let extpal = deep && dispcnt & 1 << 30 != 0;
+        let slot = if n < 2 && cnt & 0x2000 != 0 { n + 2 } else { n };
+        let mut x = 0usize;
+        while x < W {
+            let tx = (x as u32 + hofs) & if wide { 511 } else { 255 };
+            let entry = m.r16(z.off(row + (tx >> 3 & 31) * 2 + if tx >= 256 { 0x800 } else { 0 })) as u32;
+            let fine = tx & 7;
+            let count = (8 - fine as usize).min(W - x);
+            let line = if entry & 0x800 != 0 { 7 - (ty & 7) } else { ty & 7 };
+            let hflip = entry & 0x400 != 0;
+            let span = &mut out[x..x + count];
+            if deep {
+                let at = z.off(chars + (entry & 0x3FF) * 64 + line * 8);
+                for (k, o) in span.iter_mut().enumerate() {
+                    let px = fine + k as u32;
+                    let c = m.r8(at + if hflip { 7 - px } else { px } as usize) as u32;
+                    *o = if c == 0 {
+                        0
+                    } else if extpal {
+                        rgb6(m.r16(ext.off(slot as u32 * 0x2000 + (entry >> 12) * 512 + c * 2))) | OPAQUE
+                    } else {
+                        rgb6(get(pal, c as usize * 2, 2) as u16) | OPAQUE
+                    };
+                }
+            } else {
+                let data = m.r32(z.off(chars + (entry & 0x3FF) * 32 + line * 4));
+                if data == 0 {
+                    span.fill(0);
+                } else {
+                    let bank = (entry >> 12) * 16;
+                    for (k, o) in span.iter_mut().enumerate() {
+                        let px = fine + k as u32;
+                        let c = data >> (if hflip { 7 - px } else { px } * 4) & 15;
+                        *o = if c == 0 { 0 } else { rgb6(get(pal, ((bank + c) * 2) as usize, 2) as u16) | OPAQUE };
+                    }
+                }
+            }
+            x += count;
+        }
+        if mw > 1 {
+            for x in 0..W {
+                out[x] = out[x - x % mw];
+            }
+        }
+    }
+
+    /// Suite des points d'un fond affine : appelle `f(x, u, v)` (coordonnées entières).
+    fn walk(&self, e: usize, n: usize, cnt: u32, out: &mut [u32; W], f: impl Fn(i32, i32) -> u32) {
+        let b = n - 2;
+        let (mw, mh) = if cnt & 0x40 != 0 { self.mosaic(e, false) } else { (1, 1) };
+        let (mut u, mut v) = (self.affine[e][b * 2], self.affine[e][b * 2 + 1]);
+        if mh > 1 {
+            // Ligne de la mosaïque : recul au premier multiple.
+            let back = self.mosaic_y[e][0] as i32 % mh as i32;
+            u -= back * self.reg16(e, 0x22 + b * 0x10) as i16 as i32;
+            v -= back * self.reg16(e, 0x26 + b * 0x10) as i16 as i32;
+        }
+        let (pa, pc) = (self.reg16(e, 0x20 + b * 0x10) as i16 as i32, self.reg16(e, 0x24 + b * 0x10) as i16 as i32);
+        for x in 0..W {
+            out[x] = if mw > 1 && x % mw != 0 { out[x - 1] } else { f(u >> 8, v >> 8) };
+            u += pa;
+            v += pc;
+        }
+    }
+
+    fn affine_bg(&self, e: usize, n: usize, m: &Mem, pal: &[u8], out: &mut [u32; W], dispcnt: u32) {
+        let (z, _) = self.zones(e, m);
+        let cnt = self.reg16(e, 8 + 2 * n) as u32;
+        let (cb, sb) = if e == 0 { ((dispcnt >> 24 & 7) << 16, (dispcnt >> 27 & 7) << 16) } else { (0, 0) };
+        let chars = cb + (cnt >> 2 & 15) * 0x4000;
+        let map = sb + (cnt >> 8 & 31) * 0x800;
+        let size = 128i32 << (cnt >> 14 & 3);
+        let wrap = cnt & 0x2000 != 0;
+        self.walk(e, n, cnt, out, |u, v| {
+            if !wrap && (u < 0 || v < 0 || u >= size || v >= size) {
+                return 0;
+            }
+            let (u, v) = ((u & (size - 1)) as u32, (v & (size - 1)) as u32);
+            let t = m.r8(z.off(map + (v >> 3) * (size as u32 >> 3) + (u >> 3))) as u32;
+            let c = m.r8(z.off(chars + t * 64 + (v & 7) * 8 + (u & 7))) as usize;
+            if c == 0 {
+                0
+            } else {
+                rgb6(get(pal, c * 2, 2) as u16) | OPAQUE
+            }
+        });
+    }
+
+    fn extended(&self, e: usize, n: usize, m: &Mem, pal: &[u8], out: &mut [u32; W], dispcnt: u32) {
+        let (z, ext) = self.zones(e, m);
+        let cnt = self.reg16(e, 8 + 2 * n) as u32;
+        let wrap = cnt & 0x2000 != 0;
+        if cnt & 0x80 == 0 {
+            let (cb, sb) = if e == 0 { ((dispcnt >> 24 & 7) << 16, (dispcnt >> 27 & 7) << 16) } else { (0, 0) };
+            let chars = cb + (cnt >> 2 & 15) * 0x4000;
+            let map = sb + (cnt >> 8 & 31) * 0x800;
+            let size = 128i32 << (cnt >> 14 & 3);
+            let extpal = dispcnt & 1 << 30 != 0;
+            self.walk(e, n, cnt, out, |u, v| {
+                if !wrap && (u < 0 || v < 0 || u >= size || v >= size) {
+                    return 0;
+                }
+                let (u, v) = ((u & (size - 1)) as u32, (v & (size - 1)) as u32);
+                let t = m.r16(z.off(map + ((v >> 3) * (size as u32 >> 3) + (u >> 3)) * 2)) as u32;
+                let px = if t & 0x400 != 0 { 7 - (u & 7) } else { u & 7 };
+                let py = if t & 0x800 != 0 { 7 - (v & 7) } else { v & 7 };
+                let c = m.r8(z.off(chars + (t & 0x3FF) * 64 + py * 8 + px)) as u32;
+                if c == 0 {
+                    0
+                } else if extpal {
+                    rgb6(m.r16(ext.off(n as u32 * 0x2000 + (t >> 12) * 512 + c * 2))) | OPAQUE
+                } else {
+                    rgb6(get(pal, c as usize * 2, 2) as u16) | OPAQUE
+                }
+            });
+            return;
+        }
+        let (w, h) = [(128i32, 128i32), (256, 256), (512, 256), (512, 512)][(cnt >> 14 & 3) as usize];
+        let base = (cnt >> 8 & 31) * 0x4000;
+        let direct = cnt & 4 != 0;
+        self.walk(e, n, cnt, out, |u, v| {
+            if !wrap && (u < 0 || v < 0 || u >= w || v >= h) {
+                return 0;
+            }
+            let i = ((v & (h - 1)) * w + (u & (w - 1))) as u32;
+            if direct {
+                let c = m.r16(z.off(base + i * 2));
+                if c & 0x8000 != 0 {
+                    rgb6(c) | OPAQUE
+                } else {
+                    0
+                }
+            } else {
+                let c = m.r8(z.off(base + i)) as usize;
+                if c == 0 {
+                    0
+                } else {
+                    rgb6(get(pal, c * 2, 2) as u16) | OPAQUE
+                }
+            }
+        });
+    }
+
+    fn large(&self, e: usize, m: &Mem, pal: &[u8], out: &mut [u32; W]) {
+        let cnt = self.reg16(e, 12) as u32;
+        let (w, h) = if cnt & 0x4000 != 0 { (1024i32, 512i32) } else { (512, 1024) };
+        let wrap = cnt & 0x2000 != 0;
+        self.walk(e, 2, cnt, out, |u, v| {
+            if !wrap && (u < 0 || v < 0 || u >= w || v >= h) {
+                return 0;
+            }
+            let i = ((v & (h - 1)) * w + (u & (w - 1))) as u32;
+            let c = m.r8(m.abg.off(i)) as usize;
+            if c == 0 {
+                0
+            } else {
+                rgb6(get(pal, c * 2, 2) as u16) | OPAQUE
+            }
+        });
+    }
+
+    // --- Objets ---
+
+    fn objects(&mut self, e: usize, y: usize, m: &Mem, pal: &[u8], oam: &[u8], dispcnt: u32) {
+        let (z, ext) = if e == 0 { (&m.aobj, &m.aobjext) } else { (&m.bobj, &m.bobjext) };
+        self.mosaic_y[e][0] = y as u32;
+        let (mw, mh) = self.mosaic(e, true);
+        let o = &mut *self.obj;
+        o.prio.fill(4);
+        o.alpha.fill(0);
+        o.window.fill(false);
+        const SIZES: [[(u32, u32); 4]; 3] = [[(8, 8), (16, 16), (32, 32), (64, 64)], [(16, 8), (32, 8), (32, 16), (64, 32)], [(8, 16), (8, 32), (16, 32), (32, 64)]];
+        let opal = &pal[0x200..0x400];
+        for i in 0..128 {
+            let a0 = get(oam, i * 8, 2);
+            let affine = a0 & 0x100 != 0;
+            if !affine && a0 & 0x200 != 0 {
+                continue;
+            }
+            let shape = (a0 >> 14) as usize;
+            if shape == 3 {
+                continue;
+            }
+            let a1 = get(oam, i * 8 + 2, 2);
+            let (w, h) = SIZES[shape][(a1 >> 14) as usize];
+            let dbl = affine && a0 & 0x200 != 0;
+            let (bw, bh) = if dbl { (w * 2, h * 2) } else { (w, h) };
+            let line = (y as u32).wrapping_sub(a0 & 0xFF) & 0xFF;
+            if line >= bh {
+                continue;
+            }
+            let x0 = (a1 & 0x1FF) as i32 - if a1 & 0x100 != 0 { 512 } else { 0 };
+            if x0 + bw as i32 <= 0 {
+                continue;
+            }
+            let a2 = get(oam, i * 8 + 4, 2);
+            let mode = a0 >> 10 & 3;
+            let mosaic = a0 & 0x1000 != 0;
+            let line = if mosaic && mh > 1 { line.saturating_sub(y as u32 % mh as u32) } else { line };
+            let deep = a0 & 0x2000 != 0;
+            let prio = (a2 >> 10 & 3) as u8;
+            let tile = a2 & 0x3FF;
+            let palette = a2 >> 12;
+            if mode == 3 && palette == 0 {
+                continue;
+            }
+            // Position du départ et pas dans l'objet (8 bits de fraction).
+            let (mut u, mut v, pa, pc) = if affine {
+                let g = (a1 >> 9 & 31) as usize * 32;
+                let p = |k: usize| get(oam, g + 6 + 8 * k, 2) as u16 as i16 as i32;
+                let (pa, pb, pc, pd) = (p(0), p(1), p(2), p(3));
+                let (cx, cy) = (bw as i32 / 2, bh as i32 / 2);
+                let dy = line as i32 - cy;
+                ((w as i32 / 2 << 8) - cx * pa + dy * pb, (h as i32 / 2 << 8) - cx * pc + dy * pd, pa, pc)
+            } else {
+                let vv = if a1 & 0x2000 != 0 { h - 1 - line } else { line } as i32;
+                if a1 & 0x1000 != 0 {
+                    ((w as i32 - 1) << 8, vv << 8, -256, 0)
+                } else {
+                    (0, vv << 8, 256, 0)
+                }
+            };
+            // Rangement des tuiles.
+            let (base, pitch, bitmap) = if mode == 3 {
+                if dispcnt & 0x40 != 0 {
+                    (tile * if dispcnt & 1 << 22 != 0 { 256 } else { 128 }, w * 2, true)
+                } else if dispcnt & 0x20 != 0 {
+                    ((tile & 0x1F) * 0x10 + (tile & 0x3E0) * 0x80, 512, true)
+                } else {
+                    ((tile & 0x0F) * 0x10 + (tile & 0x3F0) * 0x80, 256, true)
+                }
+            } else if dispcnt & 0x10 != 0 {
+                (tile << (5 + (dispcnt >> 20 & 3)), w * if deep { 8 } else { 4 }, false)
+            } else {
+                (tile * 32, 1024, false)
+            };
+            for dx in 0..bw as i32 {
+                let x = x0 + dx;
+                if (0..W as i32).contains(&x) {
+                    let (mut uu, vv) = (u, v);
+                    if mosaic && mw > 1 {
+                        uu -= pa * (x % mw as i32).min(dx);
+                    }
+                    let (px, py) = (uu >> 8, vv >> 8);
+                    if px >= 0 && py >= 0 && px < w as i32 && py < h as i32 {
+                        let (px, py) = (px as u32, py as u32);
+                        let x = x as usize;
+                        let color = if bitmap {
+                            let c = m.r16(z.off(base + py * pitch + px * 2));
+                            if c & 0x8000 != 0 {
+                                rgb6(c) | OPAQUE
+                            } else {
+                                0
+                            }
+                        } else if deep {
+                            let c = m.r8(z.off(base + (py >> 3) * pitch + (px >> 3) * 64 + (py & 7) * 8 + (px & 7))) as u32;
+                            if c == 0 {
+                                0
+                            } else if dispcnt & 0x8000_0000 != 0 {
+                                rgb6(m.r16(ext.off(palette * 512 + c * 2))) | OPAQUE
+                            } else {
+                                rgb6(get(opal, c as usize * 2, 2) as u16) | OPAQUE
+                            }
+                        } else {
+                            let b = m.r8(z.off(base + (py >> 3) * pitch + (px >> 3) * 32 + (py & 7) * 4 + (px & 7) / 2)) as u32;
+                            let c = b >> ((px & 1) * 4) & 15;
+                            if c == 0 {
+                                0
+                            } else {
+                                rgb6(get(opal, ((palette * 16 + c) * 2) as usize, 2) as u16) | OPAQUE
+                            }
+                        };
+                        if color != 0 {
+                            if mode == 2 {
+                                o.window[x] = true;
+                            } else if prio < o.prio[x] {
+                                o.prio[x] = prio;
+                                o.color[x] = color & 0x3F3F3F | if mode == 1 { SEMI } else { 0 };
+                                o.alpha[x] = if mode == 3 { palette as u8 + 1 } else { 0 };
+                            }
+                        }
+                    }
+                }
+                u += pa;
+                v += pc;
+            }
+        }
+    }
+}
+
+fn blend(a: u32, b: u32, ea: u32, eb: u32) -> u32 {
+    let f = |s: u32| (((a >> s & 63) * ea + (b >> s & 63) * eb + 8) >> 4).min(63) << s;
+    f(0) | f(8) | f(16)
+}
+fn blend5(a: u32, b: u32, ea: u32, eb: u32) -> u32 {
+    let f = |s: u32| (((a >> s & 63) * ea + (b >> s & 63) * eb + 16) >> 5).min(63) << s;
+    f(0) | f(8) | f(16)
+}
+fn bright_up(c: u32, f: u32) -> u32 {
+    let g = |s: u32| {
+        let v = c >> s & 63;
+        (v + ((63 - v) * f + 8 >> 4)) << s
+    };
+    g(0) | g(8) | g(16)
+}
+fn bright_down(c: u32, f: u32) -> u32 {
+    let g = |s: u32| {
+        let v = c >> s & 63;
+        (v - (v * f + 7 >> 4)) << s
+    };
+    g(0) | g(8) | g(16)
+}
