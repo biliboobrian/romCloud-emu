@@ -1088,3 +1088,44 @@ pub mod testing {
         assert_eq!(bad, 0);
     }
 }
+
+#[cfg(test)]
+mod arm64 {
+    use cranelift_codegen::control::ControlPlane;
+    use cranelift_codegen::settings::{self, Configurable};
+    use cranelift_codegen::Context;
+
+    /// Le code de tous les processeurs se traduit aussi pour ARM64, sans relocalisation.
+    #[test]
+    fn compiles() {
+        let Ok(b) = cranelift_codegen::isa::lookup_by_name("aarch64-unknown-linux-gnu") else { panic!("ARM64 absent") };
+        let mut f = settings::builder();
+        f.set("opt_level", "none").unwrap();
+        f.set("enable_probestack", "false").unwrap();
+        f.set("preserve_frame_pointers", "true").unwrap();
+        let isa = b.finish(settings::Flags::new(f)).unwrap();
+        let mut rng = super::testing::Rng(0x1234_5678_9ABC_DEF1);
+        let mut n = 0;
+        for _ in 0..1500 {
+            let code: Vec<u8> = (0..64).map(|_| rng.next() as u8).collect();
+            let byte = |a: u32| code[(a & 63) as usize];
+            let word = |a: u32| (byte(a) as u16) << 8 | byte(a + 1) as u16;
+            let funcs = [
+                super::build::<super::super::m6502::M6502<0>>(&*isa, &byte, 0, 6, 0).func,
+                super::build::<super::super::m6502::M6502<2>>(&*isa, &byte, 0, 6, 0).func,
+                super::build::<super::super::m6809::M6809>(&*isa, &byte, 0, 6, 0).func,
+                super::build::<super::super::sh2::Sh2>(&*isa, &byte, 0, 6, 0).func,
+                super::build::<super::super::v30::V30>(&*isa, &|a| if byte(a) == 0xC8 { 0x90 } else { byte(a) }, 0, 6, 0).func,
+                crate::md::recomp::build_opt(&*isa, &word, 0, 6, crate::md::recomp::Opts { exact: true, direct: true }).func,
+                crate::md::z80_recomp::build_opt(&*isa, &|a| byte(a as u32), 0, 6, crate::md::z80_recomp::Opts { exact: true, direct: true }).func,
+            ];
+            for func in funcs {
+                let mut ctx = Context::for_function(func);
+                let c = ctx.compile(&*isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner)).unwrap();
+                assert!(c.buffer.relocs().is_empty());
+                n += 1;
+            }
+        }
+        println!("{n} blocs traduits pour ARM64");
+    }
+}
