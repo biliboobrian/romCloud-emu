@@ -17,6 +17,8 @@ pub struct Gpu {
     mask_bits: u32,
     e: [u32; 8],
     pub irq: bool,
+    /// Désactivation des textures permise (GP1 09).
+    allow_tex_off: bool,
     start: (u32, u32),
     pub x_range: (u32, u32),
     pub y_range: (u32, u32),
@@ -47,6 +49,7 @@ impl Gpu {
             mask_bits: 0,
             e: [0; 8],
             irq: false,
+            allow_tex_off: false,
             start: (0, 0),
             x_range: (0x200, 0xC00),
             y_range: (0x10, 0x100),
@@ -244,7 +247,7 @@ impl Gpu {
                 if textured {
                     let pg = w[1 + stride + 1] >> 16;
                     self.stat = self.stat & !0x1FF | pg & 0x1FF;
-                    self.stat = self.stat & !0x8000 | (pg & 0x800) << 4;
+                    self.tex_off(pg);
                 }
                 self.raster.exec(w);
             }
@@ -286,7 +289,8 @@ impl Gpu {
                 self.e[(op & 7) as usize] = w[0] & 0xFF_FFFF;
                 match op {
                     0xE1 => {
-                        self.stat = self.stat & !0x87FF | w[0] & 0x7FF | (w[0] & 0x800) << 4;
+                        self.stat = self.stat & !0x7FF | w[0] & 0x7FF;
+                        self.tex_off(w[0]);
                         self.update_skip();
                     }
                     0xE6 => {
@@ -298,6 +302,13 @@ impl Gpu {
                 self.raster.exec(w);
             }
             _ => {}
+        }
+    }
+
+    fn tex_off(&mut self, page: u32) {
+        self.stat &= !0x8000;
+        if self.allow_tex_off {
+            self.stat |= (page & 0x800) << 4;
         }
     }
 
@@ -341,6 +352,7 @@ impl Gpu {
                 self.stat = self.stat & !0x7F_4000 | (v & 0x3F) << 17 | (v & 0x40) << 10 | (v & 0x80) << 7;
                 self.update_skip();
             }
+            9 => self.allow_tex_off = v & 1 != 0,
             0x10..=0x1F => {
                 self.read_latch = match v & 7 {
                     2 => self.e[2] & 0xF_FFFF,

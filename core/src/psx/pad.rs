@@ -223,7 +223,7 @@ impl Sio {
                 let factor = [1, 1, 16, 64][(self.mode & 3) as usize];
                 self.t_rx = now + (self.baud.max(16) as u64 * factor * 8).clamp(200, 20_000);
             }
-            8 => self.mode = v as u16,
+            8 => self.mode = v as u16 & 0x3F,
             10 => {
                 let v = v as u16;
                 if v & 0x40 != 0 {

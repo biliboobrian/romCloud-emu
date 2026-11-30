@@ -80,6 +80,8 @@ pub struct Bus {
     pub exit_code: Option<u32>,
     sio1: [u32; 4],
     gp0_buf: Vec<u32>,
+    /// Essais : journal des transferts et du lecteur.
+    pub trace: bool,
 }
 
 impl Bus {
@@ -116,6 +118,7 @@ impl Bus {
             exit_code: None,
             sio1: [0; 4],
             gp0_buf: Vec::new(),
+            trace: std::env::var_os("PSX_LOG").is_some(),
         }
     }
 
@@ -176,6 +179,13 @@ impl Bus {
 
     fn irq(&mut self, n: u32) {
         self.istat |= 1 << n;
+    }
+
+    /// Essais : état des interruptions et du lecteur.
+    pub fn state(&self) -> String {
+        let d: Vec<String> = self.dma.iter().map(|c| format!("{:X}/{:X}", c.chcr, c.bcr)).collect();
+        format!("
+IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask, self.dpcr, self.dicr, d.join(" "), self.cd.state())
     }
 
     pub fn events_reset(&mut self, cpu: &mut Cpu) {
@@ -256,12 +266,12 @@ impl Bus {
                 self.gpu.in_vblank = true;
                 self.vblank(true);
                 self.irq(IRQ_VBLANK);
+                self.gpu.field = if self.gpu.interlaced() { self.gpu.field ^ 1 } else { 0 };
+                self.gpu.update_skip();
                 self.frame_done = true;
             } else if self.line == top && self.gpu.in_vblank {
                 self.gpu.in_vblank = false;
                 self.vblank(false);
-                self.gpu.field = if self.gpu.interlaced() { self.gpu.field ^ 1 } else { 0 };
-                self.gpu.update_skip();
             }
         }
         // Durée en cycles du processeur, reste gardé.
@@ -516,7 +526,7 @@ impl Bus {
             }
             0x74 => {
                 let ack = v & 0x7F00_0000;
-                self.dicr = self.dicr & !ack & 0x7F00_0000 | v & 0x00FF_803F;
+                self.dicr = self.dicr & !ack & 0xFF00_0000 | v & 0x00FF_803F;
                 self.dicr_update();
             }
             _ if c < 7 => match off & 12 {
@@ -525,9 +535,13 @@ impl Bus {
                 _ => {
                     let v = if c == 6 { v & 0x5100_0000 | 2 } else { v & 0x7177_0703 };
                     self.dma[c].chcr = v;
+                    // Canal relancé pendant un transfert (déjà fait ici) : le nouveau le remplace.
                     if v & (1 << 24) == 0 {
                         self.dma[c].done = NEVER;
                     } else {
+                        if c != 0 && c != 1 {
+                            self.dma[c].done = NEVER;
+                        }
                         self.dma_start(cpu, c, now);
                     }
                 }
@@ -572,8 +586,8 @@ impl Bus {
             return;
         }
         let sync = ch.chcr >> 9 & 3;
-        // Départ manuel attendu, sauf pour le MDEC (demandé par le matériel).
-        if sync == 0 && ch.chcr & (1 << 28) == 0 && c > 1 {
+        // Départ manuel attendu, sauf pour le MDEC et le SPU (demandé par le matériel).
+        if sync == 0 && ch.chcr & (1 << 28) == 0 && c > 1 && c != 4 {
             return;
         }
         self.dma[c].chcr &= !(1 << 28);
@@ -599,6 +613,9 @@ impl Bus {
         };
         let from_ram = ch.chcr & 1 != 0;
         let mut a = ch.madr & 0x1F_FFFC;
+        if self.trace {
+            eprintln!("dma {c} madr {:X} bcr {:X} chcr {:X} t {now} busy {}", ch.madr, ch.bcr, ch.chcr, self.gpu.busy);
+        }
         match c {
             0 | 1 => {
                 self.mdec_pump(now);
@@ -656,7 +673,7 @@ impl Bus {
                     }
                     a = a.wrapping_add(step);
                 }
-                self.dma[4].done = now + words as u64 * 4 + 200;
+                self.dma[4].done = now + words as u64 * 16 + 16;
             }
             6 => {
                 for k in 0..words {
@@ -824,7 +841,17 @@ impl Bus {
                 v
             }
             0x810..=0x813 => self.gpu.read(),
-            0x814..=0x817 => self.gpu.status(now) >> ((off & 3) * 8),
+            0x814..=0x817 => {
+                let mut s = self.gpu.status(now);
+                // Transfert d'image en cours : pas prêt.
+                if self.dma[2].done > now && self.dma[2].done != NEVER {
+                    s &= !(1 << 26);
+                    if self.dma[2].chcr >> 9 & 3 == 1 {
+                        s &= !(1 << 28);
+                    }
+                }
+                s >> ((off & 3) * 8)
+            }
             0x820..=0x823 => {
                 let v = self.mdec.read();
                 self.mdec_pump(now);
@@ -879,8 +906,16 @@ impl Bus {
                 self.cd.run(now);
                 self.cd.write(off, v as u8, now);
             }
-            0x810..=0x813 => self.gpu.gp0(v, now),
+            0x810..=0x813 => {
+                if self.trace {
+                    eprintln!("gp0 {v:08X} field {} line {}", self.gpu.field, self.line);
+                }
+                self.gpu.gp0(v, now);
+            }
             0x814..=0x817 => {
+                if self.trace {
+                    eprintln!("gp1 {v:08X} field {} line {}", self.gpu.field, self.line);
+                }
                 self.sync_timers(now);
                 self.gpu.gp1(v, now);
             }

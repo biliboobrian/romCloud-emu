@@ -976,17 +976,7 @@ impl Emitter<'_, '_> {
                 // LWCz, SWCz d'un coprocesseur absent : autorisé, l'accès a lieu ; sinon exception.
                 let n = (op >> 26) & 3;
                 let sr = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, o::COP0 + 4 * SR as i32);
-                let u = if n == 0 {
-                    // COP0 : toujours utilisable en mode noyau.
-                    let cu = self.b.ins().ushr_imm_s(sr, 28);
-                    let cu = self.b.ins().band_imm_u(cu, 1);
-                    let um = self.b.ins().band_imm_u(sr, 2);
-                    let k = self.b.ins().icmp_imm_u(IntCC::Equal, um, 0);
-                    let k = self.cond01(k);
-                    self.b.ins().bor(cu, k)
-                } else {
-                    self.b.ins().band_imm_u(sr, 1 << (28 + n) as i64)
-                };
+                let u = self.b.ins().band_imm_u(sr, 1i64 << (28 + n));
                 let bad = self.cold();
                 let ok = self.b.create_block();
                 let (va, ka) = self.vaddr(rs, simm);

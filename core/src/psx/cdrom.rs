@@ -115,6 +115,10 @@ impl Cdrom {
         }
     }
 
+    pub fn state(&self) -> String {
+        format!("CD {:?} pos {} mode {:X} int {}/{:X} file {} attente {} commande {:?}", self.drive, self.pos, self.mode, self.int_flag, self.int_enable, self.queue.len(), self.pending.is_some(), self.cmd)
+    }
+
     pub fn next_event(&self) -> u64 {
         self.t_cmd.min(self.t_second).min(self.t_sector).min(self.t_deliver)
     }

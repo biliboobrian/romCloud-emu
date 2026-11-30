@@ -26,6 +26,8 @@ pub struct Mdec {
     blocks: [[i8; 64]; 6],
     /// Macroblocs (ou blocs) produits depuis la dernière remise à zéro du compte.
     pub produced: u32,
+    /// Une commande a été reçue depuis la remise à zéro.
+    used: bool,
 }
 
 fn clamp9(v: i32) -> i8 {
@@ -52,6 +54,7 @@ impl Mdec {
             coef: [0; 64],
             blocks: [[0; 64]; 6],
             produced: 0,
+            used: false,
         }
     }
 
@@ -93,7 +96,7 @@ impl Mdec {
         }
         s |= (self.flags >> 25 & 15) << 23;
         s |= ((self.block as u32 + 4) % 6) << 16;
-        s | if self.cmd == 0 { 0xFFFF } else { self.remaining.wrapping_sub(1) & 0xFFFF }
+        s | self.remaining.wrapping_sub(self.used as u32) & 0xFFFF
     }
 
     pub fn write(&mut self, v: u32) {
@@ -107,6 +110,7 @@ impl Mdec {
                 _ => 0,
             };
             self.cmd = v >> 29;
+            self.used = true;
             self.block = 0;
             self.started = false;
             if self.remaining == 0 {
@@ -131,8 +135,8 @@ impl Mdec {
                 }
                 3 => {
                     for (i, w) in self.params.iter().enumerate().take(32) {
-                        self.scale[i * 2] = (*w as i16 as i32) >> 3;
-                        self.scale[i * 2 + 1] = ((*w >> 16) as i16 as i32) >> 3;
+                        self.scale[i * 2] = *w as i16 as i32;
+                        self.scale[i * 2 + 1] = (*w >> 16) as i16 as i32;
                     }
                 }
                 _ => {}
@@ -185,24 +189,25 @@ impl Mdec {
     }
 
     fn idct(&self) -> [i8; 64] {
-        let mut t = [0i32; 64];
+        // Deux passes exactes, un seul arrondi à la fin.
+        let mut t = [0i64; 64];
         let mut out = [0i8; 64];
         for v in 0..8 {
             for x in 0..8 {
-                let mut s = 0;
+                let mut s = 0i64;
                 for u in 0..8 {
-                    s += self.coef[v * 8 + u] * self.scale[u * 8 + x];
+                    s += self.coef[v * 8 + u] as i64 * self.scale[u * 8 + x] as i64;
                 }
-                t[v * 8 + x] = (s + 0x4000) >> 15;
+                t[v * 8 + x] = s;
             }
         }
         for x in 0..8 {
             for y in 0..8 {
-                let mut s = 0;
+                let mut s = 0i64;
                 for v in 0..8 {
-                    s += t[v * 8 + x] * self.scale[v * 8 + y];
+                    s += t[v * 8 + x] * self.scale[v * 8 + y] as i64;
                 }
-                out[y * 8 + x] = clamp9((s + 0x4000) >> 15);
+                out[y * 8 + x] = clamp9(((s >> 32) + (s >> 31 & 1)) as i32);
             }
         }
         out
@@ -242,13 +247,13 @@ impl Mdec {
                 let c = (y >> 1) * 8 + (x >> 1);
                 let (cr, cb) = (self.blocks[0][c] as i32, self.blocks[1][c] as i32);
                 let l = self.blocks[2 + (y >> 3) * 2 + (x >> 3)][(y & 7) * 8 + (x & 7)] as i32;
-                let r = clamp9(l + ((359 * cr + 0x80) >> 8)) as u8 ^ flip;
-                let g = clamp9(l + ((((-88 * cb) & !0x1F) + ((-183 * cr) & !7) + 0x80) >> 8)) as u8 ^ flip;
-                let b = clamp9(l + ((454 * cb + 0x80) >> 8)) as u8 ^ flip;
+                let r = clamp9(l + ((359 * cr) >> 8)) as u8 ^ flip;
+                let g = clamp9(l + ((((-88 * cb) & !0x1F) + ((-183 * cr) & !7)) >> 8)) as u8 ^ flip;
+                let b = clamp9(l + ((454 * cb) >> 8)) as u8 ^ flip;
                 if deep {
                     d.extend_from_slice(&[r, g, b]);
                 } else {
-                    let f = |v: u8| (v as u16) >> 3;
+                    let f = |v: u8| ((v as u16 + 4) >> 3).min(31);
                     d.extend_from_slice(&(f(r) | f(g) << 5 | f(b) << 10 | a).to_le_bytes());
                 }
             }

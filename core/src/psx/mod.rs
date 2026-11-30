@@ -461,8 +461,12 @@ impl Machine for Psx {
             self.run.mem.cd.sectors,
             self.run.cpu.pc
         );
+        s.push_str(&self.run.mem.state());
         if self.tty {
             s.push_str(&format!("\n--- sortie du programme ---\n{}", self.tty()));
+        }
+        if let Ok(p) = std::env::var("PSX_RAM") {
+            let _ = std::fs::write(p, &self.run.mem.ram);
         }
         if let Ok(p) = std::env::var("PSX_VRAM") {
             let d: Vec<u8> = self.run.mem.gpu.raster.vram.iter().flat_map(|v| v.to_le_bytes()).collect();

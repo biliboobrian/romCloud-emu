@@ -521,7 +521,7 @@ impl Cpu {
             }
             48..=51 | 56..=59 => {
                 let n = (op >> 26) & 3;
-                if !self.cop_ok(n) {
+                if self.cop0[SR] & (1 << (28 + n)) == 0 {
                     exc!(EXC_CPU, n);
                 }
                 let a = s.wrapping_add(simm);
