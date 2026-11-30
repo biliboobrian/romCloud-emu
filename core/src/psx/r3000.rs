@@ -135,7 +135,7 @@ impl Timing {
             18 => {
                 self.cyc = self.cyc.max(self.gte);
                 if op & (1 << 25) != 0 {
-                    self.gte = self.cyc + gte::cycles(op);
+                    self.gte = self.cyc + gte::cycles(op) - 1;
                 }
             }
             50 | 58 => {
@@ -310,6 +310,8 @@ impl Cpu {
             exc!(EXC_ADEL, 0);
         }
         let Some(op) = m.fetch(pc) else { exc!(EXC_IBE, 0) };
+        // Le champ CE de CAUSE recopie les bits 26-27 de l'instruction fautive.
+        let ce = op >> 26 & 3;
         t.account(op, fetch_cost(pc));
         let cyc = t.cyc;
         self.pc = after;
@@ -368,8 +370,8 @@ impl Cpu {
                         set!(rd, after.wrapping_add(4));
                     }
                 }
-                12 => exc!(EXC_SYS, 0),
-                13 => exc!(EXC_BP, 0),
+                12 => exc!(EXC_SYS, ce),
+                13 => exc!(EXC_BP, ce),
                 16 => set!(rd, self.gpr[HI]),
                 17 => self.gpr[HI] = s,
                 18 => set!(rd, self.gpr[LO]),
@@ -397,12 +399,12 @@ impl Cpu {
                 }
                 32 => match (s as i32).checked_add(v as i32) {
                     Some(r) => set!(rd, r as u32),
-                    None => exc!(EXC_OV, 0),
+                    None => exc!(EXC_OV, ce),
                 },
                 33 => set!(rd, s.wrapping_add(v)),
                 34 => match (s as i32).checked_sub(v as i32) {
                     Some(r) => set!(rd, r as u32),
-                    None => exc!(EXC_OV, 0),
+                    None => exc!(EXC_OV, ce),
                 },
                 35 => set!(rd, s.wrapping_sub(v)),
                 36 => set!(rd, s & v),
@@ -411,7 +413,7 @@ impl Cpu {
                 39 => set!(rd, !(s | v)),
                 42 => set!(rd, ((s as i32) < v as i32) as u32),
                 43 => set!(rd, (s < v) as u32),
-                _ => exc!(EXC_RI, 0),
+                _ => exc!(EXC_RI, ce),
             },
             1 => {
                 let c = if rt & 1 == 0 { (s as i32) < 0 } else { s as i32 >= 0 };
@@ -432,7 +434,7 @@ impl Cpu {
             7 => branch!(s as i32 > 0, rel),
             8 => match (s as i32).checked_add(simm as i32) {
                 Some(r) => set!(rt, r as u32),
-                None => exc!(EXC_OV, 0),
+                None => exc!(EXC_OV, ce),
             },
             9 => set!(rt, s.wrapping_add(simm)),
             10 => set!(rt, ((s as i32) < simm as i32) as u32),
@@ -443,7 +445,7 @@ impl Cpu {
             15 => set!(rt, imm << 16),
             18 if op & (1 << 25) != 0 || matches!((op >> 21) & 31, 0 | 2 | 4 | 6) => {
                 if !self.cop_ok(2) {
-                    exc!(EXC_CPU, 2);
+                    exc!(EXC_CPU, ce);
                 }
                 if op & (1 << 25) != 0 {
                     self.gte.command(op);
@@ -459,7 +461,7 @@ impl Cpu {
             16..=19 => match self.exec_cop(m, op, v, cyc) {
                 Ok(Some(x)) => delayed!(rt, x),
                 Ok(None) => {}
-                Err((code, ce)) => exc!(code, ce),
+                Err((code, _)) => exc!(code, ce),
             },
             32 | 33 | 35 | 36 | 37 => {
                 let a = s.wrapping_add(simm);
@@ -472,11 +474,11 @@ impl Cpu {
                 };
                 if a & [0, 0, 1, 1, 3][kind as usize] != 0 {
                     self.cop0[BADV] = a;
-                    exc!(EXC_ADEL, 0);
+                    exc!(EXC_ADEL, ce);
                 }
                 match m.load(self, a, kind, cyc) {
                     Some(x) => delayed!(rt, x),
-                    None => exc!(EXC_DBE, 0),
+                    None => exc!(EXC_DBE, ce),
                 }
             }
             34 | 38 => {
@@ -485,7 +487,7 @@ impl Cpu {
                 let cur = if old.0 == rt && rt != 0 { old.1 } else { v };
                 match m.load(self, a & !3, 4, cyc) {
                     Some(w) => delayed!(rt, unaligned_load(op >> 26 == 34, a, cur, w)),
-                    None => exc!(EXC_DBE, 0),
+                    None => exc!(EXC_DBE, ce),
                 }
             }
             40 | 41 | 43 | 42 | 46 => {
@@ -498,7 +500,7 @@ impl Cpu {
                 };
                 if a & mask != 0 {
                     self.cop0[BADV] = a;
-                    exc!(EXC_ADES, 0);
+                    exc!(EXC_ADES, ce);
                 }
                 let r = if matches!(op >> 26, 42 | 46) {
                     let left = self.left;
@@ -522,19 +524,19 @@ impl Cpu {
             48..=51 | 56..=59 => {
                 let n = (op >> 26) & 3;
                 if self.cop0[SR] & (1 << (28 + n)) == 0 {
-                    exc!(EXC_CPU, n);
+                    exc!(EXC_CPU, ce);
                 }
                 let a = s.wrapping_add(simm);
                 let load = op >> 26 < 56;
                 if a & 3 != 0 {
                     self.cop0[BADV] = a;
-                    exc!(if load { EXC_ADEL } else { EXC_ADES }, 0);
+                    exc!(if load { EXC_ADEL } else { EXC_ADES }, ce);
                 }
                 if load {
                     match m.load(self, a, 4, cyc) {
                         Some(x) if n == 2 => self.gte.write_data(rt, x),
                         Some(_) => {}
-                        None => exc!(EXC_DBE, 0),
+                        None => exc!(EXC_DBE, ce),
                     }
                 } else {
                     let x = if n == 2 { self.gte.read_data(rt) } else { 0 };
@@ -547,7 +549,7 @@ impl Cpu {
                     }
                 }
             }
-            _ => exc!(EXC_RI, 0),
+            _ => exc!(EXC_RI, ce),
         }
         if old.0 != 0 {
             self.gpr[old.0] = old.1;

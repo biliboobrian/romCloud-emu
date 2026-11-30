@@ -82,6 +82,10 @@ pub struct Bus {
     gp0_buf: Vec<u32>,
     /// Essais : journal des transferts et du lecteur.
     pub trace: bool,
+    prof_spu: u64,
+    prof_cd: u64,
+    pub prof_events: u64,
+    pub prof_scan: u64,
 }
 
 impl Bus {
@@ -119,6 +123,10 @@ impl Bus {
             sio1: [0; 4],
             gp0_buf: Vec::new(),
             trace: std::env::var_os("PSX_LOG").is_some(),
+            prof_spu: 0,
+            prof_cd: 0,
+            prof_events: 0,
+            prof_scan: 0,
         }
     }
 
@@ -130,7 +138,7 @@ impl Bus {
     // --- Échéances ---
 
     fn next_event(&self) -> u64 {
-        let mut t = self.t_video.min(self.cd.next_event()).min(self.sio.next_event()).min(self.t_mdec);
+        let mut t = self.video_horizon().min(self.cd.next_event()).min(self.sio.next_event()).min(self.t_mdec);
         for c in &self.dma {
             t = t.min(c.done);
         }
@@ -184,7 +192,9 @@ impl Bus {
     /// Essais : état des interruptions et du lecteur.
     pub fn state(&self) -> String {
         let d: Vec<String> = self.dma.iter().map(|c| format!("{:X}/{:X}", c.chcr, c.bcr)).collect();
-        format!("
+        let prof = self.gpu.prof.map(|p| format!("
+dessin {:.0} ms ({} commandes), son {:.0} ms, disque {:.0} ms, échéances {:.0} ms (son et disque compris), image {:.0} ms", p.0 as f64 / 1e6, p.1, self.prof_spu as f64 / 1e6, self.prof_cd as f64 / 1e6, self.prof_events as f64 / 1e6, self.prof_scan as f64 / 1e6)).unwrap_or_default();
+        format!("{prof}
 IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask, self.dpcr, self.dicr, d.join(" "), self.cd.state())
     }
 
@@ -197,12 +207,16 @@ IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask,
     pub fn events(&mut self, cpu: &mut Cpu) {
         let now = self.now(cpu, 0);
         for _ in 0..64 {
-            if self.t_video <= now {
+            while self.t_video <= now {
                 self.video_event();
             }
             self.sync_timers(now);
             if self.cd.next_event() <= now {
+                let t = self.gpu.prof.map(|_| std::time::Instant::now());
                 self.cd.run(now);
+                if let Some(t) = t {
+                    self.prof_cd += t.elapsed().as_nanos() as u64;
+                }
             }
             if self.sio.next_event() <= now {
                 self.sio.run(now);
@@ -239,10 +253,26 @@ IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask,
         }
     }
 
+    /// Prochain événement vidéo qui compte : début ou fin du retour vertical, ou chaque demi-ligne si un
+    /// compteur en dépend. Les autres sont rattrapés quand un registre est lu ou écrit.
+    fn video_horizon(&self) -> u64 {
+        let t = &self.timers;
+        if t[0].mode & 1 != 0 || (t[1].mode & 0x100 != 0 && t[1].mode & 0x30 != 0) {
+            return self.t_video;
+        }
+        let (_, _, lines) = self.video_rate();
+        let d = |l: u32| if l > self.line { l - self.line } else { l + lines - self.line };
+        let n = d(self.gpu.y_range.0.min(lines - 1)).min(d(self.gpu.y_range.1.min(lines - 1)));
+        // Au plus 2168 cycles par ligne (PAL), au moins 2150 : on arrive toujours avant.
+        self.t_video + (n.saturating_sub(1)) as u64 * 2150
+    }
+
     /// Deux événements par ligne : début (affichage) et retour horizontal.
     fn video_event(&mut self) {
         let t = self.t_video;
-        self.sync_timers(t);
+        if (self.timers[0].mode | self.timers[1].mode) & 1 != 0 {
+            self.sync_timers(t);
+        }
         let (rate, line_len, lines) = self.video_rate();
         let hstart = 2560u64 + 260;
         let hlen = line_len - hstart;
@@ -491,10 +521,17 @@ IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask,
     // --- SPU ---
 
     fn sync_spu(&mut self, now: u64) {
+        if self.t_spu + SPU_CYCLES > now {
+            return;
+        }
+        let t = self.gpu.prof.map(|_| std::time::Instant::now());
         while self.t_spu + SPU_CYCLES <= now {
             self.t_spu += SPU_CYCLES;
             let cd = self.cd.sample();
             self.spu.tick(cd);
+        }
+        if let Some(t) = t {
+            self.prof_spu += t.elapsed().as_nanos() as u64;
         }
     }
 
@@ -802,6 +839,9 @@ IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask,
 
     fn io_read(&mut self, cpu: &mut Cpu, p: u32, kind: u32, cyc: u32) -> u32 {
         let now = self.now(cpu, cyc);
+        while self.t_video <= now {
+            self.video_event();
+        }
         let off = p & 0xFFF;
         match off {
             0x000..=0x020 => self.memctrl[(off >> 2) as usize % 9] >> ((off & 3) * 8),
@@ -872,6 +912,9 @@ IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask,
 
     fn io_write(&mut self, cpu: &mut Cpu, p: u32, v: u32, kind: u32, cyc: u32) {
         let now = self.now(cpu, cyc);
+        while self.t_video <= now {
+            self.video_event();
+        }
         let off = p & 0xFFF;
         match off {
             0x000..=0x020 => self.memctrl[(off >> 2) as usize % 9] = v,

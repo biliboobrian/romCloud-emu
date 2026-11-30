@@ -19,6 +19,8 @@ use super::r3000::offsets as o;
 use super::r3000::*;
 
 pub const MAX_INSTRUCTIONS: usize = 64;
+/// Durée d'un tour de l'attente d'image de la bibliothèque (14 instructions, 3 lectures).
+const IDLE_CYCLES: u32 = 14 + 3 * LOAD_EXTRA;
 
 /// (état, adresse, genre | cycles << 8) → valeur, bit 32 : exception.
 pub const H_LOAD: usize = 0;
@@ -126,6 +128,9 @@ struct Emitter<'a, 'c> {
     cop2_ok: bool,
     peeks: Vec<(u32, u32)>,
     iso: bool,
+    /// Boucle d'attente : cible du saut qui la reprend (le temps passe d'un coup à la prochaine échéance),
+    /// et place dans la pile du délai décompté à chaque tour.
+    idle: Option<(u32, Option<u32>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -140,7 +145,7 @@ struct Sigs {
     tail: SigRef,
 }
 
-pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32, limit: usize, var: Variant) -> Built {
+pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32, limit: usize, var: Variant, idle: bool) -> Built {
     let cc = isa.default_call_conv();
     let mut sig = Signature::new(CallConv::Tail);
     sig.params.push(AbiParam::new(I64));
@@ -167,7 +172,13 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         cmd: mk(&mut b, cc, &[I64], None),
         tail: mk(&mut b, CallConv::Tail, &[I64], None),
     };
-    let mut e = Emitter { b, code, ctx, sigs, rc: [None; 34], known: [None; 32], old: None, pend: None, t: Timing::default(), cop2_ok: false, peeks: Vec::new(), iso: var.iso };
+    let mut e = Emitter { b, code, ctx, sigs, rc: [None; 34], known: [None; 32], old: None, pend: None, t: Timing::default(), cop2_ok: false, peeks: Vec::new(), iso: var.iso, idle: None };
+    if idle && var == Variant::default() {
+        if let Some((t, mut p)) = idle_loop(code, start) {
+            e.idle = Some(t);
+            e.peeks.append(&mut p);
+        }
+    }
     e.known[0] = Some(0);
     let fl = MemFlagsData::trusted();
     if var.ld_reg != 0 {
@@ -233,6 +244,81 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
     Built { func, instructions: count, end: pc, peeks }
+}
+
+/// Boucle d'attente commençant en `start` : adresse reprise par son saut, et mots lus au-delà du bloc.
+/// - boucle sur elle-même qui ne fait que relire la mémoire vive à des adresses fixes ;
+/// - attente de l'image de la bibliothèque de la console : compteur relu, et à chaque tour un délai de
+///   garde décompté dans la pile
+#[allow(clippy::type_complexity)]
+fn idle_loop(code: &dyn Fn(u32) -> Option<u32>, start: u32) -> Option<((u32, Option<u32>), Vec<(u32, u32)>)> {
+    let w = |i: u32| code(start.wrapping_add(i * 4));
+    // LUI r ; LW r ; NOP ; SLT r, r, a ; BNE r, zéro, t ; NOP
+    let p = [w(0)?, w(1)?, w(2)?, w(3)?, w(4)?, w(5)?];
+    let r = p[0] >> 16 & 31;
+    let bne = |op: u32, at: u32| at.wrapping_add(4).wrapping_add(((op as u16 as i16 as i32) << 2) as u32);
+    if p[0] >> 26 == 15 && p[1] & 0xFFFF_0000 == 35 << 26 | r << 21 | r << 16 && p[2] == 0 && p[3] & !(31 << 16) == r << 21 | r << 11 | 42 && p[4] & 0xFFFF_0000 == 5 << 26 | r << 21 && p[5] == 0 {
+        let t = bne(p[4], start.wrapping_add(16));
+        let mut peeks = Vec::new();
+        for i in 0..8u32 {
+            let a = t.wrapping_add(i * 4);
+            peeks.push((a, code(a)?));
+        }
+        let q: Vec<u32> = peeks.iter().map(|x| x.1).collect();
+        let off = q[0] & 0xFFFF;
+        let k = q[0] >> 16 & 31;
+        let lw = 35 << 26 | 29 << 21 | k << 16 | off;
+        if q[0] == lw && q[1] == 0 && q[2] == 9 << 26 | k << 21 | k << 16 | 0xFFFF && q[3] == 43 << 26 | 29 << 21 | k << 16 | off && q[4] == lw && q[5] == 0 && q[6] >> 26 == 5 && bne(q[6], t.wrapping_add(24)) == start && q[7] == 0 {
+            return Some(((t, Some(off)), peeks));
+        }
+    }
+    let mut known: [Option<u32>; 32] = [None; 32];
+    known[0] = Some(0);
+    let (mut read, mut written) = (0u32, 0u32);
+    for i in 0..12 {
+        let op = w(i)?;
+        let (s, t, d) = (op >> 21 & 31, op >> 16 & 31, op >> 11 & 31);
+        let imm = op as u16 as i16 as i32 as u32;
+        let (mut rd, mut wr) = (0u32, 0u32);
+        let mut k = None;
+        match op >> 26 {
+            0 if op == 0 => {}
+            0 if matches!(op & 63, 0 | 2 | 3) => (rd, wr) = (1 << t, 1 << d),
+            0 if matches!(op & 63, 33 | 35..=39 | 42 | 43) => (rd, wr) = (1 << s | 1 << t, 1 << d),
+            9..=14 => {
+                (rd, wr) = (1 << s, 1 << t);
+                if op >> 26 == 9 {
+                    k = known[s as usize].map(|x| x.wrapping_add(imm));
+                } else if op >> 26 == 13 {
+                    k = known[s as usize].map(|x| x | op & 0xFFFF);
+                }
+            }
+            15 => {
+                wr = 1 << t;
+                k = Some(op << 16);
+            }
+            32..=37 if op >> 26 != 34 => {
+                let a = known[s as usize]?.wrapping_add(imm);
+                if a & 0x5F80_0000 != 0 {
+                    return None;
+                }
+                (rd, wr) = (1 << s, 1 << t);
+            }
+            4 | 5 if i > 0 && w(i + 1)? == 0 && bne(op, start.wrapping_add(i * 4)) == start => {
+                read |= (1 << s | 1 << t) & !written;
+                return (read & written & !1 == 0).then_some(((start, None), Vec::new()));
+            }
+            _ => return None,
+        }
+        read |= rd & !written;
+        written |= wr & !1;
+        for x in 1..32 {
+            if wr & 1 << x != 0 {
+                known[x as usize] = k;
+            }
+        }
+    }
+    None
 }
 
 /// Le registre `r` est lu ou écrit avec retard par `op` (le chargement en attente ne peut pas être rangé avant).
@@ -351,7 +437,18 @@ impl Emitter<'_, '_> {
         self.flush();
         let p = self.k(target);
         self.store_state(o::PC, p);
-        let l = self.charge();
+        let l = if let Some((_, Some(off))) = self.idle.filter(|i| i.0 == target) {
+            self.idle_stack(off)
+        } else if self.idle.is_some_and(|i| i.0 == target) {
+            // Rien ne change avant la prochaine échéance.
+            let l = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, o::LEFT);
+            let z = self.k(0);
+            let l = self.b.ins().smin(l, z);
+            self.store_state(o::LEFT, l);
+            l
+        } else {
+            self.charge()
+        };
         if chain && !pending && target & 3 == 0 {
             let fl = MemFlagsData::trusted();
             let go = self.b.create_block();
@@ -369,6 +466,40 @@ impl Emitter<'_, '_> {
         self.b.ins().return_(&[]);
         (self.rc, self.known, self.pend) = saved;
     }
+    /// Attente avec délai dans la pile : tous les tours entiers qui tiennent avant l'échéance faits d'un
+    /// coup (délai décompté d'autant, sans l'épuiser).
+    fn idle_stack(&mut self, off: u32) -> Value {
+        let l = self.charge();
+        let sp = self.gpr(29);
+        let a = self.b.ins().iadd_imm_s(sp, off as i16 as i64);
+        let go = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.append_block_param(done, I32);
+        let m = self.b.ins().band_imm_u(a, 0x5F80_0003);
+        self.b.ins().brif(m, done, &[l.into()], go, &[]);
+        self.b.switch_to_block(go);
+        let r = self.ram();
+        let o = self.b.ins().band_imm_u(a, 0x1F_FFFF);
+        let p = self.add_off(r, o);
+        let fl = MemFlagsData::trusted();
+        let cnt = self.b.ins().load(I32, fl, p, 0);
+        let z = self.k(0);
+        let pos = self.b.ins().smax(l, z);
+        let k = self.k(IDLE_CYCLES);
+        let n = self.b.ins().udiv(pos, k);
+        let room = self.b.ins().iadd_imm_s(cnt, -2);
+        let room = self.b.ins().smax(room, z);
+        let n = self.b.ins().umin(n, room);
+        let cnt = self.b.ins().isub(cnt, n);
+        self.b.ins().store(fl, cnt, p, 0);
+        let c = self.b.ins().imul(n, k);
+        let l2 = self.b.ins().isub(l, c);
+        self.store_state(o::LEFT, l2);
+        self.b.ins().jump(done, &[l2.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+
     fn exit_dyn(&mut self, target: Value, chain: bool) {
         self.save_pend();
         self.flush();

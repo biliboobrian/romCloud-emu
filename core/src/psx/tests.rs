@@ -238,7 +238,7 @@ impl Rig {
         let built = {
             let m = &self.a.mem;
             let code = |pc: u32| (pc & 0x5F80_0000 == 0).then(|| m.word(pc));
-            recomp::build(&*self.jit.isa, &code, start, recomp::MAX_INSTRUCTIONS, var)
+            recomp::build(&*self.jit.isa, &code, start, recomp::MAX_INSTRUCTIONS, var, false)
         };
         let clif = built.func.display().to_string();
         let (f, _) = self.jit.compile_code(0, built.func).unwrap_or_else(|e| panic!("{e}\n{clif}"));

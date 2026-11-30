@@ -18,7 +18,8 @@ impl<M: Mem> Runner<M> {
         h[recomp::H_GTE_WRITE] = h_gte_write::<M> as *const () as usize;
         h[recomp::H_GTE_READ] = h_gte_read::<M> as *const () as usize;
     }
-    fn fault(&mut self, code: u32, ce: u32) {
+    fn fault(&mut self, code: u32) {
+        let ce = self.mem.fetch(self.cpu.pc).unwrap_or(0) >> 26 & 3;
         let (pc, slot, next) = (self.cpu.pc, self.cpu.in_slot, self.cpu.next_pc);
         self.cpu.exception(code, pc, slot, next, ce);
     }
@@ -32,13 +33,13 @@ unsafe extern "C" fn h_load<M: Mem>(r: *mut Runner<M>, a: u32, info: u32) -> u64
     let kind = info & 255;
     if a & [0, 0, 1, 1, 3][kind as usize] != 0 {
         r.cpu.cop0[BADV] = a;
-        r.fault(EXC_ADEL, 0);
+        r.fault(EXC_ADEL);
         return FAULT;
     }
     match r.mem.load(&mut r.cpu, a, kind, info >> 8) {
         Some(v) => v as u64,
         None => {
-            r.fault(EXC_DBE, 0);
+            r.fault(EXC_DBE);
             FAULT
         }
     }
@@ -49,7 +50,7 @@ unsafe extern "C" fn h_store<M: Mem>(r: *mut Runner<M>, a: u32, v: u32, info: u3
     let kind = info & 255;
     if a & [0, 1, 3, 0, 0][kind as usize] != 0 {
         r.cpu.cop0[BADV] = a;
-        r.fault(EXC_ADES, 0);
+        r.fault(EXC_ADES);
         return 1;
     }
     let cyc = info >> 8;
@@ -66,7 +67,9 @@ unsafe extern "C" fn h_store<M: Mem>(r: *mut Runner<M>, a: u32, v: u32, info: u3
         r.mem.store(&mut r.cpu, a, v, kind, cyc)
     };
     if f & 1 != 0 {
-        r.fault(EXC_DBE, 0);
+        // Écriture : le champ CE reste nul.
+        let (pc, slot, next) = (r.cpu.pc, r.cpu.in_slot, r.cpu.next_pc);
+        r.cpu.exception(EXC_DBE, pc, slot, next, 0);
         return 1;
     }
     if f & 2 != 0 && r.cpu.in_slot & 1 == 0 {
@@ -80,8 +83,8 @@ unsafe extern "C" fn h_cop<M: Mem>(r: *mut Runner<M>, op: u32, v: u32, cyc: u32)
     let r = unsafe { &mut *r };
     match r.cpu.exec_cop(&mut r.mem, op, v, cyc) {
         Ok(x) => x.unwrap_or(0) as u64,
-        Err((code, ce)) => {
-            r.fault(code, ce);
+        Err((code, _)) => {
+            r.fault(code);
             FAULT
         }
     }
@@ -89,7 +92,7 @@ unsafe extern "C" fn h_cop<M: Mem>(r: *mut Runner<M>, op: u32, v: u32, cyc: u32)
 
 unsafe extern "C" fn h_exc<M: Mem>(r: *mut Runner<M>, code: u32) {
     let r = unsafe { &mut *r };
-    r.fault(code & 255, code >> 8);
+    r.fault(code & 255);
 }
 
 unsafe extern "C" fn h_gte_write<M: Mem>(r: *mut Runner<M>, reg: u32, v: u32) {

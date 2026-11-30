@@ -156,6 +156,8 @@ pub struct Translator {
     pub compiled: u64,
     pub reused: u64,
     pub micros: u64,
+    /// Boucles d'attente sautées (pas en mode `--verify`).
+    pub idle: bool,
     /// Nombre d'instructions de chaque fonction (mode `--verify`).
     pub lens: HashMap<usize, usize>,
 }
@@ -169,7 +171,7 @@ impl Translator {
         let src = concat!(include_str!("recomp.rs"), include_str!("r3000.rs"), include_str!("gte.rs"), include_str!("code.rs"));
         let file = dir.map(|d| d.join(format!("code-psx-{}.bin", std::env::consts::ARCH)));
         let version = crate::jit::hash(src.as_bytes()) ^ game;
-        let mut t = Translator { jit, entry, miss: miss as usize, known: HashMap::new(), file, version, unsaved: 0, blocks: 0, compiled: 0, reused: 0, micros: 0, lens: HashMap::new() };
+        let mut t = Translator { jit, entry, miss: miss as usize, known: HashMap::new(), file, version, unsaved: 0, blocks: 0, compiled: 0, reused: 0, micros: 0, idle: true, lens: HashMap::new() };
         t.load();
         Ok(t)
     }
@@ -203,7 +205,7 @@ impl Translator {
         }
         let t = std::time::Instant::now();
         let code = |a: u32| fetch_word(ram, bios, a);
-        let built = recomp::build(&*self.jit.isa, &code, pc, recomp::MAX_INSTRUCTIONS, var);
+        let built = recomp::build(&*self.jit.isa, &code, pc, recomp::MAX_INSTRUCTIONS, var, self.idle);
         let words = built.instructions.max(1);
         let (f, bytes) = match self.jit.compile_code(2, built.func) {
             Ok(x) => x,
@@ -298,6 +300,11 @@ impl Translator {
         if std::fs::write(&tmp, &o).is_ok() && std::fs::rename(&tmp, path).is_ok() {
             self.unsaved = 0;
         }
+    }
+
+    pub fn forget_known(&mut self) {
+        self.known.clear();
+        self.file = None;
     }
 
     /// Blocs connus (traduits ou repris du disque).

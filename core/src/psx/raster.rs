@@ -21,9 +21,13 @@ pub struct Raster {
     /// Transfert processeur → VRAM en cours.
     pub xfer: Xfer,
     lut: Box<[[u8; 512]; 17]>,
-    /// Vecteur noyau de coupe : bandes pour un dessin partagé entre fils (modulo, reste).
+    /// Palette de la dernière primitive texturée.
     clut: [u16; 256],
     clut_key: u32,
+    /// Palette utilisée par les lignes : couleur (modulée ou non), bit 16 : pas transparente.
+    pal: [u32; 256],
+    /// Palette et couleur de modulation de `pal`.
+    pal_key: u64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -145,6 +149,8 @@ impl Raster {
             lut,
             clut: [0; 256],
             clut_key: u32::MAX,
+            pal: [0; 256],
+            pal_key: u64::MAX,
         }
     }
 
@@ -204,18 +210,31 @@ impl Raster {
         let t = self.xfer;
         let total = t.w * t.h;
         let mut at = t.at;
-        // Lignes entières dans la VRAM et sans masque à tester : recopie directe.
-        for &d in data {
-            for v in [d as u16, (d >> 16) as u16] {
-                if at >= total {
-                    break;
+        let px: &[u16] = bytemuck::cast_slice(data);
+        let mut px = &px[..px.len().min((total - at) as usize)];
+        while !px.is_empty() {
+            let (cx, cy) = (at % t.w, at / t.w);
+            let n = ((t.w - cx) as usize).min(px.len());
+            let (run, rest) = px.split_at(n);
+            let (x, y) = (t.x + cx, (t.y + cy) & 511);
+            if !self.check_mask && x as usize + n <= VW {
+                // Morceau de ligne sans masque à tester : recopie directe.
+                let o = (y << 10 | x) as usize;
+                let d = &mut self.vram[o..o + n];
+                d.copy_from_slice(run);
+                if self.set_mask != 0 {
+                    d.iter_mut().for_each(|v| *v |= 0x8000);
                 }
-                let (x, y) = (t.x + at % t.w, t.y + at / t.w);
-                if !(self.check_mask && self.at(x, y) & 0x8000 != 0) {
-                    self.put(x, y, v | self.set_mask);
+            } else {
+                for (k, &v) in run.iter().enumerate() {
+                    let xx = x + k as u32;
+                    if !(self.check_mask && self.at(xx, y) & 0x8000 != 0) {
+                        self.put(xx, y, v | self.set_mask);
+                    }
                 }
-                at += 1;
             }
+            at += n as u32;
+            px = rest;
         }
         self.xfer.at = at;
     }
@@ -272,18 +291,43 @@ impl Raster {
     }
 
     /// Prépare la texture : page et palette (recopiée si elle change).
-    fn tex_setup(&mut self, page: u32, clut: u32) {
+    /// `color` : modulation uniforme sans tramage ; rend vrai si elle est faite d'avance (palette ou neutre).
+    fn tex_setup(&mut self, page: u32, clut: u32, color: Option<u32>) -> bool {
         let mode = page >> 7 & 3;
         if mode < 2 {
             let key = clut | mode << 16;
             if key != self.clut_key {
                 self.clut_key = key;
+                self.pal_key = u64::MAX;
                 let (cx, cy) = ((clut & 63) * 16, clut >> 6 & 511);
                 let n = if mode == 0 { 16 } else { 256 };
                 for i in 0..n {
                     self.clut[i as usize] = self.at(cx + i, cy);
                 }
             }
+            // Couleur neutre : identique à la texture. Palette de 16 couleurs : modulée une fois pour toutes.
+            let color = color.filter(|&c| c != 0x80_8080);
+            let done = color.is_none() || mode == 0;
+            let c = if done { color.unwrap_or(0x80_8080) } else { 0x80_8080 };
+            let pk = key as u64 | (c as u64) << 32;
+            if pk != self.pal_key {
+                self.pal_key = pk;
+                let n = if mode == 0 { 16 } else { 256 };
+                for i in 0..n {
+                    let t = self.clut[i];
+                    let v = if c == 0x80_8080 {
+                        t
+                    } else {
+                        let l = &self.lut[16];
+                        let f = |s: u32, b: u32| l[(((t as u32 >> s & 31) * (c >> b & 255)) >> 4) as usize & 511] as u16;
+                        f(0, 0) | f(5, 8) << 5 | f(10, 16) << 10 | t & 0x8000
+                    };
+                    self.pal[i] = v as u32 | ((t != 0) as u32) << 16;
+                }
+            }
+            done
+        } else {
+            color == Some(0x80_8080)
         }
     }
 
@@ -330,10 +374,13 @@ impl Raster {
             }
         }
         let page = self.page;
-        if textured {
-            self.tex_setup(page, clut);
-        }
         let dither = page & 0x200 != 0 && (shaded || (textured && !raw));
+        let raw = if textured {
+            let flat = (!shaded && !dither && !raw).then_some(w[0] & 0xFF_FFFF);
+            self.tex_setup(page, clut, flat) && flat.is_some() || raw
+        } else {
+            raw
+        };
         let t = self.tex(page, w[0] & 0xFF_FFFF, dither);
         self.triangle(&t, v[0], v[1], v[2], page, shaded && !raw, textured, semi, raw);
         if quad {
@@ -501,19 +548,22 @@ impl Raster {
     }
 
     #[inline(always)]
-    fn texel<const MODE: usize>(&self, t: &Tex, u: u32, v: u32) -> u16 {
+    fn texel<const MODE: usize>(&self, t: &Tex, u: u32, v: u32) -> u32 {
         let u = u & t.and_u | t.or_u;
         let v = v & t.and_v | t.or_v;
         match MODE {
             0 => {
                 let w = self.at(t.tx + (u >> 2), t.ty + v);
-                self.clut[(w >> ((u & 3) * 4) & 15) as usize]
+                self.pal[(w >> ((u & 3) * 4) & 15) as usize]
             }
             1 => {
                 let w = self.at(t.tx + (u >> 1), t.ty + v);
-                self.clut[(w >> ((u & 1) * 8) & 255) as usize]
+                self.pal[(w >> ((u & 1) * 8) & 255) as usize]
             }
-            _ => self.at(t.tx + u, t.ty + v),
+            _ => {
+                let c = self.at(t.tx + u, t.ty + v) as u32;
+                c | ((c != 0) as u32) << 16
+            }
         }
     }
 
@@ -639,9 +689,12 @@ impl Raster {
             _ => (16, 16),
         };
         let page = self.page;
-        if textured {
-            self.tex_setup(page, clut);
-        }
+        let raw = if textured {
+            let flat = (!raw).then_some(w[0] & 0xFF_FFFF);
+            self.tex_setup(page, clut, flat) && flat.is_some() || raw
+        } else {
+            raw
+        };
         let t = self.tex(page, w[0] & 0xFF_FFFF, false);
         let (flip_x, flip_y) = (page & 0x1000 != 0, page & 0x2000 != 0);
         let mut dx = Grad::default();
@@ -707,7 +760,8 @@ fn span<const MODE: usize, const SHADE: bool, const BL: usize, const RAW: bool>(
             s.plot::<BL>(px, y, v, true);
         } else {
             let tx = s.texel::<MODE>(t, g.u >> 24, g.v >> 24);
-            if tx != 0 {
+            if tx >> 16 != 0 {
+                let tx = tx as u16;
                 let v = if RAW {
                     tx
                 } else {

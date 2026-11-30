@@ -1,9 +1,10 @@
 //! GPU : réception des commandes (GP0, GP1), état, durées de dessin, image affichée. Le dessin lui-même
 //! est fait par `raster`.
-use super::raster::Raster;
+use super::raster::VW;
+use super::raster_thread::RasterThread;
 
 pub struct Gpu {
-    pub raster: Raster,
+    pub raster: RasterThread,
     /// Mots de la commande en cours de réception.
     cmd: Vec<u32>,
     need: usize,
@@ -13,6 +14,8 @@ pub struct Gpu {
     read_left: u32,
     read: (u32, u32, u32, u32, u32),
     read_latch: u32,
+    /// Image relue par le processeur (VRAM → processeur).
+    read_buf: Vec<u16>,
     stat: u32,
     mask_bits: u32,
     e: [u32; 8],
@@ -25,9 +28,14 @@ pub struct Gpu {
     /// Dessin fini à cet instant (cycles du processeur).
     pub busy: u64,
     pub field: u32,
+    skip: i32,
+    /// Couleurs de 15 bits → 0xAABBGGRR.
+    rgb: Vec<u32>,
     /// Balayage : ligne en cours (pour le bit 31).
     pub line: u32,
     pub in_vblank: bool,
+    /// Essais (PSX_PROF) : temps passé à dessiner, en nanosecondes, et commandes.
+    pub prof: Option<(u64, u64)>,
 }
 
 /// Cycles du processeur → cycles vidéo (32.32).
@@ -37,7 +45,7 @@ pub const VIDEO_PAL: u64 = (53_203_425u64 << 32) / 33_868_800;
 impl Gpu {
     pub fn new() -> Gpu {
         let mut g = Gpu {
-            raster: Raster::new(),
+            raster: RasterThread::new(),
             cmd: Vec::with_capacity(64),
             need: 0,
             polyline: false,
@@ -45,6 +53,7 @@ impl Gpu {
             read_left: 0,
             read: (0, 0, 0, 0, 0),
             read_latch: 0,
+            read_buf: Vec::new(),
             stat: 0,
             mask_bits: 0,
             e: [0; 8],
@@ -55,8 +64,19 @@ impl Gpu {
             y_range: (0x10, 0x100),
             busy: 0,
             field: 0,
+            skip: -1,
+            rgb: (0..0x8000u32)
+                .map(|c| {
+                    let f = |s: u32| {
+                        let k = c >> s & 31;
+                        k << 3 | k >> 2
+                    };
+                    0xFF00_0000 | f(0) | f(5) << 8 | f(10) << 16
+                })
+                .collect(),
             line: 0,
             in_vblank: false,
+            prof: std::env::var_os("PSX_PROF").map(|_| (0, 0)),
         };
         g.gp1(0, 0);
         g
@@ -129,7 +149,11 @@ impl Gpu {
 
     /// Parité des lignes à ne pas dessiner (entrelacé sans dessin dans la trame affichée).
     pub fn update_skip(&mut self) {
-        self.raster.skip = if self.interlaced480() && self.stat & (1 << 10) == 0 { (self.field ^ (self.start.1 & 1)) as i32 } else { -1 };
+        let s = if self.interlaced480() && self.stat & (1 << 10) == 0 { (self.field ^ (self.start.1 & 1)) as i32 } else { -1 };
+        if s != self.skip {
+            self.skip = s;
+            self.raster.set_skip(s);
+        }
     }
 
     pub fn gp0(&mut self, v: u32, now: u64) {
@@ -185,7 +209,12 @@ impl Gpu {
             self.cmd.pop();
         }
         let cmd = std::mem::take(&mut self.cmd);
+        let t = self.prof.map(|_| std::time::Instant::now());
         self.run(&cmd, now);
+        if let (Some(p), Some(t)) = (&mut self.prof, t) {
+            p.0 += t.elapsed().as_nanos() as u64;
+            p.1 += 1;
+        }
         self.cmd = cmd;
         self.cmd.clear();
     }
@@ -284,6 +313,11 @@ impl Gpu {
                 let (ww, h) = (((w[2] & 0xFFFF).wrapping_sub(1) & 1023) + 1, ((w[2] >> 16).wrapping_sub(1) & 511) + 1);
                 self.read = (w[1] & 1023, w[1] >> 16 & 511, ww, h, 0);
                 self.read_left = (ww * h).div_ceil(2);
+                let r = self.raster.sync();
+                self.read_buf.clear();
+                for i in 0..ww * h {
+                    self.read_buf.push(r.vram[(((((w[1] >> 16) + i / ww) & 511) << 10) | ((w[1] + i % ww) & 1023)) as usize]);
+                }
             }
             0xE1..=0xE6 => {
                 self.e[(op & 7) as usize] = w[0] & 0xFF_FFFF;
@@ -371,13 +405,8 @@ impl Gpu {
         if self.read_left == 0 {
             return self.read_latch;
         }
-        let (x, y, w, h, at) = self.read;
-        let px = |i: u32| {
-            if i >= w * h {
-                return 0;
-            }
-            self.raster.vram[((((y + i / w) & 511) << 10) | ((x + i % w) & 1023)) as usize] as u32
-        };
+        let at = self.read.4;
+        let px = |i: u32| self.read_buf.get(i as usize).copied().unwrap_or(0) as u32;
         self.read_latch = px(at) | px(at + 1) << 16;
         self.read.4 += 2;
         self.read_left -= 1;
@@ -398,7 +427,7 @@ impl Gpu {
     }
 
     /// Image affichée (0xAABBGGRR).
-    pub fn scan_out(&self, out: &mut Vec<u32>) -> (usize, usize) {
+    pub fn scan_out(&mut self, out: &mut Vec<u32>) -> (usize, usize) {
         let (w, h) = self.display_size();
         out.clear();
         if self.stat & (1 << 23) != 0 {
@@ -406,11 +435,13 @@ impl Gpu {
             return (w, h);
         }
         out.reserve(w * h);
-        let v = &self.raster.vram;
+        let (stat, start) = (self.stat, self.start);
+        let r = self.raster.sync();
+        let v = &r.vram;
         for y in 0..h {
-            let row = ((self.start.1 as usize + y) & 511) << 10;
-            let x0 = self.start.0 as usize;
-            if self.stat & (1 << 21) != 0 {
+            let row = ((start.1 as usize + y) & 511) << 10;
+            let x0 = start.0 as usize;
+            if stat & (1 << 21) != 0 {
                 for x in 0..w {
                     let b = x * 3;
                     let byte = |k: usize| {
@@ -420,14 +451,10 @@ impl Gpu {
                     out.push(0xFF00_0000 | byte(0) | byte(1) << 8 | byte(2) << 16);
                 }
             } else {
-                for x in 0..w {
-                    let c = v[row | (x0 + x) & 1023] as u32;
-                    let f = |s: u32| {
-                        let k = c >> s & 31;
-                        k << 3 | k >> 2
-                    };
-                    out.push(0xFF00_0000 | f(0) | f(5) << 8 | f(10) << 16);
-                }
+                // Morceaux de ligne contigus (la VRAM boucle à 1024).
+                let a = w.min(VW - x0);
+                out.extend(v[row | x0..(row | x0) + a].iter().map(|&c| self.rgb[c as usize & 0x7FFF]));
+                out.extend(v[row..row + (w - a)].iter().map(|&c| self.rgb[c as usize & 0x7FFF]));
             }
         }
         (w, h)

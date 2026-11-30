@@ -18,6 +18,7 @@ pub mod mdec;
 pub mod pad;
 pub mod r3000;
 pub mod raster;
+pub mod raster_thread;
 pub mod recomp;
 pub mod runtime;
 pub mod spu;
@@ -49,6 +50,11 @@ pub struct Psx {
     log: Vec<String>,
     frames: u64,
     title: String,
+    /// Essais (PSX_VRAM) : VRAM à la dernière image.
+    last_vram: Vec<u16>,
+    want_vram: bool,
+    /// Essais (PSX_PROF) : PC relevé à chaque échéance.
+    samples: Option<std::collections::HashMap<u32, u32>>,
     trace: bool,
     trace_step: u64,
 }
@@ -122,7 +128,7 @@ impl Psx {
         run.cpu.banks = run.mem.code.banks(false);
         run.mem.events_reset(&mut run.cpu);
         tr.blocks = 0;
-        let mut m = Box::new(Psx { run, tr, dir: dir.map(Path::to_path_buf), frame: vec![0xFF00_0000; 320 * 240], size: (320, 240), discs, exe, tty, verify: false, checked: 0, skipped: 0, mismatches: 0, log: Vec::new(), frames: 0, title, trace: false, trace_step: 1 });
+        let mut m = Box::new(Psx { run, tr, dir: dir.map(Path::to_path_buf), frame: vec![0xFF00_0000; 320 * 240], size: (320, 240), discs, exe, tty, verify: false, checked: 0, skipped: 0, mismatches: 0, log: Vec::new(), frames: 0, title, samples: std::env::var_os("PSX_PROF").map(|_| Default::default()), last_vram: Vec::new(), want_vram: std::env::var_os("PSX_VRAM").is_some(), trace: false, trace_step: 1 });
         if let Some(n) = std::env::var("PSX_TRACE").ok().and_then(|v| v.parse().ok()) {
             m.trace = true;
             m.trace_step = n;
@@ -145,8 +151,8 @@ impl Psx {
     pub fn tty(&self) -> String {
         String::from_utf8_lossy(&self.run.mem.tty).to_string()
     }
-    pub fn vram(&mut self) -> &[u16] {
-        &self.run.mem.gpu.raster.vram
+    pub fn vram(&mut self) -> Vec<u16> {
+        self.run.mem.gpu.raster.sync().vram.clone()
     }
     pub fn disc_count(&self) -> usize {
         self.discs.len()
@@ -195,7 +201,14 @@ impl Psx {
         while !self.run.mem.frame_done {
             let r = &mut *self.run;
             if r.cpu.left <= 0 {
+                if let Some(s) = &mut self.samples {
+                    *s.entry(r.cpu.pc).or_default() += 1;
+                }
+                let t = r.mem.gpu.prof.map(|_| std::time::Instant::now());
                 r.mem.events(&mut r.cpu);
+                if let Some(t) = t {
+                    r.mem.prof_events += t.elapsed().as_nanos() as u64;
+                }
                 if r.cpu.irq_pending() {
                     let pc = r.cpu.pc;
                     if r.cpu.in_slot & 1 == 0 {
@@ -417,8 +430,13 @@ impl Machine for Psx {
         self.exec();
         self.frames += 1;
         let mut f = std::mem::take(&mut self.frame);
+        let t = std::time::Instant::now();
         self.size = self.run.mem.gpu.scan_out(&mut f);
+        self.run.mem.prof_scan += t.elapsed().as_nanos() as u64;
         self.frame = f;
+        if self.want_vram {
+            self.last_vram = self.vram();
+        }
     }
     fn frame(&self) -> &[u32] {
         &self.frame
@@ -462,6 +480,15 @@ impl Machine for Psx {
             self.run.cpu.pc
         );
         s.push_str(&self.run.mem.state());
+        if let Some(m) = &self.samples {
+            let mut v: Vec<_> = m.iter().collect();
+            let total: u32 = m.values().sum();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1));
+            for (pc, n) in v.iter().take(12) {
+                s.push_str(&format!("
+  {pc:08X} {:.1} %", **n as f64 * 100.0 / total as f64));
+            }
+        }
         if self.tty {
             s.push_str(&format!("\n--- sortie du programme ---\n{}", self.tty()));
         }
@@ -469,13 +496,18 @@ impl Machine for Psx {
             let _ = std::fs::write(p, &self.run.mem.ram);
         }
         if let Ok(p) = std::env::var("PSX_VRAM") {
-            let d: Vec<u8> = self.run.mem.gpu.raster.vram.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let d: Vec<u8> = self.last_vram.iter().flat_map(|v| v.to_le_bytes()).collect();
             let _ = std::fs::write(p, d);
         }
         s
     }
     fn set_verify(&mut self, on: bool) {
         self.verify = on;
+        if on {
+            // Sans saut des boucles d'attente ni code d'une autre partie.
+            self.tr.idle = false;
+            self.tr.forget_known();
+        }
     }
     fn verify_report(&self) -> Vec<String> {
         let mut v = vec![format!("{} blocs différents de l'interpréteur sur {} comparés ({} avec accès aux registres, non comparés)", self.mismatches, self.checked, self.skipped)];
