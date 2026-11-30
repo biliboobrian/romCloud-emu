@@ -84,6 +84,8 @@ pub struct CbFrame {
     /// Demandé par sceKernelCheckCallback : le fil continue.
     pub check: bool,
     pub cb: u32,
+    /// Suite d'un appel fait par une fonction du noyau (valeur rendue, argument).
+    pub post: Option<(fn(&mut Psp, u32, u32), u32)>,
 }
 
 pub struct Thread {
@@ -449,7 +451,7 @@ impl Psp {
         let t = self.thread_mut(th).unwrap();
         let wait = t.wait.clone();
         t.wait.active = false;
-        t.frames.push(CbFrame { regs, wait, check, cb: cid });
+        t.frames.push(CbFrame { regs, wait, check, cb: cid, post: None });
         let was_wait = t.status & WAIT != 0;
         if live {
             self.e.cpu.s = n;
@@ -467,14 +469,30 @@ impl Psp {
         self.resched = true;
     }
 
+    /// Appelle une fonction du programme sur le fil courant, puis `post` avec la valeur rendue.
+    pub fn call_guest(&mut self, entry: u32, args: [u32; 4], post: fn(&mut Psp, u32, u32), arg: u32) {
+        let th = self.cur;
+        let regs = self.e.cpu.s.clone();
+        let Some(t) = self.thread_mut(th) else { return };
+        t.frames.push(CbFrame { regs, wait: Wait::none(), check: false, cb: 0, post: Some((post, arg)) });
+        let s = &mut self.e.cpu.s;
+        s.r[4..8].copy_from_slice(&args);
+        s.r[29] = (s.r[29] - 64) & !15;
+        s.r[31] = RET_CB;
+        s.pc = entry;
+    }
+
     pub fn end_callback(&mut self) {
         let th = self.cur;
         let v0 = self.e.cpu.s.r[2];
         let Some(f) = self.thread_mut(th).and_then(|t| t.frames.pop()) else { return };
-        if v0 != 0 {
+        if v0 != 0 && f.post.is_none() {
             self.objs.remove(&f.cb);
         }
         self.e.cpu.s = f.regs;
+        if let Some((post, arg)) = f.post {
+            return post(self, v0, arg);
+        }
         if self.has_callback(th) {
             let t = self.thread_mut(th).unwrap();
             t.wait = f.wait;

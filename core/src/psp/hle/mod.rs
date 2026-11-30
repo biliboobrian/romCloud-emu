@@ -13,6 +13,7 @@ pub mod io;
 pub mod media;
 pub mod memory;
 pub mod misc;
+pub mod sas;
 pub mod sync;
 pub mod thread;
 pub mod utility;
@@ -229,6 +230,7 @@ pub struct State {
     pub net: HashMap<String, u32>,
     pub last_syscall: u32,
     pub dispatch_reasons: u32,
+    pub sas: HashMap<u32, sas::Core>,
 }
 
 impl State {
@@ -275,6 +277,7 @@ impl State {
             net: HashMap::new(),
             last_syscall: 0,
             dispatch_reasons: 0,
+            sas: HashMap::new(),
         }
     }
 }
@@ -330,7 +333,7 @@ pub fn nid(name: &str) -> u32 {
 /// Toutes les fonctions connues, par NID. Nom « 0xNID nom » : NID sans rapport avec le nom.
 pub fn build_table() -> HashMap<u32, (&'static str, F)> {
     let mut t: HashMap<u32, (&'static str, F)> = HashMap::new();
-    for l in [thread::TABLE, sync::TABLE, memory::TABLE, io::TABLE, audio::TABLE, misc::TABLE, utility::TABLE, media::TABLE, crate::psp::ge::list::TABLE] {
+    for l in [thread::TABLE, sync::TABLE, memory::TABLE, io::TABLE, audio::TABLE, misc::TABLE, sas::TABLE, utility::TABLE, media::TABLE, crate::psp::ge::list::TABLE] {
         for &(n, f) in l {
             match n.strip_prefix("0x") {
                 Some(r) => {

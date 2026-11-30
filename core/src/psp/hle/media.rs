@@ -27,14 +27,26 @@ pub struct Atrac {
     pub set: bool,
 }
 
+/// Film en cours : paquets lus, unités d'image et de son (date, paquet).
+#[derive(Default)]
+pub struct Mpeg {
+    ring: u32,
+    written: u32,
+    video: std::collections::VecDeque<(u64, u32)>,
+    audio: std::collections::VecDeque<(u64, u32)>,
+    last_v: Option<u64>,
+    last_a: Option<u64>,
+}
+
 pub struct Media {
+    pub m: Mpeg,
     pub atrac: Vec<Option<Atrac>>,
     pub mpeg: u32,
     pub psmf_status: u32,
 }
 impl Media {
     pub fn new() -> Media {
-        Media { atrac: vec![None; 6], mpeg: 0, psmf_status: 0 }
+        Media { m: Mpeg::default(), atrac: vec![None; 6], mpeg: 0, psmf_status: 0 }
     }
 }
 
@@ -301,6 +313,111 @@ fn mpeg_ring(p: &mut Psp) {
     p.ret(0);
 }
 
+impl Mpeg {
+    /// Lit un paquet de 2048 octets : dates des images et des sons.
+    fn pack(&mut self, d: &[u8]) {
+        let k = self.written;
+        self.written += 1;
+        let mut o = 0;
+        while o + 6 <= d.len() {
+            if d[o..o + 3] != [0, 0, 1] {
+                return;
+            }
+            let id = d[o + 3];
+            if id == 0xBA {
+                o += 14 + (d.get(o + 13).copied().unwrap_or(0) & 7) as usize;
+                continue;
+            }
+            let n = (d[o + 4] as usize) << 8 | d[o + 5] as usize;
+            if (id & 0xF0 == 0xE0 || id == 0xBD) && o + 14 <= d.len() && d[o + 7] & 0x80 != 0 {
+                let b = &d[o + 9..o + 14];
+                let pts = ((b[0] as u64 >> 1 & 7) << 30) | (b[1] as u64) << 22 | (b[2] as u64 >> 1) << 15 | (b[3] as u64) << 7 | b[4] as u64 >> 1;
+                let (q, last, step) = if id == 0xBD { (&mut self.audio, &mut self.last_a, 4180) } else { (&mut self.video, &mut self.last_v, 3003) };
+                // Unités intermédiaires sans date propre.
+                if let Some(l) = *last {
+                    let mut t = l + step;
+                    while t + step / 2 < pts && t < l + 90_000 {
+                        q.push_back((t, k));
+                        t += step;
+                    }
+                }
+                q.push_back((pts, k));
+                *last = Some(pts);
+            }
+            o += 6 + n;
+        }
+    }
+    fn used(&self) -> u32 {
+        let first = |q: &std::collections::VecDeque<(u64, u32)>| q.front().map(|x| x.1).unwrap_or(self.written);
+        self.written - first(&self.video).min(first(&self.audio))
+    }
+}
+fn ring_update(p: &mut Psp) {
+    let m = &p.k.media.m;
+    if m.ring != 0 {
+        let (r, u, w) = (m.ring, m.used(), m.written);
+        p.mem.w32(r + 4, w - u);
+        p.mem.w32(r + 8, w);
+        p.mem.w32(r + 12, u);
+    }
+}
+fn ring_put(p: &mut Psp) {
+    let (r, n, avail) = (p.a(0), p.a(1), p.a(2));
+    if p.k.media.m.ring != r {
+        p.k.media.m = Mpeg { ring: r, ..Default::default() };
+    }
+    let total = p.mem.r32(r).max(1);
+    let free = total - p.k.media.m.used().min(total);
+    let n = n.min(avail).min(free);
+    if n == 0 {
+        return p.ret(0);
+    }
+    let at = p.k.media.m.written % total;
+    let n = n.min(total - at);
+    let (data, cb, arg) = (p.mem.r32(r + 20), p.mem.r32(r + 24), p.mem.r32(r + 28));
+    p.call_guest(cb, [data + at * 2048, n, arg, 0], ring_filled, data + at * 2048);
+}
+fn ring_filled(p: &mut Psp, n: u32, at: u32) {
+    if (n as i32) < 0 {
+        return p.ret(n);
+    }
+    for i in 0..n {
+        let d = p.mem.slice(at + 2048 * i, 2048).to_vec();
+        p.k.media.m.pack(&d);
+    }
+    ring_update(p);
+    p.ret(n);
+}
+fn ring_free(p: &mut Psp) {
+    let r = p.a(0);
+    let total = p.mem.r32(r);
+    let u = if p.k.media.m.ring == r { p.k.media.m.used() } else { 0 };
+    p.ret(total.saturating_sub(u));
+}
+fn mpeg_au(p: &mut Psp, video: bool) {
+    let au = p.a(2);
+    let m = &mut p.k.media.m;
+    let e = if video { m.video.pop_front() } else { m.audio.pop_front() };
+    let Some((pts, _)) = e else { return p.ret(0x8061_8001) };
+    p.mem.w32(au, (pts >> 32) as u32);
+    p.mem.w32(au + 4, pts as u32);
+    p.mem.w32(au + 8, (pts >> 32) as u32);
+    p.mem.w32(au + 12, pts as u32);
+    p.mem.w32(au + 20, if video { 2048 } else { 2112 });
+    let attr = p.a(3);
+    if p.mem.valid(attr) {
+        p.mem.w32(attr, 1);
+    }
+    ring_update(p);
+    p.ret(0);
+}
+fn mpeg_flush(p: &mut Psp) {
+    let r = p.k.media.m.ring;
+    p.k.media.m = Mpeg { ring: r, ..Default::default() };
+    ring_update(p);
+    p.ret(0);
+}
+
 impl Psp {
     pub fn mpeg_event(&mut self, id: u32) {
         if id & 0x8000_0000 != 0 {
@@ -390,12 +507,8 @@ pub const TABLE: &[(&str, F)] = &[
     }),
     ("sceMpegRingbufferConstruct", mpeg_ring),
     ("sceMpegRingbufferDestruct", ok),
-    ("sceMpegRingbufferAvailableSize", |p| {
-        let r = p.a(0);
-        let v = p.mem.r32(r);
-        p.ret(v)
-    }),
-    ("sceMpegRingbufferPut", ok),
+    ("sceMpegRingbufferAvailableSize", ring_free),
+    ("sceMpegRingbufferPut", ring_put),
     ("sceMpegCreate", mpeg_create),
     ("sceMpegDelete", ok),
     ("sceMpegQueryStreamOffset", |p| {
@@ -415,8 +528,8 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceMpegMallocAvcEsBuf", |p| p.ret(1)),
     ("sceMpegFreeAvcEsBuf", ok),
     ("sceMpegInitAu", ok),
-    ("sceMpegGetAvcAu", |p| p.ret(0x8061_8001)),
-    ("sceMpegGetAtracAu", |p| p.ret(0x8061_8001)),
+    ("sceMpegGetAvcAu", |p| mpeg_au(p, true)),
+    ("sceMpegGetAtracAu", |p| mpeg_au(p, false)),
     ("sceMpegQueryAtracEsSize", |p| {
         let (a, b) = (p.a(1), p.a(2));
         p.mem.w32(a, 2112);
@@ -425,9 +538,14 @@ pub const TABLE: &[(&str, F)] = &[
     }),
     ("sceMpegAvcDecodeMode", ok),
     ("sceMpegAvcDecode", |p| {
-        let o = p.a(4);
-        p.mem.w32(o, 0);
-        p.ret(0)
+        // Image non décodée : noire.
+        let (w, buf, o) = (p.a(2), p.mem.r32(p.a(3)), p.a(4));
+        if p.mem.valid(buf) {
+            p.mem.slice(buf, w * 272 * 4).fill(0);
+        }
+        p.mem.w32(o, 1);
+        p.ret(0);
+        p.eat_us(3000)
     }),
     ("sceMpegAvcDecodeStop", |p| {
         let o = p.a(3);
@@ -435,7 +553,12 @@ pub const TABLE: &[(&str, F)] = &[
         p.ret(0)
     }),
     ("sceMpegAvcDecodeFlush", ok),
-    ("sceMpegFlushAllStream", ok),
-    ("sceMpegAtracDecode", ok),
+    ("sceMpegFlushAllStream", mpeg_flush),
+    ("sceMpegAtracDecode", |p| {
+        let o = p.a(2);
+        p.mem.slice(o, 8192).fill(0);
+        p.ret(0);
+        p.eat_us(500)
+    }),
     ("scePsmfPlayerCreate", |p| p.ret(0x8061_6001)),
 ];
