@@ -4,7 +4,9 @@ use std::path::Path;
 
 use crate::jit::{BlockFn, Jit};
 
+pub mod m6502;
 pub mod m68000;
+pub mod sem;
 pub mod z80;
 
 /// D'où vient le code à une adresse.
