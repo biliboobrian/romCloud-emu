@@ -347,7 +347,7 @@ impl Mem {
             }
             let ofs = (c >> 3 & 3) as u32;
             let fg = (ofs & 1) + (ofs & 2) * 2;
-            let mut span = |z: &mut Zone, from: u32, n: u32| (from..from + n).for_each(|p| z.add(p, b));
+            let span = |z: &mut Zone, from: u32, n: u32| (from..from + n).for_each(|p| z.add(p, b));
             let mst = c & if b < 2 || b > 6 { 3 } else { 7 };
             match (b, mst) {
                 (_, 0) => span(&mut self.lcdc, LCDC[b] >> PAGE_BITS, BANKS[b].1 >> PAGE_BITS),

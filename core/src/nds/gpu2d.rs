@@ -118,10 +118,6 @@ impl Gpu {
             self.regs[0][0x67] &= 0x7F;
         }
     }
-    /// La ligne de 3D est-elle utile (fond 0 en 3D ou capture) ?
-    pub fn wants_3d(&self) -> bool {
-        self.reg32(0, 0) & 8 != 0 && self.reg32(0, 0) & 0x100 != 0 || self.capture
-    }
 
     /// Une ligne des deux écrans ; `gx` : ligne de 3D (6 bits par composante, opacité 0-31 en 24-28).
     pub fn line(&mut self, y: usize, m: &mut Mem, pal: &[u8], pal_dirty: bool, oam: &[u8], gx: &[u32]) {

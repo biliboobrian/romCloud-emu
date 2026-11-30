@@ -15,7 +15,7 @@ struct Vtx {
     /// Couleur : 5 bits, virgule de 12 bits.
     c: [i32; 3],
     t: [i32; 2],
-    clipped: bool,
+
 }
 
 /// Sommet à l'écran.
@@ -669,7 +669,7 @@ impl Geometry {
             }
         }
         let c = self.color.map(|c| (c << 12) + 0xFFF);
-        self.strip.push(Vtx { p, c, t: self.texcoord, clipped: false });
+        self.strip.push(Vtx { p, c, t: self.texcoord,  });
         match self.prim {
             0 if self.strip.len() == 3 => {
                 let s = std::mem::take(&mut self.strip);
@@ -823,7 +823,7 @@ fn clip_all(pts: &mut Vec<Vtx>, far: bool) -> bool {
                     let (p, q, dp, dq) = if da >= 0 { (a, b, da, db) } else { (b, a, db, da) };
                     let den = dp - dq;
                     let lerp = |x: i32, y: i32| (x as i64 + (y as i64 - x as i64) * dp / den) as i32;
-                    let mut v = Vtx { p: [0; 4], c: [0; 3], t: [0; 2], clipped: true };
+                    let mut v = Vtx { p: [0; 4], c: [0; 3], t: [0; 2] };
                     for k in 0..4 {
                         v.p[k] = lerp(p.p[k], q.p[k]);
                     }

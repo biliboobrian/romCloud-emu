@@ -263,7 +263,8 @@ impl Nds {
         }
         let title = String::from_utf8_lossy(&rom[0..12]).trim_end_matches('\0').to_string();
         let rom_hash = jit::hash_fast(&rom[..rom.len().min(1 << 20)]) ^ rom.len() as u64;
-        let jit = Jit::new(dir.filter(|_| cfg!(unix)), rom_hash)?;
+        // Sans les optimisations de Cranelift : traduit plus vite, code aussi rapide ici.
+        let jit = Jit::with_opt(dir.filter(|_| cfg!(unix)), rom_hash, "none")?;
         let mut m = Box::new(Nds {
             cpu: [Arm::new(true), Arm::new(false)],
             sys: Sys::new(rom),

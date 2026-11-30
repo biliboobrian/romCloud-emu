@@ -15,7 +15,7 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use super::decode::{self, Alu, Instr, Kind, Op2, Shift, Size, TAKEN};
 use super::*;
 
-pub const MAX_INSTRUCTIONS: usize = 64;
+pub const MAX_INSTRUCTIONS: usize = 32;
 
 // Routines (processeur, a, b, c) → valeur.
 /// (adresse, taille) → valeur.

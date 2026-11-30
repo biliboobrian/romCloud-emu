@@ -597,3 +597,26 @@ fn jsmolka() {
         }
     }
 }
+
+/// Le code ARM64 (téléphone) se produit sans relocalisation, pour des blocs tirés au hasard.
+#[test]
+fn arm64_sans_relocalisation() {
+    use cranelift_codegen::settings::Configurable;
+    let mut flags = cranelift_codegen::settings::builder();
+    flags.set("opt_level", "none").unwrap();
+    flags.set("enable_probestack", "false").unwrap();
+    flags.set("preserve_frame_pointers", "true").unwrap();
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(cranelift_codegen::settings::Flags::new(flags)).unwrap();
+    let mut rng = Rng(0x7777_1234_5678);
+    for k in 0..3000 {
+        let (thumb, v5) = (k % 2 == 1, k % 4 < 2);
+        let n = 1 + rng.next() as usize % 24;
+        let code: Vec<u32> = (0..n).map(|_| if thumb { rng.next() & 0xFFFF } else { random_arm(&mut rng, v5) }).collect();
+        let size = if thumb { 2 } else { 4 };
+        let rd = |a: u32| code.get((a.wrapping_sub(0x0200_0000) / size) as usize).copied();
+        let b = recomp::build(&*isa, &rd, 0x0200_0000, thumb, v5, Some((0x0200_0000, 0)), n);
+        let mut ctx = cranelift_codegen::Context::for_function(b.func);
+        let c = ctx.compile(&*isa, &mut Default::default()).unwrap_or_else(|e| panic!("{:?} {code:08X?}", e.inner));
+        assert!(c.buffer.relocs().is_empty());
+    }
+}
