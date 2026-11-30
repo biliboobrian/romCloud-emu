@@ -466,3 +466,134 @@ fn single_step() {
     }
     assert_eq!(all, 0);
 }
+
+// --- jsmolka/gba-tests (ARM_JSMOLKA = dossier) : arm.gba et thumb.gba sur une mémoire de GBA minimale ---
+
+struct Gba {
+    rom: Vec<u8>,
+    ram: HashMap<u32, u8>,
+    tick: u32,
+}
+impl Gba {
+    fn byte(&self, a: u32) -> u8 {
+        match a >> 24 {
+            8..=13 => *self.rom.get(a as usize & 0x1FF_FFFF).unwrap_or(&0),
+            _ => *self.ram.get(&Self::canon(a)).unwrap_or(&0),
+        }
+    }
+    fn canon(a: u32) -> u32 {
+        match a >> 24 {
+            2 => a & 0x0203_FFFF,
+            3 => a & 0x0300_7FFF,
+            _ => a,
+        }
+    }
+    fn rd(&mut self, a: u32, size: u32) -> u32 {
+        if a & !3 == 0x0400_0004 {
+            // DISPSTAT et VCOUNT : le VBlank alterne.
+            self.tick += 1;
+            return if self.tick / 8 % 2 == 0 { 1 } else { 0 };
+        }
+        (0..size).fold(0, |v, i| v | (self.byte(a + i) as u32) << (8 * i))
+    }
+    fn wr(&mut self, a: u32, size: u32, v: u32) {
+        for i in 0..size {
+            self.ram.insert(Self::canon(a + i), (v >> (8 * i)) as u8);
+        }
+    }
+}
+impl Bus for Gba {
+    fn read(&mut self, a: u32, size: u32) -> u32 {
+        self.rd(a, size)
+    }
+    fn write(&mut self, a: u32, size: u32, v: u32) {
+        self.wr(a, size, v)
+    }
+    fn fetch(&mut self, a: u32, thumb: bool) -> u32 {
+        self.rd(a, if thumb { 2 } else { 4 })
+    }
+    fn cp15_read(&mut self, _: &mut Arm, _: u32) -> u32 {
+        0
+    }
+    fn cp15_write(&mut self, _: &mut Arm, _: u32, _: u32) {}
+}
+#[repr(C)]
+struct G {
+    cpu: Arm,
+    gba: Gba,
+}
+extern "C" fn g_read(c: *mut Arm, a: u32, size: u32, _: u32) -> u32 {
+    unsafe { &mut *(c as *mut G) }.gba.rd(a, size)
+}
+extern "C" fn g_write(c: *mut Arm, a: u32, size: u32, v: u32) -> u32 {
+    unsafe { &mut *(c as *mut G) }.gba.wr(a, size, v);
+    0
+}
+extern "C" fn g_ldm(c: *mut Arm, a: u32, n: u32, _: u32) -> u32 {
+    let g = unsafe { &mut *(c as *mut G) };
+    for i in 0..n {
+        g.cpu.tmp[i as usize] = g.gba.rd(a + 4 * i, 4);
+    }
+    0
+}
+extern "C" fn g_stm(c: *mut Arm, a: u32, n: u32, _: u32) -> u32 {
+    let g = unsafe { &mut *(c as *mut G) };
+    for i in 0..n {
+        g.gba.wr(a + 4 * i, 4, g.cpu.tmp[i as usize]);
+    }
+    0
+}
+
+#[test]
+fn jsmolka() {
+    let Ok(dir) = std::env::var("ARM_JSMOLKA") else { return };
+    for name in ["arm", "thumb"] {
+        for jitted in [false, true] {
+            let slow = vec![SLOW; 1 << 18];
+            let mut g = Box::new(G { cpu: Arm::new(false), gba: Gba { rom: std::fs::read(format!("{dir}/{name}/{name}.gba")).unwrap(), ram: HashMap::new(), tick: 0 } });
+            g.cpu.read_map = slow.as_ptr();
+            g.cpu.write_map = slow.as_ptr();
+            g.cpu.write8_map = slow.as_ptr();
+            g.cpu.arena = slow.as_ptr() as *mut u8;
+            g.cpu.helpers = [g_read as *const () as usize, g_write as *const () as usize, g_ldm as *const () as usize, g_stm as *const () as usize, 0, 0, recomp::h_psr as *const () as usize, recomp::h_user as *const () as usize];
+            g.cpu.ctl = SYS;
+            g.cpu.r[13] = 0x0300_7F00;
+            g.cpu.r[15] = 0x0800_0000;
+            let mut jit = Jit::new(None, 0).unwrap();
+            let mut blocks: HashMap<u32, BlockFn> = HashMap::new();
+            let mut end = false;
+            for _ in 0..3_000_000 {
+                let (pc, thumb) = (g.cpu.r[15], g.cpu.t != 0);
+                let w = g.gba.fetch(pc, thumb);
+                // Fin : saut sur lui-même.
+                if w == 0xEAFF_FFFE || (thumb && w == 0xE7FE) {
+                    end = true;
+                    break;
+                }
+                if !jitted {
+                    let G { cpu, gba } = &mut *g;
+                    cpu.step(gba);
+                    continue;
+                }
+                let f = match blocks.get(&(pc | thumb as u32)) {
+                    Some(&f) if pc >> 24 == 8 => f,
+                    _ => {
+                        let gba = std::cell::RefCell::new(&mut g.gba);
+                        let rd = |a: u32| Some(gba.borrow_mut().rd(a, if thumb { 2 } else { 4 }));
+                        let b = recomp::build(&*jit.isa, &rd, pc, thumb, false, None, if pc >> 24 == 8 { 64 } else { 1 });
+                        let f = jit.compile_code(0, b.func).unwrap().0;
+                        blocks.insert(pc | thumb as u32, f);
+                        f
+                    }
+                };
+                g.cpu.budget = 1;
+                let c = unsafe { f(&mut g.cpu as *mut Arm as *mut u8) };
+                if c & PENDING_BIT != 0 {
+                    g.cpu.do_pending();
+                }
+            }
+            assert!(end && g.cpu.r[12] == 0);
+            println!("{name}.gba {} : fin {end}, premier échec {} (PC {:08X})", if jitted { "traduit" } else { "interprété" }, g.cpu.r[12], g.cpu.r[15]);
+        }
+    }
+}
