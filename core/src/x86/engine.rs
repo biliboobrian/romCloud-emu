@@ -1,6 +1,6 @@
 //! Exécution du code traduit : régions par adresse et variante, table d'enchaînement, code réécrit, cache
 //! par jeu (régions retrouvées par le contenu de leur code), vérification contre l'interpréteur.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::interp;
@@ -47,6 +47,9 @@ pub struct Engine {
     by_page: HashMap<u32, Vec<usize>>,
     /// Adresses dont la voie rapide FPU échoue souvent.
     slow: HashMap<u32, u32>,
+    /// Instructions dont l'accès mémoire sort souvent de la voie directe.
+    sites: HashSet<u32>,
+    site_hits: HashMap<u32, u32>,
     /// Zone d'adresses des routines du système.
     pub hle: std::ops::Range<u32>,
     pub verify: bool,
@@ -57,6 +60,7 @@ pub struct Engine {
     pub loaded: u64,
     pub slow_exits: u64,
     pub smc_exits: u64,
+    pub mem_exits: u64,
     pub compile_ns: u64,
     cache: HashMap<(u32, u32), Vec<Saved>>,
     cache_path: Option<PathBuf>,
@@ -195,7 +199,9 @@ impl Engine {
     /// `dir` : dossier du jeu (cache du code traduit) ; `tag` : empreinte du jeu.
     pub fn new(cpu: &mut Cpu, dir: Option<&Path>, tag: u64) -> Result<Engine, String> {
         // Mémoire exécutable dans le dossier du jeu ; le cache générique n'est pas employé (clés par contenu).
-        let mut jit = Jit::new(dir, tag)?;
+        // Sans les passes d'optimisation de Cranelift : traduction près de deux fois plus rapide, même code à
+        // l'arrivée (mesuré sur les programmes d'essai).
+        let mut jit = Jit::with_opt(dir, tag, "none")?;
         let f = recomp::build_entry(&*jit.isa);
         let (entry, _) = jit.compile_code(u32::MAX, f)?;
         let entry = unsafe { std::mem::transmute::<BlockFn, unsafe extern "C" fn(*mut Cpu, usize) -> u32>(entry) };
@@ -227,6 +233,8 @@ impl Engine {
             by_key: HashMap::new(),
             by_page: HashMap::new(),
             slow: HashMap::new(),
+            sites: HashSet::new(),
+            site_hits: HashMap::new(),
             hle: 0..0,
             verify: false,
             verified: 0,
@@ -236,6 +244,7 @@ impl Engine {
             loaded: 0,
             slow_exits: 0,
             smc_exits: 0,
+            mem_exits: 0,
             compile_ns: 0,
             cache: HashMap::new(),
             cache_path: dir.map(|d| d.join(format!("x86-{}.bin", std::env::consts::ARCH))),
@@ -249,8 +258,14 @@ impl Engine {
         Ok(e)
     }
 
+    /// Vérification : aucun accès direct, chaque écriture est notée.
+    pub fn set_verify(&mut self, c: &mut Cpu, on: bool) {
+        self.verify = on;
+        c.mem.set_direct(!on);
+    }
+
     pub fn stats(&self) -> String {
-        format!("x86 : {} régions traduites, {} reprises du cache, {} sorties lentes FPU, {} écritures sur du code, traduction {} ms", self.compiled, self.loaded, self.slow_exits, self.smc_exits, self.compile_ns / 1_000_000)
+        format!("x86 : {} régions traduites, {} reprises du cache, {} sorties lentes FPU, {} accès hors voie directe, {} écritures sur du code, traduction {} ms", self.compiled, self.loaded, self.slow_exits, self.mem_exits, self.smc_exits, self.compile_ns / 1_000_000)
     }
 
     fn mode(&self, c: &Cpu, eip: u32) -> Mode {
@@ -314,7 +329,10 @@ impl Engine {
         let t = std::time::Instant::now();
         let isa: *const dyn cranelift_codegen::isa::TargetIsa = &*self.jit.isa;
         // SAFETY : `isa` vit autant que `jit` ; `build` ne touche pas au moteur.
-        let built = recomp::build(unsafe { &*isa }, &mut |pc| c.fetch(pc), eip, mode).ok_or(Stop::Fault(EXC_UD))?;
+        // Une région ne traverse pas la zone des routines du système.
+        let hle = self.hle.clone();
+        let mut fetch = |pc: u32| if hle.contains(&pc) { Err(Stop::Fault(EXC_PF)) } else { c.fetch(pc) };
+        let built = recomp::build(unsafe { &*isa }, &mut fetch, eip, mode, &self.sites, self.verify).ok_or(Stop::Fault(EXC_UD))?;
         let (f, code) = match self.jit.compile_code(0xFFFF_FFFE, built.func) {
             Ok(x) => x,
             Err(e) => panic!("région {eip:08x} non traduite : {e}"),
@@ -573,6 +591,18 @@ impl Engine {
                         return Event::Fault(v);
                     }
                 }
+                EXIT_MEM => {
+                    self.mem_exits += 1;
+                    let at = c.eip;
+                    let n = self.site_hits.entry(at).or_default();
+                    *n += 1;
+                    if *n == 8 {
+                        self.add_site(c, at);
+                    }
+                    if let Some(e) = self.run_single(c) {
+                        return e;
+                    }
+                }
                 EXIT_SLOW => {
                     self.slow_exits += 1;
                     let n = self.slow.entry(eip).or_default();
@@ -584,14 +614,13 @@ impl Engine {
                             f.tag = !0;
                         }
                     }
-                    let at = c.eip;
-                    let mut mode = self.mode(c, at);
+                    let mut mode = self.mode(c, c.eip);
                     mode.fslow = true;
                     mode.sslow = true;
                     mode.top = 0;
                     mode.ctl = 0;
                     mode.single = true;
-                    let r = match self.lookup(c, at, mode) {
+                    let r = match self.lookup(c, c.eip, mode) {
                         Ok(r) => r,
                         Err(_) => return Event::Fault(EXC_PF),
                     };
@@ -609,6 +638,49 @@ impl Engine {
                 }
                 x => unreachable!("sortie {x}"),
             }
+        }
+    }
+
+    /// L'instruction à `eip` seule, accès par routines ; faute : événement.
+    fn run_single(&mut self, c: &mut Cpu) -> Option<Event> {
+        let mut mode = self.mode(c, c.eip);
+        mode.single = true;
+        for _ in 0..3 {
+            let r = match self.lookup(c, c.eip, mode) {
+                Ok(r) => r,
+                Err(Stop::Fault(v)) => return Some(Event::Fault(v)),
+                Err(Stop::Smc) => unreachable!(),
+            };
+            let f = self.regions[r].func;
+            // SAFETY : code produit par le traducteur pour cet état.
+            let code = if self.verify { self.run_verify(c, f) } else { unsafe { (self.entry)(c, f) } };
+            match code {
+                EXIT_FAULT => return Some(Event::Fault(c.fault)),
+                EXIT_SMC => {
+                    self.smc_exits += 1;
+                    if let Err(Stop::Fault(v)) = self.run_one(c) {
+                        return Some(Event::Fault(v));
+                    }
+                    return None;
+                }
+                EXIT_SLOW => {
+                    mode.fslow = true;
+                    mode.sslow = true;
+                    mode.top = 0;
+                    mode.ctl = 0;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// L'instruction à `at` accède souvent hors de la mémoire directe : ses régions sont retraduites.
+    fn add_site(&mut self, c: &mut Cpu, at: u32) {
+        self.sites.insert(at);
+        if let Some(p) = c.mem.phys(at) {
+            c.mem.dirty.push((p >> 12, 1 << ((p >> 6) & 63)));
+            self.flush_dirty(c);
         }
     }
 
@@ -643,7 +715,7 @@ impl Engine {
         iw.dedup();
         let got = Snap::take(c);
         if err.is_none() {
-            err = after.diff(&got, code != EXIT_FAULT);
+            err = after.diff(&got, code == EXIT_NEXT);
         }
         if err.is_none() && iw != wrote && code == EXIT_NEXT {
             // Une écriture identique à l'ancienne valeur compte aussi : différence sur l'ensemble.

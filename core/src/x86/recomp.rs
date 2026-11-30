@@ -12,7 +12,7 @@
 //!   d'exception de MXCSR) ; sinon routine exacte.
 //! - Instructions rares : routine partagée avec l'interpréteur, opérandes décodés à la traduction.
 //! - Les régions s'enchaînent par appel terminal à travers une table indexée par l'adresse.
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use cranelift_codegen::ir::condcodes::{CondCode, FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::V128Imm;
@@ -497,20 +497,14 @@ struct E<'a> {
     tail: SigRef,
     done: bool,
     end: bool,
+    /// Accès mémoire lents par appel d'une routine (instruction seule, ou adresse souvent hors de la
+    /// mémoire directe) ; sinon sortie `EXIT_MEM` (pas d'appel : meilleure allocation des registres).
+    calls: bool,
 }
 
 const FL: MemFlagsData = MemFlagsData::trusted();
 
-fn ty(size: u32) -> Type {
-    match size {
-        1 => I8,
-        2 => I16,
-        4 => I32,
-        _ => I64,
-    }
-}
-
-pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: u32, mode: Mode) -> Option<Built> {
+pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: u32, mode: Mode, sites: &HashSet<u32>, all_calls: bool) -> Option<Built> {
     let limit = if mode.single { 1 } else { MAX_INSNS };
     let mut bbs = discover(fetch, start, limit);
     if bbs.is_empty() {
@@ -622,6 +616,7 @@ pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: 
         tail,
         done: false,
         end: false,
+        calls: mode.single,
     };
     // Hypothèses de la variante.
     if x87 {
@@ -696,6 +691,7 @@ pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: 
             e.live = lives[j + 1];
             e.live_before = lives[j];
             e.end = false;
+            e.calls = all_calls || mode.single || sites.contains(&pc);
             match i.op {
                 0x70..=0x7F | 0x180..=0x18F | 0xE0..=0xE3 => {
                     let t = target(&i, pc);
@@ -972,7 +968,7 @@ impl E<'_> {
                 self.b.def_var(self.vres, r);
                 self.b.def_var(self.vaux, a);
             }
-            self.fl = Fl::Var;
+            // `fl` reste connu jusqu'au bout du bloc : les sorties froides en tirent les drapeaux.
         }
         self.f_spill();
         self.f_forget();
@@ -1390,8 +1386,10 @@ impl E<'_> {
         if size == 1 {
             return (host, bad);
         }
-        let off = if size == 16 { self.b.ins().band_imm_u(addr, 15) } else { self.b.ins().band_imm_u(addr, 0xFFF) };
-        let cross = if size == 16 { self.b.ins().icmp_imm_s(IntCC::NotEqual, off, 0) } else { self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, off, 0x1000 - size as i64) };
+        let aligned = size & 0x100 != 0;
+        let size = size & 0xFF;
+        let off = if aligned { self.b.ins().band_imm_u(addr, 15) } else { self.b.ins().band_imm_u(addr, 0xFFF) };
+        let cross = if aligned { self.b.ins().icmp_imm_s(IntCC::NotEqual, off, 0) } else { self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, off, 0x1000 - size as i64) };
         (host, self.b.ins().bor(bad, cross))
     }
     fn mf() -> MemFlagsData {
@@ -1400,6 +1398,14 @@ impl E<'_> {
     /// Lit `size` octets (1, 2, 4) étendus par des zéros.
     fn load(&mut self, addr: Value, size: u32) -> Value {
         let (host, bad) = self.probe(addr, size, false);
+        if !self.calls {
+            self.exit_code_if(bad, EXIT_MEM);
+            return match size {
+                1 => self.b.ins().uload8(I32, Self::mf(), host, 0),
+                2 => self.b.ins().uload16(I32, Self::mf(), host, 0),
+                _ => self.b.ins().load(I32, Self::mf(), host, 0),
+            };
+        }
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         let r = self.b.append_block_param(cont, I32);
@@ -1424,6 +1430,15 @@ impl E<'_> {
     }
     fn store(&mut self, addr: Value, size: u32, v: Value) {
         let (host, bad) = self.probe(addr, size, true);
+        if !self.calls {
+            self.exit_code_if(bad, EXIT_MEM);
+            match size {
+                1 => self.b.ins().istore8(Self::mf(), v, host, 0),
+                2 => self.b.ins().istore16(Self::mf(), v, host, 0),
+                _ => self.b.ins().store(Self::mf(), v, host, 0),
+            };
+            return;
+        }
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
@@ -1443,6 +1458,10 @@ impl E<'_> {
     }
     fn load64(&mut self, addr: Value) -> Value {
         let (host, bad) = self.probe(addr, 8, false);
+        if !self.calls {
+            self.exit_code_if(bad, EXIT_MEM);
+            return self.b.ins().load(I64, Self::mf(), host, 0);
+        }
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         let r = self.b.append_block_param(cont, I64);
@@ -1460,6 +1479,11 @@ impl E<'_> {
     }
     fn store64(&mut self, addr: Value, v: Value) {
         let (host, bad) = self.probe(addr, 8, true);
+        if !self.calls {
+            self.exit_code_if(bad, EXIT_MEM);
+            self.b.ins().store(Self::mf(), v, host, 0);
+            return;
+        }
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
@@ -1472,9 +1496,13 @@ impl E<'_> {
         self.b.ins().jump(cont, &[]);
         self.b.switch_to_block(cont);
     }
-    /// Vecteur de 16 octets ; le chemin direct exige l'alignement.
+    /// Vecteur de 16 octets.
     fn load128(&mut self, addr: Value, aligned: bool) -> Value {
-        let (host, bad) = self.probe(addr, 16, false);
+        let (host, bad) = self.probe(addr, if aligned { 16 | 0x100 } else { 16 }, false);
+        if !self.calls {
+            self.exit_code_if(bad, EXIT_MEM);
+            return self.b.ins().load(I32X4, Self::mf(), host, 0);
+        }
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         let r = self.b.append_block_param(cont, I32X4);
@@ -1492,7 +1520,12 @@ impl E<'_> {
         r
     }
     fn store128(&mut self, addr: Value, v: Value, aligned: bool) {
-        let (host, bad) = self.probe(addr, 16, true);
+        let (host, bad) = self.probe(addr, if aligned { 16 | 0x100 } else { 16 }, true);
+        if !self.calls {
+            self.exit_code_if(bad, EXIT_MEM);
+            self.b.ins().store(Self::mf(), v, host, 0);
+            return;
+        }
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bad, slow, &[], fast, &[]);

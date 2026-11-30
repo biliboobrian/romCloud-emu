@@ -79,8 +79,8 @@ pub const EXIT_VARIANT: u32 = 3;
 /// Une hypothèse de la voie rapide FPU/SSE ne tient pas : l'instruction est à refaire en voie lente.
 pub const EXIT_SLOW: u32 = 4;
 /// HLT, ou appel d'une routine du système (voir `Engine::run`).
-pub const EXIT_HALT: u32 = 5;
-pub const EXIT_HLE: u32 = 6;
+/// Accès mémoire hors de la voie directe : l'instruction est à refaire seule.
+pub const EXIT_MEM: u32 = 6;
 
 pub const N_HELPERS: usize = 32;
 

@@ -1013,3 +1013,585 @@ fn native_smoke() {
         println!("{:x?}", r.map(|s| (s.r, s.flags)));
     }
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Suites d'instructions (blocs, sauts, boucles) : code traduit contre le processeur du PC.
+
+/// Instruction au hasard, opérande mémoire absolu dans les données ; None : à retirer.
+fn seq_insn(kind: u32, depth: &mut i32, rng: &mut Rng) -> Option<Vec<u8>> {
+    let mem = |rng: &mut Rng, reg: u8, align: u32| -> Vec<u8> {
+        let a = DATA + 0x100 + rng.below(0x100) / align * align;
+        let mut v = vec![5 | reg << 3];
+        v.extend(a.to_le_bytes());
+        v
+    };
+    // Registres autres qu'ESP.
+    let r = |rng: &mut Rng| [0u8, 1, 2, 3, 5, 6, 7][rng.below(7) as usize];
+    let mut b = Vec::new();
+    match kind {
+        0 => {
+            let o16 = rng.below(5) == 0;
+            if o16 {
+                b.push(0x66);
+            }
+            let byte = rng.below(4) == 0 && !o16;
+            match rng.below(17) {
+                0..=4 => {
+                    let op = (rng.below(8) as u8) << 3 | if rng.below(2) == 0 { 0 } else { 2 } | !byte as u8;
+                    b.push(op);
+                    if rng.below(2) == 0 {
+                        let g = if byte { rng.below(8) as u8 } else { r(rng) };
+                        b.extend(mem(rng, g, 1));
+                    } else {
+                        let (x, y) = if byte { (rng.below(8) as u8, rng.below(8) as u8) } else { (r(rng), r(rng)) };
+                        b.push(0xC0 | x << 3 | y);
+                    }
+                }
+                5 => {
+                    b.push(0x83);
+                    b.push(0xC0 | (rng.below(8) as u8) << 3 | r(rng));
+                    b.push(rng.u32() as u8);
+                }
+                6 => b.push(0x40 | (rng.below(2) as u8) << 3 | r(rng)),
+                7 => {
+                    b.push(0xF7);
+                    b.push(0xC0 | (2 + rng.below(2) as u8) << 3 | r(rng));
+                }
+                8 => {
+                    // Décalage ou rotation d'un bit.
+                    b.push(0xD1);
+                    b.push(0xC0 | (rng.below(8) as u8) << 3 | r(rng));
+                    b.extend([0x85, 0xC0 | r(rng) * 9]);
+                }
+                9 => {
+                    b.push(if rng.below(2) == 0 { 0xC1 } else { 0xD3 });
+                    b.push(0xC0 | (rng.below(8) as u8) << 3 | r(rng));
+                    if *b.iter().rev().nth(1).unwrap() == 0xC1 {
+                        b.push(rng.u32() as u8);
+                    }
+                    b.extend([0x85, 0xC0 | r(rng) * 9]);
+                }
+                10 => {
+                    b.extend([0x0F, 0x40 | rng.below(16) as u8, 0xC0 | r(rng) << 3 | r(rng)]);
+                }
+                11 => {
+                    b.extend([0x0F, 0x90 | rng.below(16) as u8, 0xC0 | rng.below(8) as u8]);
+                    if o16 {
+                        b.remove(0);
+                    }
+                }
+                12 => {
+                    b.extend([0x0F, [0xB6, 0xBE, 0xB7, 0xBF][rng.below(4) as usize]]);
+                    let g = r(rng);
+                    b.extend(mem(rng, g, 1));
+                }
+                13 => {
+                    b.push(if rng.below(2) == 0 { 0x8B } else { 0x89 });
+                    let g = r(rng);
+                    b.extend(mem(rng, g, 1));
+                }
+                14 => {
+                    let x = r(rng);
+                    if rng.below(2) == 0 {
+                        b = vec![0x50 | x];
+                    } else {
+                        b = vec![0x58 | x];
+                    }
+                }
+                15 => {
+                    b = vec![0x0F, 0xAF, 0xC0 | r(rng) << 3 | r(rng), 0x39, 0xC0 | r(rng) << 3 | r(rng)];
+                }
+                _ => {
+                    b = match rng.below(5) {
+                        0 => vec![0x0F, 0xC8 | r(rng)],
+                        1 => vec![0x98],
+                        2 => vec![0x99],
+                        3 => vec![0xF5 + [0u8, 3, 4][rng.below(3) as usize]],
+                        _ => vec![0x8D, 0x44 | r(rng) << 3, [0x8B, 0x41, 0x5E, 0xD7][rng.below(4) as usize], rng.u32() as u8],
+                    };
+                }
+            }
+        }
+        1 => {
+            // x87 : profondeur de pile tenue entre 0 et 6.
+            let d = *depth;
+            match rng.below(14) {
+                0..=3 if d < 6 => {
+                    let (op, reg) = [(0xD9u8, 0u8), (0xDD, 0), (0xDB, 0), (0xDF, 0), (0xD9, 0)][rng.below(5) as usize];
+                    b.push(op);
+                    let m = mem(rng, reg, 8);
+                    b.extend(m);
+                    *depth += 1;
+                }
+                4 if d < 6 => {
+                    b = vec![0xD9, [0xE8, 0xEE][rng.below(2) as usize]];
+                    *depth += 1;
+                }
+                5 if d >= 1 && d < 6 => {
+                    b = vec![0xD9, 0xC0 | rng.below(d as u32) as u8];
+                    *depth += 1;
+                }
+                6 | 7 if d >= 1 => {
+                    let op = [0xD8u8, 0xDC, 0xDA, 0xDE][rng.below(4) as usize];
+                    b.push(op);
+                    let k = [0u8, 1, 4, 5, 6, 7, 2][rng.below(7) as usize];
+                    let m = mem(rng, k, 8);
+                    b.extend(m);
+                }
+                8 | 9 if d >= 2 => {
+                    let k = [0u8, 1, 4, 5, 6, 7][rng.below(6) as usize];
+                    let op = [0xD8u8, 0xDC, 0xDE][rng.below(3) as usize];
+                    b = vec![op, 0xC0 | k << 3 | (1 + rng.below(d as u32 - 1) as u8)];
+                    if op == 0xDE {
+                        *depth -= 1;
+                    }
+                }
+                10 if d >= 2 => b = vec![0xD9, 0xC8 | rng.below(d as u32) as u8],
+                11 if d >= 1 => {
+                    let (op, reg) = [(0xD9u8, 2u8), (0xD9, 3), (0xDD, 2), (0xDD, 3), (0xDB, 3), (0xDF, 3), (0xDF, 7)][rng.below(7) as usize];
+                    b.push(op);
+                    let m = mem(rng, reg, 8);
+                    b.extend(m);
+                    if reg & 1 != 0 {
+                        *depth -= 1;
+                    }
+                }
+                12 if d >= 2 => {
+                    b = match rng.below(3) {
+                        0 => vec![0xD8, 0xD1, 0xDF, 0xE0, 0x25, 0xDF, 0xFD, 0xFF, 0xFF],
+                        1 => vec![0xDB, 0xF1],
+                        _ => vec![0xDD, 0xE1, 0xDF, 0xE0, 0x25, 0xDF, 0xFD, 0xFF, 0xFF],
+                    }
+                }
+                13 if d >= 1 => b = vec![0xD9, [0xE0, 0xE1, 0xFA, 0xFC, 0xFE, 0xE4][rng.below(6) as usize]],
+                _ => return None,
+            }
+        }
+        2 => {
+            let scalar = rng.below(2) == 0;
+            if scalar {
+                b.push(0xF3);
+            }
+            let op = [0x58u8, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0x51, 0x10, 0x11, 0xC2][rng.below(10) as usize];
+            b.extend([0x0F, op]);
+            let x = rng.below(8) as u8;
+            if rng.below(2) == 0 {
+                b.push(0xC0 | x << 3 | rng.below(8) as u8);
+            } else {
+                b.extend(mem(rng, x, 16));
+            }
+            if op == 0xC2 {
+                b.push(rng.below(8) as u8);
+            }
+            if rng.below(4) == 0 {
+                b = match rng.below(5) {
+                    0 => vec![0x0F, 0xC6, 0xC0 | x << 3 | rng.below(8) as u8, rng.u32() as u8],
+                    1 => vec![0x0F, 0x54 + rng.below(4) as u8, 0xC0 | x << 3 | rng.below(8) as u8],
+                    2 => vec![0x0F, 0x2E, 0xC0 | x << 3 | rng.below(8) as u8],
+                    3 => vec![0x0F, 0x14 + rng.below(2) as u8, 0xC0 | x << 3 | rng.below(8) as u8],
+                    _ => vec![0xF3, 0x0F, 0x2C + rng.below(2) as u8, 0xC0 | r(rng) << 3 | rng.below(8) as u8],
+                };
+            }
+        }
+        _ => {
+            let op = (0xD1 + rng.below(0x2E)) as u8;
+            let op = if rng.below(3) == 0 { 0x60 + rng.below(12) as u8 } else { op };
+            if matches!(op, 0xD4 | 0xD6 | 0xD7 | 0xE6 | 0xE7 | 0xF0 | 0xF4 | 0xF7 | 0xFB | 0xFF) {
+                return None;
+            }
+            b.extend([0x0F, op]);
+            let x = rng.below(8) as u8;
+            if rng.below(3) != 0 {
+                b.push(0xC0 | x << 3 | rng.below(8) as u8);
+            } else {
+                b.extend(mem(rng, x, 8));
+            }
+        }
+    }
+    Some(b)
+}
+
+fn sequences(kinds: &[u32], count: usize) {
+    let mut t = Bench::new();
+    let mut rng = Rng(0xA076_1D64_78BD_642F ^ std::env::var("X86_SEED").ok().map_or(0, |s| s.parse::<u64>().unwrap().wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    let (mut bad, mut insns, mut runs) = (0, 0u64, 0u64);
+    let mem_form = Form { family: "", op: 0, reg: None, modrm: None, o16: false, rep: 0, kind: 0 };
+    let _ = mem_form;
+    for n in 0..count {
+        let kind = kinds[n % kinds.len()];
+        let mut body: Vec<Vec<u8>> = Vec::new();
+        let mut depth = 0;
+        let len = 2 + rng.below(20);
+        for _ in 0..len {
+            let k = if kind == 9 { rng.below(3) } else { kind };
+            if let Some(b) = seq_insn(k, &mut depth, &mut rng) {
+                body.push(b);
+            }
+        }
+        // Sauts vers l'avant au-dessus d'instructions entières (sans pile x87 : la profondeur changerait).
+        let mut code: Vec<u8> = Vec::new();
+        let jumps = kind == 0 || kind == 2;
+        let mut k = 0;
+        while k < body.len() {
+            if jumps && rng.below(5) == 0 && k + 1 < body.len() {
+                let skip = (1 + rng.below(3) as usize).min(body.len() - k - 1);
+                let dist: usize = body[k..k + skip].iter().map(|b| b.len()).sum();
+                // La destination laisse aux blocs la possibilité de se rejoindre.
+                let nested = body[k..k + skip].concat();
+                code.extend([0x70 | rng.below(16) as u8, dist as u8]);
+                code.extend(nested);
+                k += skip;
+                continue;
+            }
+            code.extend(&body[k]);
+            k += 1;
+        }
+        // Boucle : compteur en mémoire hors de portée des opérandes.
+        let cnt = DATA + 0x1FF0;
+        let looped = jumps && rng.below(2) == 0 && code.len() < 100;
+        if looped {
+            let mut c = code.clone();
+            c.extend([0xFF, 0x0D]);
+            c.extend(cnt.to_le_bytes());
+            let d = -(c.len() as i32) - 2;
+            if d < -128 {
+                continue;
+            }
+            c.extend([0x75, d as u8]);
+            code = c;
+        }
+        if code.len() > 230 {
+            continue;
+        }
+        insns += body.len() as u64;
+        for trial in 0..12 {
+            let mut s = State { r: [0; 8], flags: 0x202 | rng.u32() & ARITH, fx: vec![0; 512] };
+            for r in s.r.iter_mut() {
+                *r = rng.val();
+            }
+            s.r[ESP] = DATA + 0x1000;
+            let ctl = [2u32, 2, 0, 3, 0xE, 6][rng.below(6) as usize];
+            let cw = 0x7F | ctl << 8;
+            s.fx[0..2].copy_from_slice(&(cw as u16).to_le_bytes());
+            let top = rng.below(8) << 11;
+            s.fx[2..4].copy_from_slice(&(top as u16).to_le_bytes());
+            s.fx[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+            for k in 0..32 {
+                let v = rng.f32();
+                s.fx[160 + 4 * k..164 + 4 * k].copy_from_slice(&v.to_le_bytes());
+            }
+            if kind == 3 {
+                s.fx[4] = 0xFF;
+                s.fx[2] = 0;
+                s.fx[3] = 0;
+                for k in 0..8 {
+                    let v = rng.next();
+                    s.fx[32 + 16 * k..40 + 16 * k].copy_from_slice(&v.to_le_bytes());
+                    s.fx[40 + 16 * k] = 0xFF;
+                    s.fx[41 + 16 * k] = 0xFF;
+                }
+            }
+            let plain = trial % 3 != 0;
+            for k in (0..DATA_LEN).step_by(8) {
+                let v = match rng.below(3) {
+                    0 if plain => ((rng.below(4000) as f64 - 2000.0) * 0.25).to_bits(),
+                    1 if plain => (((rng.below(4000) as f32 - 2000.0) * 0.25).to_bits() as u64) << 32 | ((rng.below(400) as f32) * 0.5).to_bits() as u64,
+                    0 => rng.f64(),
+                    1 => rng.f32() as u64 | (rng.f32() as u64) << 32,
+                    _ => rng.val() as u64 | (rng.val() as u64) << 32,
+                };
+                t.mem[k..k + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            let m = {
+                t.mem[0x1FF0..0x1FF4].copy_from_slice(&(1 + rng.below(6)).to_le_bytes());
+                t.mem.clone()
+            };
+            t.data().copy_from_slice(&m);
+            t.load_state(&s);
+            if trial == 0 {
+                t.put_code(&code);
+                t.nat.set_code(&code);
+            }
+            t.cpu.eip = Native::insn_addr();
+            let end = Native::insn_addr() + code.len() as u32;
+            t.eng.hle = end..end + 1;
+            t.cpu.budget = 100_000;
+            let ev = t.eng.run(&mut t.cpu);
+            let got = t.read_state();
+            let mut nat;
+            let mut tries = 0;
+            loop {
+                t.nat.mem().copy_from_slice(&m);
+                nat = t.nat.run(&s);
+                tries += 1;
+                if nat != Err(0xC000_0005) || tries > 4 {
+                    break;
+                }
+            }
+            runs += 1;
+            let mut err = None;
+            match nat {
+                Ok(nn) => {
+                    if ev != super::engine::Event::Hle(end) {
+                        err = Some(format!("sortie {ev:x?}"));
+                    }
+                    let trans = code.windows(2).any(|w| w == [0xD9, 0xFE]);
+                    let mut nn = nn;
+                    // Registres vides : contenu libre.
+                    if err.is_none() {
+                        err = diff(&nn, &got, (ARITH & !AF) | DF, !0x0220, 0xFFC0, if trans { 4 } else { 0 });
+                    }
+                    if err.is_none() && !trans {
+                        let g = &t.cpu.mem.ram[(DATA - BASE) as usize..][..DATA_LEN];
+                        if let Some(k) = (0..DATA_LEN).find(|&k| t.nat.mem()[k] != g[k]) {
+                            err = Some(format!("mémoire {k:x}"));
+                        }
+                    }
+                    nn.flags = 0;
+                }
+                Err(e) => err = Some(format!("exception native {e:x}")),
+            }
+            if let Some(e) = err {
+                bad += 1;
+                if bad <= 12 {
+                    println!("suite {n} essai {trial} genre {kind} : {e}\n   {:02x?} cw {cw:x}\n   r {:08x?}", code, s.r);
+                }
+                break;
+            }
+        }
+    }
+    println!("suites : {insns} instructions, {runs} exécutions comparées, {bad} différences, {} sorties lentes", t.eng.slow_exits);
+    assert_eq!(bad, 0);
+}
+
+fn n_seq() -> usize {
+    std::env::var("X86_SEQ").ok().and_then(|s| s.parse().ok()).unwrap_or(600)
+}
+#[test]
+fn seq_int_vs_native() {
+    sequences(&[0], n_seq());
+}
+#[test]
+fn seq_x87_vs_native() {
+    sequences(&[1], n_seq());
+}
+#[test]
+fn seq_sse_mmx_vs_native() {
+    sequences(&[2, 3], n_seq());
+}
+#[test]
+fn seq_mixed_vs_native() {
+    sequences(&[9], n_seq());
+}
+
+/// Programmes réels compilés pour le 32 bits (X86_PE : dossier de « nom.pe » et, à côté, « nom.exe » que
+/// Windows exécute) : même empreinte attendue, et vitesses comparées.
+#[test]
+fn real_programs() {
+    let Ok(dir) = std::env::var("X86_PE") else { return };
+    let scale: u32 = std::env::var("X86_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let verify = std::env::var_os("X86_VERIFY").is_some();
+    let mut list: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "pe")).collect();
+    list.sort();
+    for p in list {
+        let d = std::fs::read(&p).unwrap();
+        let g32 = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+        let g16 = |o: usize| u16::from_le_bytes(d[o..o + 2].try_into().unwrap()) as usize;
+        let mut cpu = Cpu::new(16 << 20);
+        cpu.mem.map(0x10000, 0x10000, 0xFE0, true);
+        let pe = g32(0x3C) as usize;
+        let base = g32(pe + 24 + 28);
+        let entry = base + g32(pe + 24 + 16);
+        let first = pe + 24 + g16(pe + 20);
+        for k in 0..g16(pe + 6) {
+            let s = first + 40 * k;
+            let (va, raw, size) = (g32(s + 12), g32(s + 20) as usize, g32(s + 16) as usize);
+            cpu.mem.put_bytes(base + va, &d[raw..raw + size]);
+        }
+        let mut eng = super::engine::Engine::new(&mut cpu, None, 0).unwrap();
+        eng.set_verify(&mut cpu, verify);
+        eng.hle = 0xFEED_0000..0xFEED_0004;
+        cpu.r[ESP] = 0xF0_0000;
+        cpu.mem.w32(0xF0_0000, 0xFEED_0000);
+        cpu.mem.w32(0xF0_0004, scale);
+        cpu.eip = entry;
+        let t = std::time::Instant::now();
+        let mut total: u64 = 0;
+        let ev = loop {
+            cpu.budget = 10_000_000;
+            let ev = eng.run(&mut cpu);
+            total += (10_000_000 - cpu.budget) as u64;
+            if ev != super::engine::Event::Budget {
+                break ev;
+            }
+        };
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let out = std::process::Command::new(p.with_extension("exe")).arg(scale.to_string()).output().unwrap();
+        let o = String::from_utf8_lossy(&out.stdout).to_string();
+        let want = u32::from_str_radix(o.split_whitespace().next().unwrap(), 16).unwrap();
+        let nat: f64 = o.split_whitespace().nth(1).unwrap().parse().unwrap();
+        println!("{} : {ev:x?} {:08x} (natif {want:08x}), {total} instructions en {ms:.0} ms ({:.0} MIPS) ; natif {nat} ms ; rapport {:.1} ; {}", p.file_name().unwrap().to_string_lossy(), cpu.r[EAX], total as f64 / ms / 1000.0, ms / nat, eng.stats());
+        if verify {
+            println!("   {} régions vérifiées, {} différences", eng.verified, eng.mismatches);
+            for l in eng.report.iter().take(6) {
+                println!("   {l}");
+            }
+            assert_eq!(eng.mismatches, 0);
+        }
+        assert_eq!(cpu.r[EAX], want);
+    }
+}
+
+/// Octets au hasard (toutes les formes décodables, préfixes compris : adresses de 16 bits, FS/GS, système,
+/// transferts lointains, ports) : code traduit contre interpréteur, fautes comprises.
+#[test]
+fn fuzz_jit_vs_interp() {
+    const LEN: usize = 0x20000;
+    let mut a = Cpu::new(LEN);
+    let mut b = Cpu::new(LEN);
+    for c in [&mut a, &mut b] {
+        c.mem.map(0, 0, LEN / 4096, true);
+        c.mem.protect(0x1F000, 1, false);
+        c.seg_base[FS] = 0x4000;
+        c.seg_base[GS] = 0x100;
+    }
+    let mut eng = super::engine::Engine::new(&mut a, None, 0).unwrap();
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1 ^ std::env::var("X86_SEED").ok().map_or(0, |s| s.parse::<u64>().unwrap().wrapping_mul(0x9E37_79B9)));
+    let n: usize = std::env::var("X86_FUZZ").ok().and_then(|s| s.parse().ok()).unwrap_or(6000);
+    let (mut bad, mut faults, mut ops) = (0, 0, std::collections::BTreeSet::new());
+    let mut seed_mem = vec![0u8; LEN];
+    for k in (0..LEN).step_by(4) {
+        seed_mem[k..k + 4].copy_from_slice(&rng.val().to_le_bytes());
+    }
+    for it in 0..n {
+        let mut code: Vec<u8> = (0..16).map(|_| rng.u32() as u8).collect();
+        // Préfixes et carte 0F plus souvent qu'au hasard.
+        let mut at = 0;
+        while rng.below(3) == 0 && at < 2 {
+            code[at] = [0x66, 0x67, 0x64, 0x65, 0xF2, 0xF3, 0x26, 0x66][rng.below(8) as usize];
+            at += 1;
+        }
+        if rng.below(3) == 0 {
+            code[at] = 0x0F;
+        }
+        let i = decode(0, &mut |x| Ok(code[x as usize & 15])).unwrap();
+        // RDTSC et TF/AC par POPF ou IRET : états propres au compteur ou au pas à pas.
+        if i.op == 0x131 {
+            continue;
+        }
+        ops.insert((i.op, if i.has_modrm { i.reg() as u8 } else { 0 }));
+        let mut regs = [0u32; 8];
+        for r in regs.iter_mut() {
+            *r = match rng.below(3) {
+                0 => rng.val(),
+                _ => 0x8000 + rng.below(0x10000),
+            };
+        }
+        regs[ESP] = 0x9000 + rng.below(0x2000) * 4;
+        regs[ECX] = if rng.below(2) == 0 { rng.below(64) } else { regs[ECX] };
+        let fl = 0x202 | rng.u32() & (ARITH | DF);
+        let (top, valid, cw, mx) = (rng.below(8), rng.u32() & 0xFF, 0x7F | [2u32, 0, 3, 0xE][rng.below(4) as usize] << 8, 0x1F80 | if rng.below(4) == 0 { rng.below(4) << 13 } else { 0 });
+        let fp: Vec<soft::F80> = (0..8).map(|_| rng.f80()).collect();
+        let xs: Vec<u32> = (0..32).map(|_| rng.f32()).collect();
+        let eip = 0x1000 + rng.below(0xF00);
+        for c in [&mut a, &mut b] {
+            c.mem.ram.copy_from_slice(&seed_mem);
+            c.mem.put_bytes(eip, &code);
+            c.r = regs;
+            c.set_flags(fl);
+            c.eip = eip;
+            (c.ftop, c.fvalid, c.fcw, c.fsw, c.mxcsr, c.fdbl) = (top, valid, cw, 0, mx, 0);
+            for k in 0..8 {
+                c.fm[k] = fp[k].m;
+                c.fe[k] = fp[k].e;
+                for j in 0..4 {
+                    c.xmm[k][j] = xs[4 * k + j];
+                }
+            }
+            c.seg = [0x10, 8, 0x10, 0x10, 0x20, 0, 0, 0];
+            c.cr = [0x8001_0031, 0, 0, 0, 0x600];
+            c.budget = 1000;
+            c.budget0 = 1000;
+        }
+        b.mem.dirty.clear();
+        b.mem.smc_ok = true;
+        let ra = eng.run_one(&mut a);
+        let rb = b.step();
+        let mut err = None;
+        if ra != rb {
+            err = Some(format!("{ra:?} / {rb:?}"));
+        } else if ra.is_err() {
+            faults += 1;
+            if a.fault_addr != b.fault_addr && ra == Err(Stop::Fault(EXC_PF)) {
+                err = Some(format!("adresse fautive {:x} / {:x}", a.fault_addr, b.fault_addr));
+            }
+        }
+        a.f_materialize();
+        let slow = cw & 0x3F != 0x3F;
+        if err.is_none() {
+            if a.r != b.r {
+                err = Some(format!("registres {:08x?} / {:08x?}", a.r, b.r));
+            } else if a.eip != b.eip {
+                err = Some(format!("eip {:x} / {:x}", a.eip, b.eip));
+            } else if a.flags() != b.flags() {
+                err = Some(format!("drapeaux {:x} / {:x}", a.flags(), b.flags()));
+            } else if a.seg != b.seg || a.cr != b.cr {
+                err = Some("segments ou CRx".into());
+            } else if a.ftop != b.ftop || a.fvalid != b.fvalid || a.fcw != b.fcw || (a.fsw ^ b.fsw) & !(if slow { 0 } else { 0x220 }) != 0 {
+                err = Some(format!("x87 {} {:x} {:x} {:x} / {} {:x} {:x} {:x}", a.ftop, a.fvalid, a.fcw, a.fsw, b.ftop, b.fvalid, b.fcw, b.fsw));
+            } else if (a.mxcsr ^ b.mxcsr) & !0x3F != 0 || a.xmm != b.xmm {
+                err = Some(format!("SSE {:08x?} / {:08x?}", a.xmm, b.xmm));
+            } else if (0..8).any(|p| a.fvalid >> p & 1 != 0 && (a.fm[p] != b.fm[p] || a.fe[p] != b.fe[p])) {
+                err = Some(format!("pile x87 {:x?} / {:x?}", a.fm, b.fm));
+            } else if a.mem.ram != b.mem.ram && i.op != 0x1AE && !matches!((i.op, i.reg()), (0xD9 | 0xDD, 6)) {
+                err = Some("mémoire".into());
+            }
+        }
+        if let Some(e) = err {
+            bad += 1;
+            if bad <= 12 {
+                println!("{it} {:02x?} op {:x}/{} : {e}\n   r {regs:08x?} cw {cw:x}", &code[..i.len as usize], i.op, i.reg());
+            }
+        }
+    }
+    println!("octets au hasard : {n} instructions, {} opérations distinctes, {faults} fautes identiques, {bad} différences", ops.len());
+    assert_eq!(bad, 0);
+}
+
+/// Code qui se réécrit : dans la même région, dans une autre, par la routine du système.
+#[test]
+fn self_modifying() {
+    let mut c = Cpu::new(0x20000);
+    c.mem.map(0x1000, 0x1000, 0x1F, true);
+    let mut eng = super::engine::Engine::new(&mut c, None, 0).unwrap();
+    // mov eax,0 ; mov ecx,10 ; L: mov byte [imm+1], cl ; imm: mov edx, 0 (octet réécrit) ; add eax, edx ;
+    // dec ecx ; jnz L ; hlt
+    let code: Vec<u8> = vec![0xB8, 0, 0, 0, 0, 0xB9, 10, 0, 0, 0, 0x88, 0x0D, 0x11, 0x20, 0, 0, 0xBA, 0, 0, 0, 0, 0x01, 0xD0, 0x49, 0x75, 0xF0, 0xF4];
+    c.mem.put_bytes(0x2000, &code);
+    c.eip = 0x2000;
+    c.r[ESP] = 0x9000;
+    c.budget = 10_000;
+    let ev = eng.run(&mut c);
+    assert_eq!(ev, super::engine::Event::Fault(EXC_INT | 0x1F4));
+    assert_eq!(c.r[EAX], 55);
+    // Réécriture depuis le système, puis nouvelle exécution.
+    c.mem.w8(0x2006, 4);
+    c.eip = 0x2000;
+    c.budget = 10_000;
+    eng.run(&mut c);
+    assert_eq!(c.r[EAX], 10);
+    println!("{}", eng.stats());
+    // Une autre région appelée, dont le code change entre deux appels : mov eax, imm ; ret.
+    c.mem.put_bytes(0x3000, &[0xB8, 1, 0, 0, 0, 0xC3]);
+    // mov ebx,0 ; mov esi,20 ; L: call 3000 ; add ebx,eax ; inc dword [3001] ; dec esi ; jnz L ; hlt
+    let mut p = vec![0xBB, 0, 0, 0, 0, 0xBE, 20, 0, 0, 0];
+    let call_at = 0x4000 + p.len() as u32;
+    p.push(0xE8);
+    p.extend(0x3000u32.wrapping_sub(call_at + 5).to_le_bytes());
+    p.extend([0x01, 0xC3, 0xFF, 0x05, 0x01, 0x30, 0, 0, 0x4E, 0x75, 0xF0, 0xF4]);
+    c.mem.put_bytes(0x4000, &p);
+    c.eip = 0x4000;
+    c.budget = 10_000;
+    eng.run(&mut c);
+    assert_eq!(c.r[EBX], (1..=20).sum::<u32>());
+}
