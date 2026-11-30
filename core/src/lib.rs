@@ -16,6 +16,7 @@ pub mod sms;
 pub mod snes;
 pub mod system;
 pub mod vk_driver;
+pub mod x86;
 
 #[cfg(target_os = "android")]
 mod jni;
