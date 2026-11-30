@@ -268,7 +268,12 @@ impl Psp {
         let n = (next.saturating_sub(self.cycles)).clamp(1, 2_000_000) as i32;
         self.e.cpu.left = n;
         self.e.cpu.event = 0;
-        if let Err(m) = self.e.run() {
+        // mfic, mtic : même autorisation des interruptions que les fonctions du noyau.
+        self.e.cpu.ic = self.intr_enabled as u32;
+        self.e.cpu.cmp = None;
+        let r = self.e.run();
+        self.intr_enabled = self.e.cpu.ic & 1 != 0;
+        if let Err(m) = r {
             self.fatal = Some(m);
             return;
         }
@@ -312,6 +317,8 @@ impl Psp {
             Ev::Vblank => {
                 let next = t + (FRAME_US * self.mhz as f64) as u64;
                 self.schedule_at(next, Ev::Vblank);
+                // L'interruption rompt la paire LL/SC.
+                self.e.cpu.s.ll = 0;
                 self.vblank();
             }
             Ev::Wake(th, seq) => self.wake_timeout(th, seq),

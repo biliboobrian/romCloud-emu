@@ -4,16 +4,22 @@
 //! - Registres généraux, FPU, HI/LO, condition : valeurs SSA dans toute la région (boucles comprises),
 //!   rangées dans l'état aux sorties ; registres de la VFPU en mémoire (une colonne = 16 octets contigus).
 //! - Les régions s'enchaînent par appels terminaux à travers la table des blocs.
-//! - Mode exact (essais) : FPU et VFPU par les routines partagées de `cpu` et `vfpu`. Mode normal :
-//!   opérations flottantes de l'appareil (dénormalisés à zéro), préfixes de la VFPU résolus à la traduction.
+//! - Flottants : résultats de la console, bit à bit. L'appareil calcule avec les dénormalisés à zéro (règle de
+//!   la VFPU) ; un résultat qui peut différer (NaN, zéro ou très petit de la FPU, plus petit normalisé) est
+//!   refait par la routine partagée de `cpu` ou `vfpu`, sur un chemin froid. Produits scalaires et fonctions
+//!   rares : routines partagées. Préfixes de la VFPU résolus à la traduction.
+//! - FCR31 : arrondi, FS ou drapeaux suivis (après un accès à FCR31) = variante où la FPU passe par le runtime.
+//! - Code modifié : seules les opérations sur le cache d'instructions (et les chargements) invalident, comme
+//!   sur la console. Sans elles le code traduit reste l'ancien : jamais d'état incohérent, car une région est
+//!   une traduction complète du code lu à sa création.
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::types::{F32, F32X4, I16, I32, I64, I8};
+use cranelift_codegen::ir::types::{F32, F32X4, F64, I32X4, I16, I32, I64, I8};
 use cranelift_codegen::ir::{AbiParam, Block, BlockArg, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName, Value};
 use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use std::mem::offset_of;
 
-use super::cpu::{is_branch, is_likely, Cpu, Mem, Regs, EV_BREAK, EV_SYSCALL, RAM_BASE};
+use super::cpu::{is_branch, is_compare, is_likely, Cpu, Mem, Regs, EV_BREAK, EV_SYSCALL, RAM_BASE};
 use super::vfpu;
 
 pub const MAX_INSTRUCTIONS: usize = 320;
@@ -34,6 +40,8 @@ pub const H_DIV: usize = 4;
 pub const H_QUAD: usize = 5;
 /// (état, instruction, adresse) : lvl.q, lvr.q, svl.q, svr.q.
 pub const H_LVLR: usize = 6;
+/// (état, instruction) : produits scalaires de la VFPU.
+pub const H_DOT: usize = 8;
 
 pub const FK_CMP: u32 = 16;
 pub const FK_CVTW: u32 = 32;
@@ -57,6 +65,10 @@ const O_HELPERS: i32 = offset_of!(Cpu, helpers) as i32;
 const O_LEFT: i32 = offset_of!(Cpu, left) as i32;
 const O_EVENT: i32 = offset_of!(Cpu, event) as i32;
 const O_CODE: i32 = offset_of!(Cpu, code) as i32;
+const O_C0: i32 = offset_of!(Cpu, c0) as i32;
+const O_C0C: i32 = offset_of!(Cpu, c0c) as i32;
+const O_IC: i32 = offset_of!(Cpu, ic) as i32;
+const O_TRACK: i32 = offset_of!(Cpu, track) as i32;
 const O_TMP: i32 = offset_of!(Cpu, tmp) as i32;
 
 /// Registres tenus en SSA : 0-31 généraux, 32-63 FPU, puis HI, LO et condition.
@@ -84,10 +96,8 @@ fn vty(i: usize) -> Type {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Mode {
-    /// FCR31 : arrondi ou FS différent de zéro ; opérations par le runtime.
+    /// FCR31 : arrondi ou FS différent de zéro, ou drapeaux suivis ; opérations par le runtime.
     pub fpu_soft: bool,
-    /// Routines exactes partagées (essais).
-    pub exact: bool,
     /// Un bloc de base, écritures notées, pas d'enchaînement.
     pub verify: bool,
     /// Taille de la mémoire vive.
@@ -125,7 +135,10 @@ fn near(op: u32, pc: u32) -> u32 {
 fn is_end(op: u32) -> bool {
     match op >> 26 {
         0 => matches!(op & 63, 12 | 13),
-        17 => (op >> 21) & 31 == 6 && (op >> 11) & 31 == 31,
+        17 => matches!((op >> 21) & 31, 2 | 6) && (op >> 11) & 31 == 31,
+        // eret, mtic
+        16 => (op >> 21) & 31 >= 16 && op & 63 == 24,
+        28 => op & 63 == 38,
         47 => (op >> 16) & 31 == 8,
         _ => false,
     }
@@ -178,7 +191,8 @@ fn access(op: u32) -> (u128, u128) {
         3 => (r(31), 0),
         4..=7 | 20..=23 => (0, r(rs) | r(rt)),
         8..=15 => (r(rt), r(rs)),
-        16 => (r(rt), 0),
+        16 => (if matches!(rs, 0 | 2) { r(rt) } else { 0 }, r(rt)),
+        28 => (if op & 63 == 36 { r(rt) } else { 0 }, r(rt)),
         17 => match rs {
             0 => (r(rt), f(rd)),
             2 => (r(rt), fc),
@@ -219,14 +233,20 @@ pub fn discover(mem: &Mem, start: u32, mode: Mode) -> Region {
     let mut total = 0;
     while let Some(mut pc) = queue.pop_front() {
         loop {
-            if visited.contains(&pc) || total >= limit {
+            let op = code(pc);
+            // Une comparaison et le saut qui la suit immédiatement ne sont jamais séparés.
+            let pair = op >> 26 == 17 && is_branch(op) && pc != start && visited.contains(&pc.wrapping_sub(4)) && is_compare(code(pc.wrapping_sub(4)));
+            if visited.contains(&pc) || (total >= limit && !pair) {
                 break;
             }
-            let op = code(pc);
             visited.insert(pc);
             total += 1;
             if is_branch(op) {
                 total += 1;
+                // Saut dans un créneau : toutes ses suites sortent de la région.
+                if is_branch(code(pc.wrapping_add(4))) {
+                    break;
+                }
                 if let Some(t) = static_target(op, pc) {
                     if inside(t) && !leaders.contains(&t) {
                         leaders.push(t);
@@ -268,6 +288,9 @@ pub fn discover(mem: &Mem, start: u32, mode: Mode) -> Region {
                 hash = (hash ^ d as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 bb.n += 1;
                 bb.writes |= access(d).0;
+                if is_branch(d) {
+                    bb.writes |= access(code(pc.wrapping_add(8))).0;
+                }
                 if (op >> 26 == 0 && op & 63 == 9) || op >> 26 == 3 {
                     bb.writes |= 0xFFFF_FFFE & access(op).0;
                 }
@@ -280,7 +303,8 @@ pub fn discover(mem: &Mem, start: u32, mode: Mode) -> Region {
                 break;
             }
             pc = pc.wrapping_add(4);
-            if set.contains(&pc) || !visited.contains(&pc) {
+            let pair = is_compare(op) && code(pc) >> 26 == 17 && is_branch(code(pc));
+            if !pair && (set.contains(&pc) || !visited.contains(&pc)) {
                 break;
             }
         }
@@ -295,6 +319,10 @@ pub fn discover(mem: &Mem, start: u32, mode: Mode) -> Region {
         let mut s = Vec::new();
         if let Some(p) = b.branch {
             let op = code(p);
+            if is_branch(code(p.wrapping_add(4))) {
+                succ.push(s);
+                continue;
+            }
             if let Some(&t) = static_target(op, p).and_then(|t| index.get(&t)) {
                 s.push(t);
             }
@@ -331,7 +359,7 @@ pub fn discover(mem: &Mem, start: u32, mode: Mode) -> Region {
             break;
         }
     }
-    hash = (hash ^ mode.fpu_soft as u64 ^ (mode.exact as u64) << 1 ^ (mode.verify as u64) << 2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash = (hash ^ mode.fpu_soft as u64 ^ (mode.verify as u64) << 2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     Region { start, bbs, lo, hi, instructions, hash }
 }
 
@@ -388,6 +416,12 @@ struct Em<'a> {
     sig_tail: SigRef,
     code: &'a dyn Fn(u32) -> u32,
     blocks: std::collections::HashMap<u32, Block>,
+    /// Opération de la VFPU en cours : écritures retenues, et condition « à refaire par la routine ».
+    guard: bool,
+    held: Vec<(i32, Value)>,
+    bad: Option<Value>,
+    /// Condition de la FPU avant la comparaison qui vient d'être traduite.
+    old_cond: Option<Value>,
 }
 
 pub fn build(isa: &dyn TargetIsa, mem: &Mem, region: &Region, mode: Mode) -> Function {
@@ -415,7 +449,9 @@ pub fn build(isa: &dyn TargetIsa, mem: &Mem, region: &Region, mode: Mode) -> Fun
     let ram = b.ins().load(I64, fl, ctx, O_RAM);
     let mut used = 0u128;
     for bb in &region.bbs {
-        for i in 0..bb.n {
+        // Un saut dans un créneau peut exécuter l'instruction qui suit.
+        let more = bb.branch.is_some_and(|p| is_branch(mem.r32(p.wrapping_add(4)))) as u32;
+        for i in 0..bb.n + more {
             let (w, r) = access(mem.r32(bb.pc.wrapping_add(4 * i)));
             used |= w | r;
         }
@@ -439,11 +475,12 @@ pub fn build(isa: &dyn TargetIsa, mem: &Mem, region: &Region, mode: Mode) -> Fun
     }
     let first = blocks[&region.start];
     b.ins().jump(first, &[]);
-    let mut e = Em { b, ctx, ram, mode, vars, left, dirty: 0, pfx: Pfx::Unknown, sig_load, sig_store, sig_op, sig_fpu, sig_div, sig_tail, code: &code, blocks };
+    let mut e = Em { b, ctx, ram, mode, vars, left, dirty: 0, pfx: Pfx::Unknown, sig_load, sig_store, sig_op, sig_fpu, sig_div, sig_tail, code: &code, blocks, guard: false, held: Vec::new(), bad: None, old_cond: None };
     for bb in &region.bbs {
         let blk = e.blocks[&bb.pc];
         e.b.switch_to_block(blk);
         e.dirty = bb.dirty_in;
+        e.old_cond = None;
         e.pfx = Pfx::Unknown;
         if bb.header {
             let l = e.b.use_var(left);
@@ -471,7 +508,10 @@ pub fn build(isa: &dyn TargetIsa, mem: &Mem, region: &Region, mode: Mode) -> Fun
                 done = true;
                 break;
             }
+            e.old_cond = None;
+            let before = if is_compare(op) { Some(e.var(R_FC)) } else { None };
             e.instr(op);
+            e.old_cond = before;
             pc = pc.wrapping_add(4);
         }
         if done {
@@ -651,7 +691,22 @@ impl Em<'_> {
         match op >> 26 {
             0 => self.event(if op & 63 == 12 { EV_SYSCALL } else { EV_BREAK }, (op >> 6) & 0xF_FFFF),
             47 => self.event(EV_SYSCALL, super::SYS_ICACHE),
+            28 => {
+                let v = self.r(op >> 16);
+                self.st(v, O_IC);
+            }
+            16 => {}
             _ => {
+                let one = self.k(1);
+                self.st(one, O_TRACK);
+                if (op >> 21) & 31 == 2 {
+                    let m = self.ld(I32, O_FCR31);
+                    let c = self.var(R_FC);
+                    let c = self.b.ins().ishl_imm_u(c, 23);
+                    let v = self.b.ins().bor(m, c);
+                    self.set(op >> 16, v);
+                    return;
+                }
                 let v = self.r(op >> 16);
                 let m = self.b.ins().band_imm_u(v, 0x0101_FFFF);
                 self.st(m, O_FCR31);
@@ -663,16 +718,29 @@ impl Em<'_> {
     }
     fn end_op(&mut self, op: u32, pc: u32) {
         self.end_effect(op);
+        if op >> 26 == 16 {
+            let t = self.eret();
+            return self.leave_dyn(t);
+        }
         self.leave_to(pc.wrapping_add(4));
     }
 
-    /// Saut et créneau de retard ; finit le bloc.
-    fn branch(&mut self, op: u32, pc: u32) {
-        let slot_pc = pc.wrapping_add(4);
-        let d = (self.code)(slot_pc);
-        let next = pc.wrapping_add(8);
-        let rs = op >> 21 & 31;
-        let rt = op >> 16 & 31;
+    /// eret : adresse de retour (ErrorEPC si ERL, sinon EPC) ; l'état est mis à jour.
+    fn eret(&mut self) -> Value {
+        let st = self.ld(I32, O_C0 + 4 * 12);
+        let erl = self.b.ins().band_imm_u(st, 4);
+        let (a, b) = (self.ld(I32, O_C0 + 4 * 30), self.ld(I32, O_C0 + 4 * 14));
+        let (x, y) = (self.b.ins().band_imm_u(st, 0xFFFF_FFFB), self.b.ins().band_imm_u(st, 0xFFFF_FFFD));
+        let n = self.b.ins().select(erl, x, y);
+        self.st(n, O_C0 + 4 * 12);
+        let z = self.k(0);
+        self.st(z, O_LL);
+        self.b.ins().select(erl, a, b)
+    }
+
+    /// Condition d'un saut (None : toujours pris), cible constante ou calculée, registre de retour.
+    fn eval_branch(&mut self, op: u32, pc: u32) -> (Option<Value>, u32, Option<Value>, Option<u32>) {
+        let (rs, rt) = (op >> 21 & 31, op >> 16 & 31);
         let sv = self.r(rs);
         let tv = if op >> 26 != 1 { self.r(rt) } else { sv };
         let mut link = None;
@@ -705,7 +773,11 @@ impl Em<'_> {
             6 | 22 => Some(self.b.ins().icmp(IntCC::SignedLessThanOrEqual, sv, z)),
             7 | 23 => Some(self.b.ins().icmp(IntCC::SignedGreaterThan, sv, z)),
             17 => {
-                let c = self.var(R_FC);
+                // Le résultat d'une comparaison n'est pas encore visible pour l'instruction qui la suit.
+                let c = match self.old_cond {
+                    Some(c) => c,
+                    None => self.var(R_FC),
+                };
                 Some(self.b.ins().icmp(if op & 0x1_0000 != 0 { IntCC::NotEqual } else { IntCC::Equal }, c, z))
             }
             _ => {
@@ -714,17 +786,93 @@ impl Em<'_> {
                 Some(self.b.ins().icmp(if op & 0x1_0000 != 0 { IntCC::NotEqual } else { IntCC::Equal }, bit, z))
             }
         };
-        let cond = if always(op) { None } else { cond };
+        (if always(op) { None } else { cond }, target, dynamic, link)
+    }
+
+    /// Saut dans le créneau d'un autre : mêmes règles que `Cpu::step_double`. Toutes les suites sortent.
+    fn double(&mut self, op: u32, pc: u32, cond: Option<Value>, target: u32, dynamic: Option<Value>, d: u32) {
+        let jump = |o: u32| matches!(o >> 26, 0 | 2 | 3);
+        let spc = pc.wrapping_add(4);
+        let (take, skip) = (self.b.create_block(), self.b.create_block());
+        match cond {
+            Some(c) => self.b.ins().brif(c, take, &[], skip, &[]),
+            None => self.b.ins().jump(take, &[]),
+        };
+        let (dirty, pfx) = (self.dirty, self.pfx);
+        self.b.switch_to_block(skip);
+        if cond.is_none() {
+            self.b.ins().trap(cranelift_codegen::ir::TrapCode::unwrap_user(1));
+        } else if !is_likely(op) {
+            self.exit_to(spc);
+        } else if jump(d) {
+            let (_, t, dy, _) = self.eval_branch(d, spc);
+            let nd = (self.code)(pc.wrapping_add(8));
+            if is_end(nd) {
+                // Cas sans intérêt pratique : l'instruction de fin est faite par son propre bloc.
+                self.end_effect(nd);
+            } else if !is_branch(nd) {
+                self.instr(nd);
+            }
+            match dy {
+                Some(v) => self.leave_dyn(v),
+                None => self.leave_to(t),
+            }
+        } else {
+            self.exit_to(pc.wrapping_add(8));
+        }
+        self.b.switch_to_block(take);
+        (self.dirty, self.pfx) = (dirty, pfx);
+        self.old_cond = None;
+        let (c2, t2, d2, link) = self.eval_branch(d, spc);
+        let outer = match dynamic {
+            Some(v) => v,
+            None => self.k(target),
+        };
+        if let Some(l) = link {
+            let v = if jump(op) { outer } else { self.k(spc.wrapping_add(8)) };
+            self.set(l, v);
+        }
+        if !jump(op) && jump(d) {
+            return self.leave_dyn(outer);
+        }
+        let inner = match d2 {
+            Some(v) => v,
+            None => self.k(t2),
+        };
+        let t = match c2 {
+            Some(c) => self.b.ins().select(c, inner, outer),
+            None => inner,
+        };
+        self.leave_dyn(t);
+    }
+    fn exit_to(&mut self, pc: u32) {
+        self.leave_to(pc);
+    }
+
+    /// Saut et créneau de retard ; finit le bloc.
+    fn branch(&mut self, op: u32, pc: u32) {
+        let slot_pc = pc.wrapping_add(4);
+        let d = (self.code)(slot_pc);
+        let next = pc.wrapping_add(8);
+        let (cond, target, dynamic, link) = self.eval_branch(op, pc);
         if let Some(l) = link {
             let v = self.k(next);
             self.set(l, v);
         }
+        if is_branch(d) {
+            return self.double(op, pc, cond, target, dynamic, d);
+        }
+        self.old_cond = None;
         let Some(c) = cond else {
             let ev = is_end(d);
             if ev {
                 self.end_effect(d);
             } else if !is_branch(d) {
                 self.instr(d);
+            }
+            if ev && d >> 26 == 16 {
+                let t = self.eret();
+                return self.leave_dyn(t);
             }
             match dynamic {
                 Some(t) if ev => self.leave_dyn(t),
@@ -742,7 +890,12 @@ impl Em<'_> {
             // Le créneau compte une instruction de moins s'il est annulé : sans importance pour l'horloge.
             if is_end(d) {
                 self.end_effect(d);
-                self.leave_to(target);
+                if d >> 26 == 16 {
+                    let t = self.eret();
+                    self.leave_dyn(t);
+                } else {
+                    self.leave_to(target);
+                }
             } else {
                 if !is_branch(d) {
                     self.instr(d);
@@ -757,7 +910,7 @@ impl Em<'_> {
         if is_end(d) {
             self.end_effect(d);
             let (a, n) = (self.k(target), self.k(next));
-            let t = self.b.ins().select(c, a, n);
+            let t = if d >> 26 == 16 { self.eret() } else { self.b.ins().select(c, a, n) };
             return self.leave_dyn(t);
         }
         if !is_branch(d) {
@@ -1011,10 +1164,21 @@ impl Em<'_> {
                 };
                 self.set(rt, v);
             }
-            16 => {
-                if rs == 0 {
-                    let z = self.k(0);
-                    self.set(rt, z);
+            16 => match rs {
+                0 | 2 => {
+                    let v = self.ld(I32, if rs == 0 { O_C0 } else { O_C0C } + 4 * rd as i32);
+                    self.set(rt, v);
+                }
+                4 | 6 => {
+                    let v = self.r(rt);
+                    self.st(v, if rs == 4 { O_C0 } else { O_C0C } + 4 * rd as i32);
+                }
+                _ => {}
+            },
+            28 => {
+                if op & 63 == 36 {
+                    let v = self.ld(I32, O_IC);
+                    self.set(rt, v);
                 }
             }
             17 => self.cop1(op, rs, rt),
@@ -1301,7 +1465,7 @@ impl Em<'_> {
             }
             16 => {
                 let k = op & 63;
-                let soft = self.mode.exact || self.mode.fpu_soft;
+                let soft = self.mode.fpu_soft;
                 match k {
                     0..=4 => {
                         let a = self.f(fs);
@@ -1310,13 +1474,30 @@ impl Em<'_> {
                             let v = self.fpu_call(k, a, b);
                             self.float(v)
                         } else {
-                            match k {
+                            let r = match k {
                                 0 => self.b.ins().fadd(a, b),
                                 1 => self.b.ins().fsub(a, b),
                                 2 => self.b.ins().fmul(a, b),
                                 3 => self.b.ins().fdiv(a, b),
                                 _ => self.b.ins().sqrt(a),
-                            }
+                            };
+                            // Sûr si l'exposant du résultat est entre 26 et 254 : aucun dénormalisé ne peut
+                            // avoir compté, ni NaN, ni débordement. Sinon (zéro compris) : routine.
+                            let i = self.bits(r);
+                            let t = self.b.ins().ishl_imm_u(i, 1);
+                            let t = self.b.ins().iadd_imm_s(t, -(26i64 << 24));
+                            let lim = self.k(229 << 24);
+                            let ok = self.b.ins().icmp(IntCC::UnsignedLessThan, t, lim);
+                            let (cold, done) = (self.b.create_block(), self.b.create_block());
+                            self.b.append_block_param(done, F32);
+                            self.b.set_cold_block(cold);
+                            self.b.ins().brif(ok, done, &[BlockArg::Value(r)], cold, &[]);
+                            self.b.switch_to_block(cold);
+                            let v = self.fpu_call(k, a, b);
+                            let v = self.float(v);
+                            self.b.ins().jump(done, &[BlockArg::Value(v)]);
+                            self.b.switch_to_block(done);
+                            self.b.block_params(done)[0]
                         };
                         self.set_f(fd, v);
                     }
@@ -1351,23 +1532,31 @@ impl Em<'_> {
                         let v = if soft {
                             self.fpu_call(FK_CMP + (k & 15), a, b)
                         } else {
-                            let cc = match k & 7 {
-                                0 => None,
-                                1 => Some(FloatCC::Unordered),
-                                2 => Some(FloatCC::Equal),
-                                3 => Some(FloatCC::UnorderedOrEqual),
-                                4 => Some(FloatCC::LessThan),
-                                5 => Some(FloatCC::UnorderedOrLessThan),
-                                6 => Some(FloatCC::LessThanOrEqual),
-                                _ => Some(FloatCC::UnorderedOrLessThanOrEqual),
+                            // Comparaison entière (dénormalisés exacts) : valeur absolue signée, NaN à part.
+                            let (x, y) = (self.bits(a), self.bits(b));
+                            let mut key = |x: Value| {
+                                let sg = self.b.ins().sshr_imm_u(x, 31);
+                                let m = self.b.ins().band_imm_u(x, 0x7FFF_FFFF);
+                                let t = self.b.ins().bxor(m, sg);
+                                self.b.ins().isub(t, sg)
                             };
-                            match cc {
-                                None => self.k(0),
+                            let (ka, kb) = (key(x), key(y));
+                            let un = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+                            let cc = match k & 6 {
+                                2 => Some(IntCC::Equal),
+                                4 => Some(IntCC::SignedLessThan),
+                                6 => Some(IntCC::SignedLessThanOrEqual),
+                                _ => None,
+                            };
+                            let r = match cc {
                                 Some(cc) => {
-                                    let c = self.b.ins().fcmp(cc, a, b);
+                                    let c = self.b.ins().icmp(cc, ka, kb);
                                     self.b2i(c)
                                 }
-                            }
+                                None => self.k(0),
+                            };
+                            let nan = self.k(k & 1);
+                            self.b.ins().select(un, nan, r)
                         };
                         self.set_var(R_FC, v);
                     }
@@ -1395,7 +1584,47 @@ impl Em<'_> {
         self.ld(F32, O_V + 4 * r as i32)
     }
     fn vst(&mut self, r: usize, v: Value) {
-        self.st(v, O_V + 4 * r as i32);
+        self.hold(v, O_V + 4 * r as i32);
+    }
+    fn hold(&mut self, v: Value, off: i32) {
+        if self.guard {
+            self.held.push((off, v));
+        } else {
+            self.st(v, off);
+        }
+    }
+    /// Le résultat sera refait par la routine si `c` (0 ou 1 sur 8 bits).
+    fn doubt(&mut self, c: Value) {
+        self.bad = Some(match self.bad {
+            Some(x) => self.b.ins().bor(x, c),
+            None => c,
+        });
+    }
+    /// Résultat à refaire : NaN ; et pour un produit ou un quotient, le plus petit normalisé (arrondi).
+    fn check(&mut self, v: Value, mul: bool) {
+        let t = self.b.func.dfg.value_type(v);
+        let u = self.b.ins().fcmp(FloatCC::Unordered, v, v);
+        if t == F32 {
+            self.doubt(u);
+            if mul {
+                let i = self.bits(v);
+                let m = self.b.ins().band_imm_u(i, 0x7FFF_FFFF);
+                let c = self.b.ins().icmp_imm_u(IntCC::Equal, m, 0x0080_0000);
+                self.doubt(c);
+            }
+            return;
+        }
+        let mut w = u;
+        if mul {
+            let i = self.b.ins().bitcast(I32X4, MemFlagsData::new().with_endianness(cranelift_codegen::ir::Endianness::Little), v);
+            let (m, n) = (self.k(0x7FFF_FFFF), self.k(0x0080_0000));
+            let (m, n) = (self.b.ins().splat(I32X4, m), self.b.ins().splat(I32X4, n));
+            let a = self.b.ins().band(i, m);
+            let c = self.b.ins().icmp(IntCC::Equal, a, n);
+            w = self.b.ins().bor(w, c);
+        }
+        let c = self.b.ins().vany_true(w);
+        self.doubt(c);
     }
     fn fk(&mut self, bits: u32) -> Value {
         self.b.ins().f32const(f32::from_bits(bits))
@@ -1404,8 +1633,41 @@ impl Em<'_> {
         self.sync_pfx();
         let o = self.k(op);
         let (s, c) = (self.sig_op, self.ctx);
-        self.call(s, H_VFPU, &[c, o]);
+        self.call(s, if is_dot(op) { H_DOT } else { H_VFPU }, &[c, o]);
         self.pfx = Pfx::Known(PFX_DEF, true);
+    }
+    /// Opération en ligne, refaite par la routine si son résultat est douteux. La routine lit les préfixes
+    /// `p` dans l'état et les y remet par défaut.
+    fn guarded(&mut self, op: u32, p: [u32; 3], stored: bool) {
+        self.guard = true;
+        self.bad = None;
+        self.held.clear();
+        self.inline(op, p);
+        self.guard = false;
+        let held = std::mem::take(&mut self.held);
+        let Some(bad) = self.bad.take() else {
+            for (off, v) in held {
+                self.st(v, off);
+            }
+            return;
+        };
+        let (cold, ok, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(cold);
+        self.b.ins().brif(bad, cold, &[], ok, &[]);
+        self.b.switch_to_block(cold);
+        if !stored {
+            self.store_pfx(p);
+        }
+        let o = self.k(op);
+        let (s, c) = (self.sig_op, self.ctx);
+        self.call(s, H_VFPU, &[c, o]);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(ok);
+        for (off, v) in held {
+            self.st(v, off);
+        }
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
     }
 
     fn vfpu_op(&mut self, op: u32) {
@@ -1426,7 +1688,7 @@ impl Em<'_> {
             }
             return;
         }
-        if self.mode.exact || !self.can_inline(op) {
+        if !self.can_inline(op) {
             return self.vfpu_call(op);
         }
         let p = match self.pfx {
@@ -1441,7 +1703,7 @@ impl Em<'_> {
                 self.vfpu_call(op);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(fast);
-                self.inline(op, PFX_DEF);
+                self.guarded(op, PFX_DEF, true);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
                 self.pfx = Pfx::Known(PFX_DEF, true);
@@ -1452,7 +1714,7 @@ impl Em<'_> {
             return self.vfpu_call(op);
         }
         let stored = matches!(self.pfx, Pfx::Known(_, true)) && p == PFX_DEF;
-        self.inline(op, p);
+        self.guarded(op, p, stored);
         // Les préfixes par défaut ne sont rangés que si l'état en tient d'autres.
         self.pfx = Pfx::Known(PFX_DEF, stored);
     }
@@ -1462,15 +1724,14 @@ impl Em<'_> {
         let n = vfpu::size(op);
         match op >> 26 {
             24 => matches!((op >> 23) & 7, 0 | 1 | 7),
-            25 => matches!((op >> 23) & 7, 0 | 1 | 2 | 4 | 5),
+            25 => matches!((op >> 23) & 7, 0 | 2 | 5),
             27 => match (op >> 23) & 7 {
                 0 => matches!(op & 15, 0..=8 | 12),
                 2 | 3 | 6 | 7 => true,
                 _ => false,
             },
             52 => match (op >> 21) & 31 {
-                0 => matches!((op >> 16) & 31, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 16 | 22),
-                2 => matches!((op >> 16) & 31, 6 | 7),
+                0 => matches!((op >> 16) & 31, 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 16 | 17 | 22),
                 3 => (op >> 16) & 31 < 20,
                 20 => true,
                 21 => (op >> 16) & 7 < 7,
@@ -1478,17 +1739,7 @@ impl Em<'_> {
             },
             55 => true,
             60 => match (op >> 21) & 31 {
-                0..=3 => n > 1,
-                k @ 4..=15 => {
-                    let side = (k >> 2) as usize + 1;
-                    n == side || n + 1 == side
-                }
                 16..=19 => n > 1,
-                // vcrsp.t écrit voie par voie : destination mêlée aux sources par la routine partagée.
-                20..=23 => {
-                    let (d, s, t) = (vfpu::vec((op & 127) as usize, n), vfpu::vec((op >> 8 & 127) as usize, n), vfpu::vec((op >> 16 & 127) as usize, n));
-                    n == 4 || n == 3 && !d[..n].iter().any(|x| s[..n].contains(x) || t[..n].contains(x))
-                }
                 28 => matches!((op >> 16) & 15, 0 | 3 | 6 | 7) && n > 1,
                 _ => false,
             },
@@ -1512,7 +1763,7 @@ impl Em<'_> {
         }
         match op >> 26 {
             24 => matches!((op >> 23) & 7, 0 | 1),
-            25 => matches!((op >> 23) & 7, 0 | 1),
+            25 => (op >> 23) & 7 == 0,
             27 => true,
             52 => match (op >> 21) & 31 {
                 0 => (op >> 16) & 31 == 0,
@@ -1556,26 +1807,26 @@ impl Em<'_> {
         out
     }
     fn sat(&mut self, v: Value, mode: u32) -> Value {
-        match mode {
-            1 => {
-                let one = self.fk(0x3F80_0000);
-                let z = self.fk(0);
-                // min/max par comparaison : un NaN reste tel quel.
-                let c = self.b.ins().fcmp(FloatCC::GreaterThan, v, one);
-                let x = self.b.ins().select(c, one, v);
-                let c = self.b.ins().fcmp(FloatCC::LessThanOrEqual, x, z);
-                self.b.ins().select(c, z, x)
-            }
-            3 => {
-                let one = self.fk(0x3F80_0000);
-                let m = self.fk(0xBF80_0000);
-                let c = self.b.ins().fcmp(FloatCC::GreaterThan, v, one);
-                let x = self.b.ins().select(c, one, v);
-                let c = self.b.ins().fcmp(FloatCC::LessThan, x, m);
-                self.b.ins().select(c, m, x)
-            }
-            _ => v,
+        if mode != 1 && mode != 3 {
+            return v;
         }
+        // Sur les bits : un NaN reste tel quel, un dénormalisé positif aussi.
+        let i = self.bits(v);
+        let one = self.k(0x3F80_0000);
+        let z = self.k(0);
+        let m = self.b.ins().band_imm_u(i, 0x7FFF_FFFF);
+        let r = if mode == 1 {
+            let t = self.b.ins().smin(i, one);
+            self.b.ins().smax(t, z)
+        } else {
+            let t = self.b.ins().umin(m, one);
+            let sg = self.b.ins().band_imm_u(i, 0x8000_0000);
+            self.b.ins().bor(t, sg)
+        };
+        let inf = self.k(0x7F80_0000);
+        let nan = self.b.ins().icmp(IntCC::UnsignedGreaterThan, m, inf);
+        let r = self.b.ins().select(nan, i, r);
+        self.float(r)
     }
     fn put(&mut self, v: usize, n: usize, o: &[Value], pd: u32) {
         let regs = vfpu::vec(v, n);
@@ -1594,7 +1845,7 @@ impl Em<'_> {
         self.ld(F32X4, O_V + 4 * r as i32)
     }
     fn qst(&mut self, r: usize, v: Value) {
-        self.st(v, O_V + 4 * r as i32);
+        self.hold(v, O_V + 4 * r as i32);
     }
     fn lane_op(&mut self, k: u32, a: Value, b: Value) -> Value {
         match k {
@@ -1602,13 +1853,14 @@ impl Em<'_> {
             1 => self.b.ins().fsub(a, b),
             2 => self.b.ins().fmul(a, b),
             3 => self.b.ins().fdiv(a, b),
-            4 => {
-                let c = self.b.ins().fcmp(FloatCC::LessThan, a, b);
-                self.b.ins().select(c, a, b)
-            }
             _ => {
-                let c = self.b.ins().fcmp(FloatCC::GreaterThan, a, b);
-                self.b.ins().select(c, a, b)
+                // Choix sur les bits (dénormalisés gardés) ; un NaN se compare autrement : routine.
+                let c = self.b.ins().fcmp(if k == 4 { FloatCC::LessThan } else { FloatCC::GreaterThan }, a, b);
+                let u = self.b.ins().fcmp(FloatCC::Unordered, a, b);
+                self.doubt(u);
+                let (x, y) = (self.bits(a), self.bits(b));
+                let r = self.b.ins().select(c, x, y);
+                self.float(r)
             }
         }
     }
@@ -1620,33 +1872,19 @@ impl Em<'_> {
             if let (Some(d), Some(s), Some(t)) = (Self::contig(vd, n), Self::contig(vs, n), Self::contig(vt, n)) {
                 let (a, b) = (self.qld(s), self.qld(t));
                 let v = self.lane_op(k, a, b);
+                self.check(v, k >= 2);
                 return self.qst(d, v);
             }
         }
         let (a, b) = (self.lanes(vs, n, p[0]), self.lanes(vt, n, p[1]));
         let o: Vec<Value> = (0..n).map(|i| self.lane_op(k, a[i].unwrap(), b[i].unwrap())).collect();
-        self.put(vd, n, &o, p[2]);
-    }
-    /// Somme ordonnée des produits (même ordre que `vfpu::dot` en mode normal).
-    fn dot(&mut self, a: &[Option<Value>; 4], b: &[Option<Value>; 4]) -> Value {
-        let mut sum = None;
-        for i in 0..4 {
-            if let (Some(x), Some(y)) = (a[i], b[i]) {
-                let m = self.b.ins().fmul(x, y);
-                sum = Some(match sum {
-                    None => m,
-                    Some(s) => self.b.ins().fadd(s, m),
-                });
+        if k < 4 {
+            for &v in &o {
+                self.check(v, k >= 2);
             }
         }
-        // Une somme nulle vaut toujours +0.
-        let z = self.fk(0);
-        match sum {
-            Some(s) => self.b.ins().fadd(s, z),
-            None => z,
-        }
+        self.put(vd, n, &o, p[2]);
     }
-
     fn inline(&mut self, op: u32, p: [u32; 3]) {
         let n = vfpu::size(op);
         let (vd, vs, vt) = ((op & 127) as usize, (op >> 8 & 127) as usize, (op >> 16 & 127) as usize);
@@ -1658,35 +1896,30 @@ impl Em<'_> {
             },
             25 => match (op >> 23) & 7 {
                 0 => self.map2(op, 2, p),
-                1 => {
-                    let (a, b) = (self.lanes(vs, n, p[0]), self.lanes(vt, n, p[1]));
-                    let v = self.dot(&a, &b);
-                    self.put(vd, 1, &[v], p[2]);
-                }
                 2 => {
                     let t = self.vld(vfpu::reg(vt));
                     if let (Some(d), Some(s)) = (Self::contig(vd, n), Self::contig(vs, n)) {
                         let a = self.qld(s);
                         let t = self.b.ins().splat(F32X4, t);
                         let v = self.b.ins().fmul(a, t);
+                        self.check(v, true);
                         return self.qst(d, v);
                     }
                     let a = self.lanes(vs, n, 0xE4);
                     let o: Vec<Value> = (0..n).map(|i| self.b.ins().fmul(a[i].unwrap(), t)).collect();
+                    for &v in &o {
+                        self.check(v, true);
+                    }
                     self.put(vd, n, &o, 0);
-                }
-                4 => {
-                    let mut a = self.lanes(vs, n, 0xE4);
-                    a[n - 1] = Some(self.fk(0x3F80_0000));
-                    let b = self.lanes(vt, n, 0xE4);
-                    let v = self.dot(&a, &b);
-                    self.put(vd, 1, &[v], 0);
                 }
                 _ => {
                     // vcrs : s.yzx · t.zxy
                     let a = self.lanes(vs, n, 0xE4 & !0x3F | 0x09);
                     let b = self.lanes(vt, n, 0xE4 & !0x3F | 0x12);
                     let o: Vec<Value> = (0..n).map(|i| self.b.ins().fmul(a[i].unwrap(), b[i].unwrap())).collect();
+                    for &v in &o {
+                        self.check(v, true);
+                    }
                     self.put(vd, n, &o, 0);
                 }
             },
@@ -1709,15 +1942,6 @@ impl Em<'_> {
             },
             52 => match (op >> 21) & 31 {
                 0 => self.unary(op, n, vd, vs, p),
-                2 => {
-                    let a = self.lanes(vs, n, 0xE4);
-                    let c = if (op >> 16) & 31 == 6 { 0x3F80_0000 } else { [0, 0x3F80_0000u32, 0x3F00_0000, 0x3EAA_AAAB, 0x3E80_0000][n] };
-                    // vavg.s : constante du préfixe forcé (0).
-                    let c = if (op >> 16) & 31 == 7 && n == 1 { 0 } else { c };
-                    let k = self.fk(c);
-                    let v = self.dot(&a, &[Some(k); 4]);
-                    self.put(vd, 1, &[v], 0);
-                }
                 3 => {
                     let v = self.fk(vfpu::VCST[(op >> 16 & 31) as usize]);
                     self.put(vd, n, &[v; 4], 0);
@@ -1852,24 +2076,9 @@ impl Em<'_> {
                         match k {
                             1 => self.b.ins().fabs(x),
                             2 => self.b.ins().fneg(x),
-                            4 => {
-                                let (one, z) = (self.fk(0x3F80_0000), self.fk(0));
-                                let c = self.b.ins().fcmp(FloatCC::GreaterThan, x, one);
-                                let y = self.b.ins().select(c, one, x);
-                                let c = self.b.ins().fcmp(FloatCC::LessThanOrEqual, y, z);
-                                self.b.ins().select(c, z, y)
-                            }
+                            4 => self.sat(x, 1),
                             5 => self.sat(x, 3),
-                            16 => {
-                                let one = self.fk(0x3F80_0000);
-                                let v = self.b.ins().fdiv(one, x);
-                                self.mask22(v)
-                            }
-                            _ => {
-                                let v = self.b.ins().sqrt(x);
-                                let v = self.b.ins().fabs(v);
-                                self.mask22(v)
-                            }
+                            k => self.inverse(k, x),
                         }
                     })
                     .collect();
@@ -1877,11 +2086,38 @@ impl Em<'_> {
             }
         }
     }
-    /// Deux derniers bits de la mantisse à zéro.
-    fn mask22(&mut self, v: Value) -> Value {
-        let i = self.bits(v);
-        let i = self.b.ins().band_imm_u(i, 0xFFFF_FFFC);
-        self.float(i)
+    /// vrcp, vrsq et vsqrt : calcul en double, mantisse tronquée à 22 bits (plus un bit d'arrondi pour les
+    /// inverses) ; zéros, infinis, NaN, négatifs et résultats trop petits par la routine.
+    fn inverse(&mut self, k: u32, x: Value) -> Value {
+        let i = self.bits(x);
+        let ok = if k == 16 {
+            let t = self.b.ins().ishl_imm_u(i, 1);
+            let t = self.b.ins().iadd_imm_s(t, -(1i64 << 24));
+            let lim = self.k(251 << 24);
+            self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, t, lim)
+        } else {
+            let t = self.b.ins().iadd_imm_s(i, -0x0080_0000);
+            let lim = self.k(0x7F00_0000);
+            self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, t, lim)
+        };
+        self.doubt(ok);
+        let mut d = self.b.ins().fpromote(F64, x);
+        if k != 16 {
+            d = self.b.ins().sqrt(d);
+        }
+        if k != 22 {
+            let one = self.b.ins().f64const(1.0);
+            d = self.b.ins().fdiv(one, d);
+        }
+        // Troncature à 24 bits avant la conversion, qui devient exacte.
+        let w = self.b.ins().bitcast(I64, MemFlagsData::new(), d);
+        let w = self.b.ins().band_imm_s(w, !((1i64 << 29) - 1));
+        let d = self.b.ins().bitcast(F64, MemFlagsData::new(), w);
+        let f = self.b.ins().fdemote(F32, d);
+        let b = self.bits(f);
+        let b = if k == 22 { b } else { self.b.ins().iadd_imm_s(b, 1) };
+        let b = self.b.ins().band_imm_u(b, 0xFFFF_FFFC);
+        self.float(b)
     }
 
     /// Voies d'une matrice : out[colonne][ligne], lues à la demande.
@@ -1896,98 +2132,8 @@ impl Em<'_> {
         o
     }
 
-    /// Zéros négatifs remis à +0 (quatre voies).
-    fn plus0(&mut self, v: Value) -> Value {
-        let z = self.fk(0);
-        let z = self.b.ins().splat(F32X4, z);
-        self.b.ins().fadd(v, z)
-    }
-
     fn matrix_op(&mut self, op: u32, n: usize, vd: usize, vs: usize, vt: usize) {
         match op >> 21 & 31 {
-            0..=3 => {
-                let rs = vfpu::mtx(vs, n);
-                let rt = vfpu::mtx(vt, n);
-                let rd = vfpu::mtx(vd, n);
-                // Sortie colonne a = Σ t[a][c] · (colonne c de la mémoire de s) quand s est transposée.
-                let simd = n == 4 && (0..4).all(|c| (0..4).all(|b| rs[b * 4 + c] == rs[c] + b)) && (0..4).all(|a| (0..4).all(|b| rd[a * 4 + b] == rd[a * 4] + b));
-                if simd {
-                    let s: Vec<Value> = (0..4).map(|c| self.qld(rs[c])).collect();
-                    let t: Vec<Value> = (0..16).map(|i| self.vld(rt[i])).collect();
-                    let cols: Vec<Value> = (0..4)
-                        .map(|a| {
-                            let mut sum = None;
-                            for c in 0..4 {
-                                let k = self.b.ins().splat(F32X4, t[a * 4 + c]);
-                                let m = self.b.ins().fmul(s[c], k);
-                                sum = Some(match sum {
-                                    None => m,
-                                    Some(x) => self.b.ins().fadd(x, m),
-                                });
-                            }
-                            self.plus0(sum.unwrap())
-                        })
-                        .collect();
-                    for a in 0..4 {
-                        self.qst(rd[a * 4], cols[a]);
-                    }
-                    return;
-                }
-                let (a, b) = (self.mat(vs, n), self.mat(vt, n));
-                let mut o = Vec::new();
-                for j in 0..n {
-                    for i in 0..n {
-                        let v = self.dot(&a[i], &b[j]);
-                        o.push((rd[j * 4 + i], v));
-                    }
-                }
-                for (r, v) in o {
-                    self.vst(r, v);
-                }
-            }
-            k @ 4..=15 => {
-                let side = (k >> 2) as usize + 1;
-                let homog = n < side;
-                let rs = vfpu::mtx(vs, side);
-                let rt = vfpu::vec(vt, side);
-                let rd = vfpu::vec(vd, side);
-                let mut t: [Option<Value>; 4] = [None; 4];
-                for i in 0..side {
-                    t[i] = Some(if homog && i + 1 == side { self.fk(0x3F80_0000) } else { self.vld(rt[i]) });
-                }
-                // Lignes de s rangées en colonnes contiguës : quatre voies à la fois (trois utiles en .t).
-                let simd = side >= 3 && (0..side).all(|c| (0..side).all(|r| rs[r * 4 + c] == rs[c] + r)) && (0..side).all(|c| rs[c] % 4 == 0);
-                if simd {
-                    let mut sum: Option<Value> = None;
-                    for c in 0..side {
-                        let col = self.qld(rs[c]);
-                        let m = if homog && c + 1 == side {
-                            col
-                        } else {
-                            let k = self.b.ins().splat(F32X4, t[c].unwrap());
-                            self.b.ins().fmul(col, k)
-                        };
-                        sum = Some(match sum {
-                            None => m,
-                            Some(x) => self.b.ins().fadd(x, m),
-                        });
-                    }
-                    let sum = self.plus0(sum.unwrap());
-                    if side == 4 && (0..4).all(|i| rd[i] == rd[0] + i) {
-                        return self.qst(rd[0], sum);
-                    }
-                    for i in 0..side {
-                        let v = self.b.ins().extractlane(sum, i as u8);
-                        self.vst(rd[i], v);
-                    }
-                    return;
-                }
-                let m = self.mat(vs, side);
-                let o: Vec<Value> = (0..side).map(|i| self.dot(&m[i], &t)).collect();
-                for i in 0..side {
-                    self.vst(rd[i], o[i]);
-                }
-            }
             16..=19 => {
                 let a = self.mat(vs, n);
                 let t = self.vld(vfpu::reg(vt));
@@ -1996,51 +2142,13 @@ impl Em<'_> {
                 for j in 0..n {
                     for i in 0..n {
                         let v = self.b.ins().fmul(a[j][i].unwrap(), t);
+                        self.check(v, true);
                         o.push((rd[j * 4 + i], v));
                     }
                 }
                 for (r, v) in o {
                     self.vst(r, v);
                 }
-            }
-            20..=23 => {
-                let a = self.lanes(vs, n, 0xE4);
-                let b = self.lanes(vt, n, 0xE4);
-                // Même ordre des termes que `vfpu` : voies 0 à n - 1 de s.
-                let terms: &[[(usize, usize, bool); 4]] = if n == 4 {
-                    &[
-                        [(0, 3, false), (1, 2, false), (2, 1, true), (3, 0, false)],
-                        [(0, 2, true), (1, 3, false), (2, 0, false), (3, 1, false)],
-                        [(0, 1, false), (1, 0, true), (2, 3, false), (3, 2, false)],
-                        [(0, 0, true), (1, 1, true), (2, 2, true), (3, 3, false)],
-                    ]
-                } else {
-                    &[
-                        [(1, 2, false), (2, 1, true), (9, 0, false), (9, 0, false)],
-                        [(0, 2, true), (2, 0, false), (9, 0, false), (9, 0, false)],
-                        [(0, 1, false), (1, 0, true), (9, 0, false), (9, 0, false)],
-                    ]
-                };
-                let o: Vec<Value> = terms
-                    .iter()
-                    .map(|row| {
-                        let mut sum = None;
-                        for &(x, y, neg) in row.iter().filter(|t| t.0 != 9) {
-                            let mut v = a[x].unwrap();
-                            if neg {
-                                v = self.b.ins().fneg(v);
-                            }
-                            let m = self.b.ins().fmul(v, b[y].unwrap());
-                            sum = Some(match sum {
-                                None => m,
-                                Some(s) => self.b.ins().fadd(s, m),
-                            });
-                        }
-                        let z = self.fk(0);
-                        self.b.ins().fadd(sum.unwrap(), z)
-                    })
-                    .collect();
-                self.put(vd, n, &o, 0);
             }
             _ => {
                 let rd = vfpu::mtx(vd, n);
@@ -2065,5 +2173,15 @@ impl Em<'_> {
                 }
             }
         }
+    }
+}
+
+/// Opérations de la famille des produits scalaires (`vfpu::exec_dot`).
+fn is_dot(op: u32) -> bool {
+    match op >> 26 {
+        25 => matches!((op >> 23) & 7, 1 | 4),
+        52 => (op >> 21) & 31 == 2 && matches!((op >> 16) & 31, 6 | 7),
+        60 => matches!((op >> 21) & 31, 0..=15 | 20..=23),
+        _ => false,
     }
 }

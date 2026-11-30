@@ -8,6 +8,9 @@ use super::recomp::{self, Mode};
 use super::vfpu;
 use crate::jit::{hash, Jit};
 
+/// Durée du suivi des drapeaux de FCR31 après un accès (instructions).
+const TRACK: i64 = 100_000;
+
 type RegionFn = unsafe extern "C" fn(*mut Cpu, usize);
 
 pub struct Engine {
@@ -25,7 +28,8 @@ pub struct Engine {
     unsaved: usize,
     dir: Option<PathBuf>,
     tramp: usize,
-    pub exact: bool,
+    /// Instructions restantes avec suivi des drapeaux de FCR31.
+    tracking: i64,
     pub verify: bool,
     pub interp: bool,
     pub mismatches: u64,
@@ -69,19 +73,33 @@ unsafe extern "C" fn h_store_log(c: *mut Cpu, a: u32, v: u32, kind: u32) {
 unsafe extern "C" fn h_vfpu(c: *mut Cpu, op: u32) {
     vfpu::exec(unsafe { &mut (*c).s }, op);
 }
+unsafe extern "C" fn h_dot(c: *mut Cpu, op: u32) {
+    vfpu::exec_dot(unsafe { &mut (*c).s }, op);
+}
 unsafe extern "C" fn h_fpu(c: *mut Cpu, kind: u32, a: u32, b: u32) -> u32 {
-    let s = unsafe { &mut (*c).s };
-    match kind {
+    let cpu = unsafe { &mut *c };
+    let s = &mut cpu.s;
+    // helpers[9] : variante avec drapeaux.
+    let soft = cpu.helpers[9] != 0;
+    let (r, x) = match kind {
+        0..=4 if !soft => return fpu_near(kind, a, b),
         0..=4 => fpu_op(kind, a, b, s.fcr31),
-        16..=31 => fpu_cmp(kind - 16, a, b) as u32,
+        16..=31 => {
+            let (r, x) = fpu_cmp(kind - 16, a, b);
+            (r as u32, x)
+        }
         32..=35 => cvt_w(a, kind - 32),
         36 => cvt_w(a, s.fcr31 & 3),
         40 => cvt_s(a, s.fcr31),
         _ => {
             vfpu::write_mtv(s, a as usize, b);
-            0
+            return 0;
         }
+    };
+    if soft {
+        fpu_flags(s, x);
     }
+    r
 }
 unsafe extern "C" fn h_div(_c: *mut Cpu, a: u32, b: u32, signed: u32) -> u64 {
     let (l, h) = if signed != 0 { div(a, b) } else { divu(a, b) };
@@ -139,6 +157,8 @@ impl Engine {
             h_quad as *const () as usize,
             h_lvlr as *const () as usize,
             0,
+            h_dot as *const () as usize,
+            0,
         ];
         let words = (mem.ram_size / 4) as usize;
         let mut e = Engine {
@@ -152,7 +172,7 @@ impl Engine {
             unsaved: 0,
             dir: dir.map(Path::to_path_buf),
             tramp: t as usize,
-            exact: false,
+            tracking: 0,
             verify: false,
             interp: false,
             mismatches: 0,
@@ -167,8 +187,14 @@ impl Engine {
         Ok(e)
     }
 
+    /// Variante où la FPU passe par le runtime : arrondi ou FS de FCR31, ou drapeaux suivis. Le suivi
+    /// commence à chaque accès à FCR31 et dure `TRACK` instructions : un programme qui ne lit jamais les
+    /// drapeaux ne paie que cela.
+    fn soft(&self) -> bool {
+        self.tracking > 0 || self.cpu.s.fcr31 & 0x0100_0003 != 0
+    }
     fn mode(&self) -> Mode {
-        Mode { fpu_soft: self.cpu.s.fcr31 & 0x0100_0003 != 0, exact: self.exact, verify: self.verify, ram_size: self.ram_size }
+        Mode { fpu_soft: self.soft(), verify: self.verify, ram_size: self.ram_size }
     }
 
     pub fn set_verify(&mut self, on: bool) {
@@ -242,8 +268,16 @@ impl Engine {
                 self.cpu.left -= self.cpu.step() as i32;
                 continue;
             }
-            let t = (self.cpu.s.fcr31 & 0x0100_0003 != 0) as usize;
+            if std::mem::take(&mut self.cpu.track) != 0 {
+                self.tracking = TRACK;
+            }
+            let t = self.soft() as usize;
+            // Une tranche avec suivi s'arrête avec lui.
+            let budget = self.cpu.left;
+            let cap = if self.tracking > 0 { (budget as i64).min(self.tracking) as i32 } else { budget };
+            self.cpu.left = cap;
             self.cpu.table = self.tables[t].as_mut_ptr();
+            self.cpu.helpers[9] = t;
             let i = (pc & 0x3FFF_FFFF).wrapping_sub(RAM_BASE);
             let f = if i < self.ram_size {
                 let k = (i / 4) as usize;
@@ -263,6 +297,9 @@ impl Engine {
                 // SAFETY : code produit par le traducteur pour cet état.
                 unsafe { std::mem::transmute::<usize, RegionFn>(self.tramp)(&mut *self.cpu, f) }
             }
+            let used = cap - self.cpu.left;
+            self.cpu.left = budget - used;
+            self.tracking = (self.tracking - used as i64).max(0);
         }
         Ok(())
     }
@@ -283,6 +320,7 @@ impl Engine {
     /// Bloc traduit, puis les mêmes instructions par l'interpréteur, et comparaison.
     fn run_verified(&mut self, f: usize) {
         let before = self.cpu.s.clone();
+        let (c0_before, c0c_before, ic_before) = (self.cpu.c0, self.cpu.c0c, self.cpu.ic);
         self.cpu.log.clear();
         let left = self.cpu.left;
         unsafe { std::mem::transmute::<usize, RegionFn>(self.tramp)(&mut *self.cpu, f) }
@@ -303,6 +341,11 @@ impl Engine {
             }
         }
         self.cpu.s = before.clone();
+        let (c0, ic, track) = (self.cpu.c0, self.cpu.ic, self.cpu.track);
+        self.cpu.c0 = c0_before;
+        self.cpu.c0c = c0c_before;
+        self.cpu.ic = ic_before;
+        self.cpu.cmp = None;
         self.cpu.event = 0;
         while n > 0 && self.cpu.event == 0 {
             // Un saut finit toujours le bloc : son créneau compte, même annulé.
@@ -310,12 +353,22 @@ impl Engine {
             self.cpu.step();
             n -= if branch { 2 } else { 1 };
         }
+        let flags = self.soft();
         self.checked += 1;
         let mem_ok = log.iter().zip(&new).all(|(e, v)| rd(&self.cpu.mem, e) == *v);
         let d = if !mem_ok { {
             let k = log.iter().zip(&new).position(|(e, v)| rd(&self.cpu.mem, e) != *v).unwrap();
             Some(format!("mémoire {:08x} genre {} : {:08x} au lieu de {:08x} (avant {:08x})", log[k].0, log[k].1, new[k], rd(&self.cpu.mem, &log[k]), log[k].2))
-        } } else { diff(&after, &self.cpu.s) };
+        } } else if c0 != self.cpu.c0 || ic != self.cpu.ic {
+            Some("COP0".to_string())
+        } else {
+            diff(&after, &self.cpu.s, flags)
+        };
+        self.cpu.track = track;
+        if !flags {
+            // Sans suivi, l'état garde les drapeaux de la variante rapide (ceux d'avant).
+            self.cpu.s.fcr31 = after.fcr31;
+        }
         if let Some(d) = d.or_else(|| (ev != self.cpu.event).then(|| "événement".into())) {
             self.mismatches += 1;
             if self.report.len() < 20 {
@@ -380,26 +433,19 @@ impl Engine {
     }
 }
 
-/// Première différence entre deux états ; les NaN sont égaux entre eux, ainsi que les zéros et dénormalisés, pour les
-/// flottants (hors mode exact, le traducteur emploie les opérations de l'appareil).
-fn diff(a: &Regs, b: &Regs) -> Option<String> {
-    let exact = vfpu::EXACT.load(std::sync::atomic::Ordering::Relaxed);
-    let same = |x: u32, y: u32| {
-        x == y || {
-            let nan = |v: u32| v & 0x7FFF_FFFF > 0x7F80_0000;
-            !exact && ((nan(x) && nan(y)) || (x & 0x7F80_0000 == 0 && y & 0x7F80_0000 == 0))
-        }
-    };
+/// Première différence entre deux états, bit à bit. `flags` : drapeaux et cause de FCR31 compris (ils ne sont
+/// tenus à jour que dans la variante qui les suit).
+fn diff(a: &Regs, b: &Regs, flags: bool) -> Option<String> {
     for i in 0..32 {
         if a.r[i] != b.r[i] {
             return Some(format!("r{i} {:08x} au lieu de {:08x}", a.r[i], b.r[i]));
         }
-        if !same(a.f[i], b.f[i]) {
+        if a.f[i] != b.f[i] {
             return Some(format!("f{i} {:08x} au lieu de {:08x}", a.f[i], b.f[i]));
         }
     }
     for i in 0..128 {
-        if !same(a.v[i], b.v[i]) {
+        if a.v[i] != b.v[i] {
             return Some(format!("v{i} {:08x} au lieu de {:08x}", a.v[i], b.v[i]));
         }
     }
@@ -408,7 +454,8 @@ fn diff(a: &Regs, b: &Regs) -> Option<String> {
             return Some(format!("vc{i} {:08x} au lieu de {:08x}", a.vc[i], b.vc[i]));
         }
     }
-    for (n, x, y) in [("hi", a.hi, b.hi), ("lo", a.lo, b.lo), ("pc", a.pc, b.pc), ("fcr31", a.fcr31, b.fcr31), ("fcond", a.fcond, b.fcond), ("ll", a.ll, b.ll), ("pfx", a.pfx, b.pfx)] {
+    let m = if flags { u32::MAX } else { !0x1_F07C };
+    for (n, x, y) in [("hi", a.hi, b.hi), ("lo", a.lo, b.lo), ("pc", a.pc, b.pc), ("fcr31", a.fcr31 & m, b.fcr31 & m), ("fcond", a.fcond, b.fcond), ("ll", a.ll, b.ll), ("pfx", a.pfx, b.pfx)] {
         if x != y {
             return Some(format!("{n} {x:08x} au lieu de {y:08x}"));
         }
@@ -439,7 +486,7 @@ mod tests {
     /// Instruction au hasard ; r4 (adresse) et r31 (retour) ne sont jamais écrits.
     fn random_op(r: &mut Rng, kind: u32) -> u32 {
         let g = |r: &mut Rng| match r.below(31) {
-            4 => 5,
+            4 | 28 => 5,
             v => v,
         };
         let f = |r: &mut Rng| r.below(32);
@@ -450,6 +497,12 @@ mod tests {
                 f(r) << 21 | f(r) << 16 | g(r) << 11 | f(r) << 6 | k
             }
             1 => (8 + r.below(8)) << 26 | f(r) << 21 | g(r) << 16 | r.next() & 0xFFFF,
+            2 if r.below(6) == 0 => match r.below(4) {
+                // COP0, mfic
+                0 => 16 << 26 | r.pick(&[0, 2, 4, 6]) << 21 | g(r) << 16 | f(r) << 11,
+                1 => 28 << 26 | g(r) << 16 | 36,
+                _ => 16 << 26 | r.pick(&[0, 4]) << 21 | g(r) << 16 | r.pick(&[12, 14, 30]) << 11,
+            },
             2 => 31 << 26 | f(r) << 21 | g(r) << 16 | g(r) << 11 | f(r) << 6 | r.pick(&[0, 4, 32]),
             3 => {
                 let k = r.pick(&[32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 46, 48, 56, 49, 57, 50, 58]);
@@ -465,9 +518,10 @@ mod tests {
                 let k = r.pick(&[0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 36, 48, 49, 50, 51, 52, 53, 54, 55, 56, 60, 63]);
                 17 << 26 | 16 << 21 | f(r) << 16 | f(r) << 11 | f(r) << 6 | k
             }
-            6 => {
-                let (s, t) = (r.pick(&[0, 2, 4, 20]), g(r));
-                17 << 26 | s << 21 | t << 16 | if s == 2 { 31 } else { f(r) } << 11 | f(r) << 6 | if s == 20 { 32 } else { 0 }
+            6 | 11 => {
+                // 11 : avec lecture et écriture de FCR31.
+                let (s, t) = (if kind == 11 { r.pick(&[2, 2, 6]) } else { r.pick(&[0, 4, 20]) }, g(r));
+                17 << 26 | s << 21 | t << 16 | if s == 2 || s == 6 { 31 } else { f(r) } << 11 | f(r) << 6 | if s == 20 { 32 } else { 0 }
             }
             7 => {
                 // mfv, mtv (registres et contrôle sauf les préfixes)
@@ -485,59 +539,82 @@ mod tests {
     }
 
     /// Blocs d'instructions au hasard : traduits (une région, avec ses branchements) et interprétés.
-    fn run_random(exact: bool, seed: u64, rounds: u32, kinds: &[u32], specials: bool) {
+    fn run_random(seed: u64, rounds: u32, kinds: &[u32], specials: bool, track: bool) {
         let mut ram = vec![0u8; 0x20_0000 + 64];
         let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
         let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
         let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0 };
         let mut e = Engine::new(mem, None).unwrap();
-        e.exact = exact;
-        vfpu::EXACT.store(exact, std::sync::atomic::Ordering::Relaxed);
         set_fp_mode(FP_JIT);
         let mut r = Rng(seed);
         for round in 0..rounds {
             let base = RAM_BASE + 0x1000 + (round % 256) * 0x1000;
-            // Mode normal : NaN et dénormalisés relus comme des entiers diffèrent ; une opération par bloc.
-            let n = if !exact && kinds.contains(&9) { 1 } else { 1 + r.below(24) };
+            let n = 1 + r.below(24);
             let mut words = Vec::new();
             let ops: Vec<u32> = (0..n)
                 .map(|_| {
                     let k = r.pick(kinds);
-                    loop {
-                        let op = random_op(&mut r, k);
-                        // vsbn lit les bits d'un NaN : pas en mode normal.
-                        if exact || op & 0xFF80_0000 != 0x6100_0000 {
-                            break op;
-                        }
-                    }
+                    random_op(&mut r, k)
                 })
                 .collect();
             // Un branchement conditionnel en avant par bloc, une fois sur deux.
             let br = r.below(2 * n);
+            let branch = |r: &mut Rng, skip: u32| {
+                skip | match r.below(8) {
+                    0 => 4 << 26 | r.below(32) << 21 | r.below(32) << 16,
+                    1 => 5 << 26 | r.below(32) << 21 | r.below(32) << 16,
+                    2 => (20 + r.below(4)) << 26 | r.below(32) << 21,
+                    3 => 1 << 26 | r.below(32) << 21 | r.pick(&[0, 1, 2, 3, 16, 17, 18, 19]) << 16,
+                    4 => 17 << 26 | 8 << 21 | r.below(4) << 16,
+                    5 => 18 << 26 | 8 << 21 | r.below(32) << 16,
+                    6 => r.pick(&[4, 20]) << 26,
+                    _ => r.pick(&[1]) << 26 | r.pick(&[1, 17]) << 16,
+                }
+            };
+            let mut linked = false;
             for (i, &op) in ops.iter().enumerate() {
                 if i as u32 == br && kinds.contains(&0) {
+                    // Parfois une comparaison juste avant (son résultat n'est pas encore visible).
+                    if r.below(3) == 0 {
+                        words.push(17 << 26 | 16 << 21 | r.below(32) << 16 | r.below(32) << 11 | 48 + r.below(16));
+                    }
                     let skip = r.below(n - br) + 1;
-                    let b = match r.below(6) {
-                        0 => 4 << 26 | r.below(32) << 21 | r.below(32) << 16,
-                        1 => 5 << 26 | r.below(32) << 21 | r.below(32) << 16,
-                        2 => 21 << 26 | r.below(32) << 21 | r.below(32) << 16,
-                        3 => 1 << 26 | r.below(32) << 21 | r.below(4) << 16,
-                        4 => 17 << 26 | 8 << 21 | r.below(4) << 16,
-                        _ => 18 << 26 | 8 << 21 | r.below(32) << 16,
-                    };
-                    words.push(b | skip);
+                    let b = branch(&mut r, skip);
+                    words.push(b);
+                    if r.below(4) == 0 {
+                        // Un saut dans le créneau du premier.
+                        let to = RAM_BASE + 0x100;
+                        let skip = r.below(n - br) + 1;
+                        let d = match r.below(6) {
+                            0 => 2 << 26 | to >> 2,
+                            1 => 3 << 26 | to >> 2,
+                            2 => 28 << 21 | 8,
+                            3 => 28 << 21 | 31 << 11 | 9,
+                            _ => branch(&mut r, skip),
+                        };
+                        words.push(d);
+                    }
+                    linked = true;
                 }
                 words.push(op);
             }
-            words.push(0x03E0_0008);
+            // Le retour par r28 : r31 a pu être changé par un saut avec lien.
+            if r.below(8) == 0 && kinds.contains(&0) {
+                words.push(0x4200_0018);
+            }
+            let _ = linked;
+            words.push(28 << 21 | 8);
             words.push(0);
             for (i, w) in words.iter().enumerate() {
                 mem.w32(base + 4 * i as u32, *w);
             }
             let val = |r: &mut Rng| match r.below(16) {
-                0 if specials => r.pick(&[0u32, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x0000_1234, 0x8040_0000, 0xFFFF_FFFF]),
+                0 | 14 if specials => r.pick(&[0u32, 0x8000_0000, 0x7F80_0000, 0xFF80_0000, 0x7FC0_0000, 0x7F80_0001, 0xFFBF_FFFF, 0x0000_1234, 0x8040_0000, 0x0080_0000, 0x80FF_FFFF, 0x7F7F_FFFF, 0xFFFF_FFFF]),
+                // Petits exposants et grands : débordements et résultats dénormalisés.
+                15 if specials => r.next() & 0x807F_FFFF | r.pick(&[1, 2, 24, 25, 26, 60, 63, 64, 190, 252, 253, 254]) << 23,
                 1 => r.below(4),
-                2..=12 => ((r.below(4000) as f32 - 2000.0) / 64.0).to_bits(),
+                2..=11 => ((r.below(4000) as f32 - 2000.0) / 64.0).to_bits(),
+                12 => (r.below(4000) as f32 / 1234.5).to_bits(),
                 _ if specials => r.next(),
                 _ => (r.below(1000) as f32 * 1e3).to_bits(),
             };
@@ -555,10 +632,18 @@ mod tests {
             s.lo = r.next();
             s.fcond = r.below(2);
             s.vc[3] = r.below(64);
-            s.fcr31 = if specials && r.below(4) == 0 { r.pick(&[1, 2, 3, 0x0100_0000]) } else { 0 };
+            s.fcr31 = if specials && r.below(4) == 0 { r.pick(&[1, 2, 3, 0x0100_0000, 0x0100_0003]) } else { 0 };
             let data = r.pick(&[SCRATCH_BASE + 0x1000, VRAM_BASE + 0x1000, RAM_BASE + 0x18_0000]);
             s.r[4] = data;
             s.r[31] = RAM_BASE + 0x100;
+            s.r[28] = RAM_BASE + 0x100;
+            e.cpu.c0 = [0; 32];
+            e.cpu.c0[14] = RAM_BASE + 0x100;
+            e.cpu.c0[30] = RAM_BASE + 0x100;
+            e.cpu.c0[12] = r.pick(&[2, 4, 6]);
+            let (c0, c0c) = (e.cpu.c0, e.cpu.c0c);
+            e.tracking = if track { i64::MAX / 4 } else { 0 };
+            e.cpu.track = 0;
             s.pc = base;
             let fill: Vec<u8> = if specials { (0..0x200).map(|_| r.next() as u8).collect() } else { (0..0x80).flat_map(|_| val(&mut r).to_le_bytes()).collect() };
             mem.write(data - 0x100, &fill);
@@ -569,43 +654,147 @@ mod tests {
             e.cpu.left = 1000;
             e.run().unwrap();
             let after = e.cpu.s.clone();
+            let (c1, i1) = (e.cpu.c0, e.cpu.ic);
+            e.cpu.c0 = c0;
+            e.cpu.c0c = c0c;
+            e.cpu.cmp = None;
             let m1 = mem.slice(data - 0x100, 0x200).to_vec();
             mem.write(data - 0x100, &fill);
             e.cpu.s = s.clone();
             e.cpu.event = 0;
             let mut guard = 0;
-            while e.cpu.event == 0 && guard < 1000 {
+            while e.cpu.event == 0 && guard < 1000 && e.cpu.s.pc & 3 == 0 && mem.valid(e.cpu.s.pc) {
                 e.cpu.step();
                 guard += 1;
             }
             let m2 = mem.slice(data - 0x100, 0x200).to_vec();
             let listing = || words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ");
-            if let Some(d) = diff(&after, &e.cpu.s) {
-                panic!("exact {exact} {kinds:?} tour {round} : {d}\n{}", listing());
+            assert!(c1 == e.cpu.c0 && i1 == e.cpu.ic, "tour {round} : COP0\n{}", listing());
+            if let Some(d) = diff(&after, &e.cpu.s, track) {
+                panic!("suivi {track} {kinds:?} tour {round} : {d}\n{}", listing());
             }
             for i in (0..0x200).step_by(4) {
                 let w = |m: &[u8]| u32::from_le_bytes(m[i..i + 4].try_into().unwrap());
-                let nan = |v: u32| v & 0x7FFF_FFFF > 0x7F80_0000;
                 let (a, b) = (w(&m1), w(&m2));
-                assert!(a == b || (!exact && ((nan(a) && nan(b)) || (a | b) & 0x7F80_0000 == 0)), "tour {round} : mémoire +{i:x} {a:08x} {b:08x}\n{}", listing());
+                assert!(a == b, "tour {round} : mémoire +{i:x} {a:08x} {b:08x}\n{}", listing());
             }
         }
     }
 
-    // Un seul essai : le mode exact est global.
     #[test]
     fn traduit_contre_interprete() {
+        let groups = [&[0u32, 1, 2][..], &[0, 1, 2, 3], &[3, 4], &[0, 5, 6], &[7, 8], &[4, 8], &[9], &[8, 9, 10], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]];
         for seed in 1..5 {
-            for kinds in [&[0u32, 1, 2][..], &[0, 1, 2, 3], &[3, 4], &[0, 5, 6], &[7, 8], &[4, 8], &[9], &[8, 9, 10], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]] {
-                run_random(true, 0x9E37_79B9 * seed + kinds.len() as u64, 1500, kinds, true);
+            for (k, kinds) in groups.iter().enumerate() {
+                for specials in [true, false] {
+                    run_random(0x9E37_79B9 * seed + k as u64, 1200, kinds, specials, false);
+                }
+            }
+            // Drapeaux de FCR31 suivis : comparés eux aussi, et lus par le programme.
+            for kinds in [&[5u32, 6, 11][..], &[0, 5, 6, 11, 8]] {
+                run_random(0x1234_5677 * seed + kinds.len() as u64, 1500, kinds, true, true);
             }
         }
-        // Mode normal : sans valeurs spéciales (les NaN de l'appareil y diffèrent de ceux de la console).
-        for seed in 1..5 {
-            for kinds in [&[0u32, 1, 2, 3][..], &[3, 4], &[5, 6], &[4, 8], &[9], &[8, 9]] {
-                run_random(false, 0x1234_5677 * seed + kinds.len() as u64, 2500, kinds, false);
-            }
+    }
+
+    /// Produits scalaires : la version rapide contre la définition entière.
+    #[test]
+    fn produits_scalaires() {
+        set_fp_mode(FP_JIT);
+        let mut r = Rng(77);
+        for _ in 0..2_000_000 {
+            let mut g = || match r.below(6) {
+                0 => r.next(),
+                1 => r.pick(&[0, 0x8000_0000, 0x7F80_0000, 0x7FC0_0000, 0x0000_1234, 0x0080_0000, 0x7F7F_FFFF, 0x3F80_0000]),
+                2 => r.next() & 0x807F_FFFF | (110 + r.below(34)) << 23,
+                _ => ((r.below(4000) as f32 - 2000.0) / 64.0).to_bits(),
+            };
+            let a = [g(), g(), g(), g()];
+            let b = [g(), g(), g(), g()];
+            assert_eq!(vfpu::dot_fast(&a, &b, 4), vfpu::dot(&a, &b), "{a:08x?} {b:08x?}");
         }
-        vfpu::EXACT.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Code changé sans vider le cache d'instructions : l'ancien continue, jamais d'état incohérent ; puis le
+    /// nouveau après l'opération sur le cache. Le nouveau code peut être n'importe quoi.
+    #[test]
+    fn code_modifie() {
+        let mut ram = vec![0u8; 0x20_0000 + 64];
+        let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
+        let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0 };
+        let mut e = Engine::new(mem, None).unwrap();
+        set_fp_mode(FP_JIT);
+        let f = RAM_BASE + 0x1000;
+        let go = |e: &mut Engine| {
+            e.cpu.s = Regs::new();
+            e.cpu.s.r[31] = RAM_BASE + 0x100;
+            e.cpu.s.pc = f;
+            e.cpu.event = 0;
+            e.cpu.left = 10_000;
+            e.run().unwrap();
+            e.cpu.s.r[2]
+        };
+        mem.w32(RAM_BASE + 0x100, 0xC);
+        mem.w32(f, 9 << 26 | 2 << 16 | 1);
+        mem.w32(f + 4, 0x03E0_0008);
+        mem.w32(f + 8, 0);
+        assert_eq!(go(&mut e), 1);
+        mem.w32(f, 9 << 26 | 2 << 16 | 2);
+        // Bien d'autres régions entre-temps (la console aurait remplacé la ligne de cache).
+        for i in 0..2000 {
+            let a = RAM_BASE + 0x10_0000 + i * 64;
+            mem.w32(a, 0x03E0_0008);
+            mem.w32(a + 4, 0);
+            e.cpu.s.r[31] = RAM_BASE + 0x100;
+            e.cpu.s.pc = a;
+            e.cpu.event = 0;
+            e.cpu.left = 100;
+            e.run().unwrap();
+        }
+        assert_eq!(go(&mut e), 1, "sans invalidation, l'ancien code reste");
+        e.invalidate(f, 4);
+        assert_eq!(go(&mut e), 2);
+        // Le programme se réécrit lui-même au hasard, avec et sans invalidation : jamais de plantage.
+        let mut r = Rng(5);
+        for i in 0..3000 {
+            for k in 0..16 {
+                mem.w32(f + 4 * k, r.next());
+            }
+            if i % 3 == 0 {
+                e.invalidate(f, 64);
+            }
+            go(&mut e);
+        }
+    }
+
+    /// Un bloc qui écrit dans ses propres instructions, déjà traduites, puis s'exécute de nouveau.
+    #[test]
+    fn code_qui_se_reecrit() {
+        let mut ram = vec![0u8; 0x20_0000 + 64];
+        let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
+        let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0 };
+        let mut e = Engine::new(mem, None).unwrap();
+        set_fp_mode(FP_JIT);
+        let f = RAM_BASE + 0x1000;
+        // addiu r2,r2,1 ; sw r5,0(r4) ; addiu r3,r3,-1 ; bgtz r3,f ; nop ; cache 8,0(r4) ; addiu r2,r2,1 ; syscall
+        let code = [0x2442_0001, 0xAC85_0000, 0x2463_FFFF, 7 << 26 | 3 << 21 | 0xFFFC, 0, 47 << 26 | 4 << 21 | 8 << 16, 0x2442_0001, 0xC];
+        for (i, w) in code.iter().enumerate() {
+            mem.w32(f + 4 * i as u32, *w);
+        }
+        e.cpu.s = Regs::new();
+        e.cpu.s.r[2..6].copy_from_slice(&[0, 3, f, 0x2442_0064]);
+        e.cpu.s.pc = f;
+        e.cpu.left = 1000;
+        e.run().unwrap();
+        // L'opération sur le cache rend la main ; trois passages de l'ancien code.
+        assert_eq!((e.cpu.event, e.cpu.s.r[2]), (EV_SYSCALL, 3));
+        e.invalidate_all();
+        e.cpu.event = 0;
+        e.cpu.s.pc = f;
+        e.cpu.s.r[3] = 1;
+        e.run().unwrap();
+        assert_eq!(e.cpu.s.r[2], 103);
     }
 }
