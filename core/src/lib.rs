@@ -11,6 +11,7 @@ pub mod gpu_view;
 pub mod jit;
 pub mod md;
 pub mod n64;
+pub mod nes;
 pub mod sms;
 pub mod snes;
 pub mod system;

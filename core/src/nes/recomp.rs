@@ -69,8 +69,8 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: u
     }
     let pv = b.use_var(p);
     b.def_var(n, pv);
-    let zf = b.ins().band_imm(pv, ZF as i64);
-    let nz = b.ins().bxor_imm(zf, ZF as i64);
+    let zf = b.ins().band_imm_u(pv, ZF as i64);
+    let nz = b.ins().bxor_imm_u(zf, ZF as i64);
     b.def_var(z, nz);
     let zero = b.ins().iconst(I32, 0);
     b.def_var(cyc, zero);
@@ -112,13 +112,13 @@ impl Emitter<'_> {
         self.b.def_var(var, v);
     }
     fn and(&mut self, v: Value, m: u32) -> Value {
-        self.b.ins().band_imm(v, m as i64)
+        self.b.ins().band_imm_u(v, m as i64)
     }
     fn add(&mut self, v: Value, n: i32) -> Value {
-        self.b.ins().iadd_imm(v, n as i64)
+        self.b.ins().iadd_imm_s(v, n as i64)
     }
     fn cond(&mut self, cc: IntCC, v: Value, n: u32) -> Value {
-        let c = self.b.ins().icmp_imm(cc, v, n as i64);
+        let c = self.b.ins().icmp_imm_u(cc, v, n as i64);
         self.b.ins().uextend(I32, c)
     }
     /// N et Z du résultat `v` (8 bits).
@@ -130,7 +130,7 @@ impl Emitter<'_> {
     fn flag(&mut self, f: u8, on: Value) {
         let p = self.get(self.p);
         let p = self.and(p, !f as u32);
-        let t = self.b.ins().ishl_imm(on, f.trailing_zeros() as i64);
+        let t = self.b.ins().ishl_imm_u(on, f.trailing_zeros() as i64);
         let p = self.b.ins().bor(p, t);
         self.set(self.p, p);
     }
@@ -141,7 +141,7 @@ impl Emitter<'_> {
         let n = self.and(n, NF as u32);
         let z = self.get(self.z);
         let z = self.cond(IntCC::Equal, z, 0);
-        let z = self.b.ins().ishl_imm(z, 1);
+        let z = self.b.ins().ishl_imm_u(z, 1);
         let p = self.b.ins().bor(p, n);
         self.b.ins().bor(p, z)
     }
@@ -150,7 +150,7 @@ impl Emitter<'_> {
         self.set(self.p, v);
         self.set(self.n, v);
         let z = self.and(v, ZF as u32);
-        let z = self.b.ins().bxor_imm(z, ZF as i64);
+        let z = self.b.ins().bxor_imm_u(z, ZF as i64);
         self.set(self.z, z);
     }
     fn cyc_add(&mut self, n: u32) {
@@ -202,7 +202,7 @@ impl Emitter<'_> {
     }
     fn push(&mut self, v: Value) {
         let s = self.get(self.s);
-        let a = self.b.ins().bor_imm(s, 0x100);
+        let a = self.b.ins().bor_imm_u(s, 0x100);
         self.write(a, v);
         let s = self.add(s, -1);
         let s = self.and(s, 0xFF);
@@ -213,7 +213,7 @@ impl Emitter<'_> {
         let s = self.add(s, 1);
         let s = self.and(s, 0xFF);
         self.set(self.s, s);
-        let a = self.b.ins().bor_imm(s, 0x100);
+        let a = self.b.ins().bor_imm_u(s, 0x100);
         self.ram8(a)
     }
     fn zp16(&mut self, z: Value) -> Value {
@@ -221,7 +221,7 @@ impl Emitter<'_> {
         let z1 = self.add(z, 1);
         let z1 = self.and(z1, 0xFF);
         let hi = self.ram8(z1);
-        let hi = self.b.ins().ishl_imm(hi, 8);
+        let hi = self.b.ins().ishl_imm_u(hi, 8);
         self.b.ins().bor(lo, hi)
     }
     fn adc(&mut self, v: Value) {
@@ -230,12 +230,12 @@ impl Emitter<'_> {
         let c = self.and(p, 1);
         let r = self.b.ins().iadd(a, v);
         let r = self.b.ins().iadd(r, c);
-        let co = self.b.ins().ushr_imm(r, 8);
+        let co = self.b.ins().ushr_imm_u(r, 8);
         self.flag(CF, co);
         let t = self.b.ins().bxor(a, r);
         let u = self.b.ins().bxor(v, r);
         let t = self.b.ins().band(t, u);
-        let t = self.b.ins().ushr_imm(t, 7);
+        let t = self.b.ins().ushr_imm_u(t, 7);
         let t = self.and(t, 1);
         self.flag(VF, t);
         let r = self.and(r, 0xFF);
@@ -243,7 +243,7 @@ impl Emitter<'_> {
         self.nz(r);
     }
     fn sbc(&mut self, v: Value) {
-        let v = self.b.ins().bxor_imm(v, 0xFF);
+        let v = self.b.ins().bxor_imm_u(v, 0xFF);
         self.adc(v);
     }
     fn cmp(&mut self, r: Value, v: Value) {
@@ -272,18 +272,18 @@ impl Emitter<'_> {
         let p = self.get(self.p);
         let c = self.and(p, 1);
         let (r, co) = if left {
-            let r = self.b.ins().ishl_imm(v, 1);
-            let co = self.b.ins().ushr_imm(v, 7);
+            let r = self.b.ins().ishl_imm_u(v, 1);
+            let co = self.b.ins().ushr_imm_u(v, 7);
             (r, co)
         } else {
-            let r = self.b.ins().ushr_imm(v, 1);
+            let r = self.b.ins().ushr_imm_u(v, 1);
             let co = self.and(v, 1);
             (r, co)
         };
         let r = match o {
             Op::Rol | Op::Rla => self.b.ins().bor(r, c),
             Op::Ror | Op::Rra => {
-                let c = self.b.ins().ishl_imm(c, 7);
+                let c = self.b.ins().ishl_imm_u(c, 7);
                 self.b.ins().bor(r, c)
             }
             _ => r,
@@ -327,7 +327,7 @@ impl Emitter<'_> {
                 let t = self.b.ins().iadd(b, i);
                 if penalty {
                     let x = self.b.ins().bxor(t, b);
-                    let x = self.b.ins().ushr_imm(x, 8);
+                    let x = self.b.ins().ushr_imm_u(x, 8);
                     let x = self.cond(IntCC::NotEqual, x, 0);
                     let c = self.get(self.cyc);
                     let c = self.b.ins().iadd(c, x);
@@ -399,7 +399,7 @@ impl Emitter<'_> {
                 let z = self.b.ins().band(a, v);
                 self.set(self.z, z);
                 self.set(self.n, v);
-                let t = self.b.ins().ushr_imm(v, 6);
+                let t = self.b.ins().ushr_imm_u(v, 6);
                 let t = self.and(t, 1);
                 self.flag(VF, t);
             }
@@ -435,7 +435,7 @@ impl Emitter<'_> {
             Op::Anc => {
                 self.logic(Op::And, v);
                 let a = self.get(self.a);
-                let c = self.b.ins().ushr_imm(a, 7);
+                let c = self.b.ins().ushr_imm_u(a, 7);
                 self.flag(CF, c);
             }
             Op::Alr => {
@@ -447,16 +447,16 @@ impl Emitter<'_> {
             Op::Arr => {
                 let a = self.get(self.a);
                 let t = self.b.ins().band(a, v);
-                let t = self.b.ins().ushr_imm(t, 1);
+                let t = self.b.ins().ushr_imm_u(t, 1);
                 let p = self.get(self.p);
                 let c = self.and(p, 1);
-                let c = self.b.ins().ishl_imm(c, 7);
+                let c = self.b.ins().ishl_imm_u(c, 7);
                 let r = self.b.ins().bor(t, c);
                 self.load(self.a, r);
-                let b6 = self.b.ins().ushr_imm(r, 6);
+                let b6 = self.b.ins().ushr_imm_u(r, 6);
                 let b6 = self.and(b6, 1);
                 self.flag(CF, b6);
-                let b5 = self.b.ins().ushr_imm(r, 5);
+                let b5 = self.b.ins().ushr_imm_u(r, 5);
                 let b5 = self.and(b5, 1);
                 let x = self.b.ins().bxor(b6, b5);
                 self.flag(VF, x);
@@ -477,14 +477,14 @@ impl Emitter<'_> {
                     self.push(b);
                 }
                 let p = self.packed_p();
-                let p = self.b.ins().bor_imm(p, 0x30);
+                let p = self.b.ins().bor_imm_u(p, 0x30);
                 self.push(p);
                 let one = self.k(1);
                 self.flag(IF, one);
                 let (l, h) = (self.k(0xFFFE), self.k(0xFFFF));
                 let lo = self.read(l);
                 let hi = self.read(h);
-                let hi = self.b.ins().ishl_imm(hi, 8);
+                let hi = self.b.ins().ishl_imm_u(hi, 8);
                 let pc = self.b.ins().bor(lo, hi);
                 self.exit(pc);
                 return false;
@@ -505,7 +505,7 @@ impl Emitter<'_> {
                 }
                 let lo = self.pull();
                 let hi = self.pull();
-                let hi = self.b.ins().ishl_imm(hi, 8);
+                let hi = self.b.ins().ishl_imm_u(hi, 8);
                 let pc = self.b.ins().bor(lo, hi);
                 let pc = if op == Op::Rts { self.add(pc, 1) } else { pc };
                 self.exit(pc);
@@ -516,7 +516,7 @@ impl Emitter<'_> {
                     let h = self.k(((abs & 0xFF00) | (abs as u8).wrapping_add(1) as u16) as u32);
                     let lo = self.read(ea);
                     let hi = self.read(h);
-                    let hi = self.b.ins().ishl_imm(hi, 8);
+                    let hi = self.b.ins().ishl_imm_u(hi, 8);
                     self.b.ins().bor(lo, hi)
                 } else {
                     ea
@@ -526,7 +526,7 @@ impl Emitter<'_> {
             }
             Op::Php => {
                 let p = self.packed_p();
-                let p = self.b.ins().bor_imm(p, 0x30);
+                let p = self.b.ins().bor_imm_u(p, 0x30);
                 self.push(p);
             }
             Op::Pha => {

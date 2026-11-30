@@ -186,6 +186,77 @@ object Systems {
         recompiled = true,
     )
 
+    /** Master System (bits de core/src/sms/mod.rs) ; Pause est le bouton de la console. */
+    val SMS = EmuSystem(
+        id = "sms",
+        name = "Master System",
+        shortName = "SMS",
+        extensions = listOf("sms"),
+        buttons = listOf(
+            PadButton("UP", "↑", 0x01),
+            PadButton("DOWN", "↓", 0x02),
+            PadButton("LEFT", "←", 0x04),
+            PadButton("RIGHT", "→", 0x08),
+            PadButton("B1", "1", 0x10),
+            PadButton("B2", "2", 0x20),
+            PadButton("PAUSE", "PAUSE", 0x40),
+        ),
+        pad = PadLayout(face = listOf("B1", "B2"), center = listOf("PAUSE")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "B1",
+            KeyEvent.KEYCODE_BUTTON_X to "B1",
+            KeyEvent.KEYCODE_BUTTON_B to "B2",
+            KeyEvent.KEYCODE_BUTTON_Y to "B2",
+            KeyEvent.KEYCODE_BUTTON_START to "PAUSE",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_Z to "B1",
+            KeyEvent.KEYCODE_X to "B2",
+            KeyEvent.KEYCODE_ENTER to "PAUSE",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
+    /** NES (bits dans l'ordre du registre de la manette, core/src/nes/mod.rs). */
+    val NES = EmuSystem(
+        id = "nes",
+        name = "NES",
+        shortName = "NES",
+        extensions = listOf("nes"),
+        buttons = listOf(
+            PadButton("A", "A", 0x01),
+            PadButton("B", "B", 0x02),
+            PadButton("SELECT", "SELECT", 0x04),
+            PadButton("START", "START", 0x08),
+            PadButton("UP", "↑", 0x10),
+            PadButton("DOWN", "↓", 0x20),
+            PadButton("LEFT", "←", 0x40),
+            PadButton("RIGHT", "→", 0x80),
+        ),
+        pad = PadLayout(face = listOf("B", "A"), center = listOf("SELECT", "START")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_B to "B",
+            KeyEvent.KEYCODE_BUTTON_X to "B",
+            KeyEvent.KEYCODE_BUTTON_Y to "A",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "SELECT",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_X to "A",
+            KeyEvent.KEYCODE_Z to "B",
+            KeyEvent.KEYCODE_ENTER to "START",
+            KeyEvent.KEYCODE_SHIFT_RIGHT to "SELECT",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
     /**
      * Nintendo 64 : boutons de la manette (bits 0-13, voir core/src/n64/bus.rs) ; la croix de la manette
      * virtuelle commande le stick analogique (bits 16-19).
@@ -246,7 +317,7 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, N64)
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 
