@@ -214,15 +214,66 @@ impl Ge {
         }
     }
 
+    /// Sommet courant sans morphing ni formats rares, lu d'un pointeur vérifié.
+    #[inline(always)]
+    unsafe fn read_fast(l: &Layout, p: *const u8) -> Vertex {
+        unsafe {
+            let mut v = Vertex { col: u32::MAX, ..Default::default() };
+            let f = |o: u32| (p.add(o as usize) as *const f32).read_unaligned();
+            let h = |o: u32| (p.add(o as usize) as *const i16).read_unaligned();
+            let b = |o: u32| *p.add(o as usize);
+            for i in 0..l.wn {
+                v.w[i as usize] = match l.wf {
+                    1 => b(l.w_off + i) as f32 * (1.0 / 128.0),
+                    2 => h(l.w_off + 2 * i) as u16 as f32 * (1.0 / 32768.0),
+                    _ => f(l.w_off + 4 * i),
+                };
+            }
+            match l.tf {
+                1 => v.uv = [b(l.t_off) as f32 * (1.0 / 128.0), b(l.t_off + 1) as f32 * (1.0 / 128.0)],
+                2 => v.uv = [h(l.t_off) as u16 as f32 * (1.0 / 32768.0), h(l.t_off + 2) as u16 as f32 * (1.0 / 32768.0)],
+                3 => v.uv = [f(l.t_off), f(l.t_off + 4)],
+                _ => {}
+            }
+            match l.cf {
+                0..=3 => {}
+                7 => v.col = (p.add(l.c_off as usize) as *const u32).read_unaligned(),
+                k => v.col = expand(h(l.c_off) as u16 as u32, k - 4),
+            }
+            match l.nf {
+                1 => v.nrm = [b(l.n_off) as i8 as f32 / 128.0, b(l.n_off + 1) as i8 as f32 / 128.0, b(l.n_off + 2) as i8 as f32 / 128.0],
+                2 => v.nrm = [h(l.n_off) as f32 / 32768.0, h(l.n_off + 2) as f32 / 32768.0, h(l.n_off + 4) as f32 / 32768.0],
+                3 => v.nrm = [f(l.n_off), f(l.n_off + 4), f(l.n_off + 8)],
+                _ => {}
+            }
+            match l.pf {
+                1 => v.pos = [b(l.p_off) as i8 as f32 / 128.0, b(l.p_off + 1) as i8 as f32 / 128.0, b(l.p_off + 2) as i8 as f32 / 128.0],
+                2 => v.pos = [h(l.p_off) as f32 / 32768.0, h(l.p_off + 2) as f32 / 32768.0, h(l.p_off + 4) as f32 / 32768.0],
+                3 => v.pos = [f(l.p_off), f(l.p_off + 4), f(l.p_off + 8)],
+                _ => {}
+            }
+            v
+        }
+    }
+
     fn fetch(&mut self, n: u32) -> Vec<Vertex> {
         let t = self.c(0x12);
         let l = Layout::new(t);
         let st = l.stride();
         let base = self.vaddr;
         let mut v = Vec::with_capacity(n as usize);
-        for i in 0..n {
-            let k = self.index(t, i);
-            v.push(self.read_vertex(&l, base.wrapping_add(k.wrapping_mul(st))));
+        let direct = t >> 11 & 3 == 0 && !l.through && l.morph <= 1 && self.mem.room(base) >= n * st;
+        if direct {
+            let p = self.mem.ptr(base) as *const u8;
+            for i in 0..n {
+                // SAFETY : toute la plage est en mémoire.
+                v.push(unsafe { Self::read_fast(&l, p.add((i * st) as usize)) });
+            }
+        } else {
+            for i in 0..n {
+                let k = self.index(t, i);
+                v.push(self.read_vertex(&l, base.wrapping_add(k.wrapping_mul(st))));
+            }
         }
         match t >> 11 & 3 {
             0 => self.vaddr = base.wrapping_add(n * st),
@@ -301,6 +352,7 @@ impl Ge {
         }
         let w = t.clip[3];
         let q = 1.0 / w;
+        let f24 = |v: u32| f32::from_bits(v << 8);
         let (sx, sy, sz) = (f24(self.c(0x42)), f24(self.c(0x43)), f24(self.c(0x44)));
         let (tx, ty, tz) = (f24(self.c(0x45)), f24(self.c(0x46)), f24(self.c(0x47)));
         let x = t.clip[0] * q * sx + tx;
@@ -891,23 +943,22 @@ impl Transform {
         }
         let (mut pos, mut nrm) = (v.pos, if self.rev { v.nrm.map(|x| -x) } else { v.nrm });
         if self.skin > 0 {
-            let (mut p, mut n) = ([0f32; 3], [0f32; 3]);
+            // Matrice moyenne, puis une seule transformation.
+            let mut a = [0f32; 12];
             for i in 0..self.skin {
                 let w = v.w[i];
                 if w == 0.0 {
                     continue;
                 }
                 let m = &g.bones[12 * i..12 * i + 12];
-                let (a, b) = (xform(m, pos), rot(m, nrm));
-                for k in 0..3 {
-                    p[k] += a[k] * w;
-                    n[k] += b[k] * w;
+                for k in 0..12 {
+                    a[k] += m[k] * w;
                 }
             }
-            (pos, nrm) = (p, n);
+            (pos, nrm) = (xform(&a, pos), rot(&a, nrm));
         }
         let world = xform(&g.world, pos);
-        let wn = norm(rot(&g.world, nrm));
+        let wn = if self.lit || self.map == 2 { norm(rot(&g.world, nrm)) } else { nrm };
         let m = &self.vp;
         let mut clip = [0f32; 4];
         for (r, c) in clip.iter_mut().enumerate() {

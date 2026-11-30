@@ -389,13 +389,19 @@ impl Machine for Psp {
     }
     fn stats(&self) -> String {
         format!(
-            "{} : {} régions ({} traduites, {} instructions, {:.2} s), GE {:.2} s, {} images affichées{}",
+            "{} : {} régions ({} traduites, {} instructions, {:.2} s), GE {:.2} s (pixels {:.2} s, {} vidages, {} Mpixels, {} primitives, {} sommets, {} textures), {} images affichées{}",
             self.title,
             self.e.blocks(),
             self.e.compiled,
             self.e.translated,
             self.e.compile_time,
             self.ge_time,
+            self.ge.r.time,
+            self.ge.r.flushes,
+            self.ge.r.drawn / 1_000_000,
+            self.ge.prims,
+            self.ge.verts,
+            self.ge.tex.decoded,
             self.k.display.flips,
             if self.e.verify { format!(", vérification {} blocs, {} différents", self.e.checked, self.e.mismatches) } else { String::new() }
         )

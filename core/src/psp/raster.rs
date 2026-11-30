@@ -117,6 +117,10 @@ pub struct Raster {
     shared: Option<Arc<Shared>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     seq: u64,
+    /// Statistiques : temps de dessin, vidages, pixels estimés.
+    pub time: f64,
+    pub flushes: u64,
+    pub drawn: u64,
     pub threads: usize,
 }
 
@@ -124,7 +128,7 @@ impl Raster {
     pub fn new(mem: Mem) -> Raster {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = std::env::var("PSP_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(n.saturating_sub(2).clamp(1, 8));
-        Raster { mem, prims: Vec::new(), states: Vec::new(), bins: (0..BANDS).map(|_| Vec::new()).collect(), target: None, pixels: 0, total: 0, shared: None, workers: Vec::new(), seq: 0, threads }
+        Raster { mem, prims: Vec::new(), states: Vec::new(), bins: (0..BANDS).map(|_| Vec::new()).collect(), target: None, pixels: 0, total: 0, shared: None, workers: Vec::new(), seq: 0, time: 0.0, flushes: 0, drawn: 0, threads }
     }
     pub fn take_pixels(&mut self) -> u64 {
         std::mem::take(&mut self.total)
@@ -195,6 +199,13 @@ impl Raster {
             self.target = None;
             return;
         }
+        let t0 = std::time::Instant::now();
+        self.flushes += 1;
+        self.drawn += self.pixels;
+        self.run_job();
+        self.time += t0.elapsed().as_secs_f64();
+    }
+    fn run_job(&mut self) {
         let used = self.bins.iter().filter(|b| !b.is_empty()).count();
         let job = Job {
             prims: std::mem::take(&mut self.prims),
@@ -755,13 +766,83 @@ fn tri(job: &Job, st: &State, p: &Prim, y0: i32, y1: i32) {
     let has_s = v.iter().any(|v| v.s != 0);
     let sp = if flat || !has_s { [(0.0, 0.0, 0.0); 3] } else { [col(|v| v.s, 0), col(|v| v.s, 1), col(|v| v.s, 2)] };
     let persp = v[0].q != v[1].q || v[0].q != v[2].q;
-    let textured = st.tex.is_some();
+    // Voie rapide : pixel sans test rare, boucle spécialisée selon la texture et les couleurs.
+    let simple = !st.clear && st.ctest.is_none() && st.stencil.is_none() && st.logic.is_none() && st.mask == 0 && st.dither.is_none() && st.fmt == 3;
+    let set = Setup { lo, hi, xl, xr, e, v, pz, pq, pu, pv, pf, cp, sp, flat, has_s, persp, lod: p.lod };
+    match (simple, st.tex.is_some(), flat) {
+        (true, true, true) => spans::<true, true, true>(job, st, &set),
+        (true, true, false) => spans::<true, true, false>(job, st, &set),
+        (true, false, true) => spans::<true, false, true>(job, st, &set),
+        (true, false, false) => spans::<true, false, false>(job, st, &set),
+        (false, true, true) => spans::<false, true, true>(job, st, &set),
+        (false, true, false) => spans::<false, true, false>(job, st, &set),
+        (false, false, true) => spans::<false, false, true>(job, st, &set),
+        (false, false, false) => spans::<false, false, false>(job, st, &set),
+    }
+}
+
+type Plane = (f64, f64, f64);
+
+struct Setup {
+    lo: i32,
+    hi: i32,
+    xl: i32,
+    xr: i32,
+    e: [(i64, i64, i64); 3],
+    v: [SV; 3],
+    pz: Plane,
+    pq: Plane,
+    pu: Plane,
+    pv: Plane,
+    pf: Plane,
+    cp: [Plane; 4],
+    sp: [Plane; 3],
+    flat: bool,
+    has_s: bool,
+    persp: bool,
+    lod: f32,
+}
+
+/// Texel du premier niveau, sans vérification de bornes (coordonnées ramenées dans l'image).
+#[inline(always)]
+fn texel0(st: &State, l: &crate::psp::ge::tex::Level, u: f32, v: f32, linear: bool) -> u32 {
+    let (wm, hm) = (l.w as i32 - 1, l.h as i32 - 1);
+    let wrap = |x: i32, m: i32, clamp: bool| if clamp { x.max(0).min(m) } else { x & m };
+    // SAFETY : indices bornés par `wrap`.
+    unsafe {
+        if !linear {
+            let (x, y) = (wrap(floor(u), wm, st.clamp_u), wrap(floor(v), hm, st.clamp_v));
+            return *l.px.get_unchecked((y * (wm + 1) + x) as usize);
+        }
+        let (iu, iv) = (floor(u * 16.0) - 8, floor(v * 16.0) - 8);
+        let (x, y) = (iu >> 4, iv >> 4);
+        let (x0, x1) = (wrap(x, wm, st.clamp_u), wrap(x.wrapping_add(1), wm, st.clamp_u));
+        let (y0, y1) = (wrap(y, hm, st.clamp_v) * (wm + 1), wrap(y.wrapping_add(1), hm, st.clamp_v) * (wm + 1));
+        let g = |i: i32| *l.px.get_unchecked(i as usize);
+        lerp_texel(g(y0 + x0), g(y0 + x1), g(y1 + x0), g(y1 + x1), (iu & 15) as u32, (iv & 15) as u32)
+    }
+}
+
+/// Partie entière inférieure (bornée aux entiers 32 bits).
+#[inline(always)]
+fn floor(x: f32) -> i32 {
+    let i = x as i32;
+    i.wrapping_sub((x < i as f32) as i32)
+}
+
+fn spans<const SIMPLE: bool, const TEX: bool, const FLAT: bool>(job: &Job, st: &State, t: &Setup) {
+    let v = &t.v;
     let persp_w = 1.0 / v[0].q;
-    for y in lo..=hi {
+    let img = st.tex.as_deref();
+    // Niveau et filtre fixes pour tout le triangle quand il n'y a qu'un niveau à lire.
+    let one_level = img.is_some_and(|i| i.levels.len() == 1 || st.mip == 0 || t.lod <= 0.0);
+    let linear = if t.lod > 0.0 { st.min_linear } else { st.mag_linear };
+    let plain_mod = st.func == 0 && !st.double && st.tex_alpha;
+    for y in t.lo..=t.hi {
         let py = (y * 16 + 8) as i64;
         // Intervalle de la ligne à l'intérieur des trois arêtes.
-        let (mut l, mut r) = (xl as i64, xr as i64);
-        for &(ea, eb, ec) in &e {
+        let (mut l, mut r) = (t.xl as i64, t.xr as i64);
+        for &(ea, eb, ec) in &t.e {
             let base = eb * py + ec + ea * 8;
             let s = ea * 16;
             if s == 0 {
@@ -769,49 +850,145 @@ fn tri(job: &Job, st: &State, p: &Prim, y0: i32, y1: i32) {
                     r = -1;
                 }
             } else if s > 0 {
-                l = l.max((-base).div_euclid(s) + if (-base).rem_euclid(s) != 0 { 1 } else { 0 });
+                if base < 0 {
+                    l = l.max((-base + s - 1) / s);
+                }
+            } else if base < 0 {
+                r = -1;
             } else {
-                r = r.min(base.div_euclid(-s));
+                r = r.min(base / -s);
             }
         }
         if l > r {
             continue;
         }
         let rw = row(&job.mem, st, y);
+        if rw.fb.is_null() {
+            continue;
+        }
         let dy = (py - v[0].y as i64) as f64;
         let dx = ((l * 16 + 8) - v[0].x as i64) as f64;
-        let at = |p: &(f64, f64, f64)| ((p.2 + p.0 * dx + p.1 * dy) as f32, (p.0 * 16.0) as f32);
-        let (mut z, dz) = at(&pz);
-        let (mut q, dq) = at(&pq);
-        let (mut u, du) = at(&pu);
-        let (mut w, dw) = at(&pv);
-        let (mut f, df) = at(&pf);
-        let cs = [at(&cp[0]), at(&cp[1]), at(&cp[2]), at(&cp[3])];
-        let ss = [at(&sp[0]), at(&sp[1]), at(&sp[2])];
-        let mut k = 0f32;
+        let at = |p: &Plane| ((p.2 + p.0 * dx + p.1 * dy) as f32, (p.0 * 16.0) as f32);
+        let (mut z, dz) = at(&t.pz);
+        let (mut q, dq) = at(&t.pq);
+        let (mut u, du) = at(&t.pu);
+        let (mut w, dw) = at(&t.pv);
+        let (mut f, df) = at(&t.pf);
+        // Couleurs en virgule fixe (16 bits).
+        let fx = |p: &Plane| {
+            let (a, d) = at(p);
+            let n = (r - l) as f32;
+            let (b, c) = (a.clamp(0.0, 255.99), (a + d * n).clamp(0.0, 255.99));
+            let step = if n > 0.0 { (c - b) / n } else { 0.0 };
+            // Un bord hors de [0, 255] se lisse ainsi sans débordement.
+            ((b * 65536.0) as i32, (step * 65536.0) as i32)
+        };
+        let mut c = [(0, 0); 4];
+        let mut sp = [(0, 0); 3];
+        if !FLAT {
+            c = [fx(&t.cp[0]), fx(&t.cp[1]), fx(&t.cp[2]), fx(&t.cp[3])];
+            if t.has_s {
+                sp = [fx(&t.sp[0]), fx(&t.sp[1]), fx(&t.sp[2])];
+            }
+        }
         for x in l..=r {
-            let zi = z.clamp(0.0, 65535.0) as u32;
-            let (c, s) = if flat {
-                (v[0].c, v[0].s)
+            let zi = z.max(0.0).min(65535.0) as u32;
+            let pass = if SIMPLE {
+                zi >= st.zmin && zi <= st.zmax && (!st.ztest || rw.zb.is_null() || cmp(st.zfunc, zi, unsafe { (rw.zb as *const u16).add(x as usize).read_unaligned() } as u32))
             } else {
-                let g = |i: usize| (cs[i].0 + cs[i].1 * k).clamp(0.0, 255.0) as u32;
-                let h = |i: usize| (ss[i].0 + ss[i].1 * k).clamp(0.0, 255.0) as u32;
-                (g(0) | g(1) << 8 | g(2) << 16 | g(3) << 24, if has_s { h(0) | h(1) << 8 | h(2) << 16 } else { 0 })
+                true
             };
-            let col = if textured {
-                let iq = if persp { 1.0 / q } else { persp_w };
-                shade(st, c, s, f, u * iq, w * iq, p.lod)
-            } else {
-                shade(st, c, s, f, 0.0, 0.0, 0.0)
-            };
-            put(st, &rw, x as i32, zi, col);
+            if pass {
+                let (col, s) = if FLAT {
+                    (v[0].c, v[0].s)
+                } else {
+                    let g = |i: usize| ((c[i].0 >> 16) & 255) as u32;
+                    let h = |i: usize| ((sp[i].0 >> 16) & 255) as u32;
+                    (g(0) | g(1) << 8 | g(2) << 16 | g(3) << 24, if t.has_s { h(0) | h(1) << 8 | h(2) << 16 } else { 0 })
+                };
+                let mut out = col;
+                if TEX {
+                    let iq = if t.persp { 1.0 / q } else { persp_w };
+                    let img = unsafe { img.unwrap_unchecked() };
+                    let tx = if one_level { texel0(st, &img.levels[0], u * iq, w * iq, linear) } else { sample(st, img, u * iq, w * iq, t.lod) };
+                    out = if plain_mod { modulate(col, tx) } else { texfunc(st, col, tx) };
+                }
+                if s != 0 {
+                    out = add_rgb(out, s);
+                }
+                if st.fog {
+                    out = fog(st, out, f);
+                }
+                if SIMPLE {
+                    put_simple(st, &rw, x as usize, zi, out);
+                } else {
+                    put(st, &rw, x as i32, zi, out);
+                }
+            }
             z += dz;
             q += dq;
             u += du;
             w += dw;
             f += df;
-            k += 1.0;
+            if !FLAT {
+                for k in c.iter_mut() {
+                    k.0 += k.1;
+                }
+                if t.has_s {
+                    for k in sp.iter_mut() {
+                        k.0 += k.1;
+                    }
+                }
+            }
         }
+    }
+    let _ = t.flat;
+}
+
+/// Produit (couleur + 1) · texel / 256, quatre composantes.
+#[inline(always)]
+fn modulate(p: u32, t: u32) -> u32 {
+    let f = |i: u32| (((ch(p, i) + 1) * ch(t, i)) >> 8) << (8 * i);
+    f(0) | f(1) | f(2) | f(3)
+}
+
+#[inline(always)]
+fn fog(st: &State, out: u32, f: f32) -> u32 {
+    let f = (f * 255.0).max(0.0).min(255.0) as u32;
+    if f == 255 {
+        return out;
+    }
+    let g = |i| (ch(out, i) * f + ch(st.fog_col, i) * (255 - f) + 127) / 255;
+    g(0) | g(1) << 8 | g(2) << 16 | out & 0xFF00_0000
+}
+
+/// Fin du pixel sans test rare (profondeur déjà testée) : test alpha, mélange, écriture en 8888.
+#[inline(always)]
+fn put_simple(st: &State, r: &Row, x: usize, z: u32, color: u32) {
+    if let Some((f, rf, m)) = st.atest {
+        if !cmp(f, (color >> 24) & m, rf & m) {
+            return;
+        }
+    }
+    // SAFETY : x est dans la découpe, la ligne a été vérifiée par `row`.
+    unsafe {
+        let p = (r.fb as *mut u32).add(x);
+        let dst = p.read_unaligned();
+        if st.ztest && st.zwrite && !r.zb.is_null() {
+            (r.zb as *mut u16).add(x).write_unaligned(z as u16);
+        }
+        let out = match st.blend {
+            // Mélange le plus courant : alpha, 1 - alpha.
+            Some((2, 3, 0)) => {
+                let a = (color >> 24) * 2 + 1;
+                let b = (255 - (color >> 24)) * 2 + 1;
+                let f = |i: u32| ((((ch(color, i) * 2 + 1) * a) >> 10) + (((ch(dst, i) * 2 + 1) * b) >> 10)).min(255) << (8 * i);
+                f(0) | f(1) | f(2)
+            }
+            Some(b) => blend(st, b, color, dst),
+            None => color,
+        };
+        p.write_unaligned(out & 0xFF_FFFF | dst & 0xFF00_0000);
     }
 }
 

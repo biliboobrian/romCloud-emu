@@ -68,7 +68,10 @@ impl Psp {
             let t = std::time::Instant::now();
             self.ge.cost = 0;
             let stop = self.ge.run(&mut l);
-            self.ge.flush();
+            // Une liste en attente de la suite n'est pas encore lisible par le programme : rien à terminer.
+            if stop != Stop::Stall {
+                self.ge.flush();
+            }
             self.ge_time += t.elapsed().as_secs_f64();
             let us = 2 + self.ge.cost / 200 + self.ge.r.take_pixels() / 100;
             match stop {
