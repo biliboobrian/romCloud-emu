@@ -4,6 +4,8 @@ pub mod m68k;
 pub mod m68k_info;
 #[cfg(test)]
 mod m68k_tests;
+#[cfg(test)]
+mod z80_tests;
 pub mod psg;
 pub mod recomp;
 pub mod vdp;

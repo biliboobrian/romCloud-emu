@@ -21,6 +21,14 @@ pub const H_OUT: usize = 3;
 /// (A, F) → A | F << 8.
 pub const H_DAA: usize = 4;
 
+#[derive(Clone, Copy, Default)]
+pub struct Opts {
+    /// Durées et R exacts (voir `Z80::exact`) ; un branchement non pris n'arrête pas le bloc.
+    pub exact: bool,
+    /// Accès directs par les tables de pages (`Z80::read_map`, `write_map`).
+    pub direct: bool,
+}
+
 const CF: u32 = 0x01;
 const NF: u32 = 0x02;
 const PF: u32 = 0x04;
@@ -46,6 +54,10 @@ pub struct Built {
 
 /// Traduit le bloc qui commence en `start` ; `code` lit les octets du programme.
 pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: usize) -> Built {
+    build_opt(isa, code, start, limit, Opts::default())
+}
+
+pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: usize, opts: Opts) -> Built {
     let call_conv = isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(I64));
@@ -73,7 +85,14 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: u
     let sp = b.declare_var(I32);
     let rr = b.declare_var(I32);
     let cyc = b.declare_var(I32);
-    let mut e = Emitter { b, code, ctx, r8, f, ix, iy, sp, rr, cyc, sig1, sig2, sig_daa, pc: start, write_flag: None };
+    let wz = b.declare_var(I32);
+    let (mut rmap, mut wmap) = (ctx, ctx);
+    if opts.direct {
+        rmap = b.ins().load(I64, MemFlagsData::trusted(), ctx, o::READ_MAP);
+        wmap = b.ins().load(I64, MemFlagsData::trusted(), ctx, o::WRITE_MAP);
+    }
+    let q0 = b.ins().uload8(I32, MemFlagsData::trusted(), ctx, o::Q);
+    let mut e = Emitter { b, code, ctx, r8, f, ix, iy, sp, rr, cyc, wz, sig1, sig2, sig_daa, pc: start, write_flag: None, opts, rmap, wmap, dirty: 0, q: Some(q0), flags_set: false };
     e.load_state();
     let zero = e.k(0);
     e.b.def_var(e.cyc, zero);
@@ -88,6 +107,11 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: u
             e.exit_const(pc);
             break;
         }
+        // F de l'instruction précédente, si elle l'a modifié (bits 3 et 5 de SCF et CCF).
+        if count > 0 {
+            e.q = if e.flags_set { Some(e.getf()) } else { None };
+        }
+        e.flags_set = false;
         count += 1;
         let open = e.step();
         end = end.max(e.pc as u32);
@@ -115,11 +139,19 @@ struct Emitter<'a, 'c> {
     sp: Variable,
     rr: Variable,
     cyc: Variable,
+    wz: Variable,
     sig1: SigRef,
     sig2: SigRef,
     sig_daa: SigRef,
     pc: u16,
     write_flag: Option<Value>,
+    opts: Opts,
+    rmap: Value,
+    wmap: Value,
+    /// Registres à ranger en sortie (bits 0-7 : B à A, 8 F, 9 IX, 10 IY, 11 SP, 12 R, 13 WZ).
+    dirty: u32,
+    q: Option<Value>,
+    flags_set: bool,
 }
 
 const REG_OFFSET: [i32; 8] = [o::B, o::C, o::D, o::E, o::H, o::L, -1, o::A];
@@ -182,13 +214,54 @@ impl Emitter<'_, '_> {
         self.b.use_var(self.r8[r])
     }
     fn set(&mut self, r: usize, v: Value) {
+        self.dirty |= 1 << r;
         self.b.def_var(self.r8[r], v);
     }
     fn getf(&mut self) -> Value {
         self.b.use_var(self.f)
     }
     fn setf(&mut self, v: Value) {
+        self.flags_set = true;
+        self.setf_quiet(v);
+    }
+    /// F remplacé sans que l'instruction compte comme modifiant les drapeaux (POP AF, EX AF).
+    fn setf_quiet(&mut self, v: Value) {
+        self.dirty |= 1 << 8;
         self.b.def_var(self.f, v);
+    }
+    fn set_wz(&mut self, v: Value) {
+        self.dirty |= 1 << 13;
+        let v = self.andk(v, 0xFFFF);
+        self.b.def_var(self.wz, v);
+    }
+    /// WZ = `v` + 1.
+    fn set_wz1(&mut self, v: Value) {
+        let t = self.addk(v, 1);
+        self.set_wz(t);
+    }
+    /// WZ = A : (octet faible de `v` + 1).
+    fn set_wz_a(&mut self, v: Value) {
+        let lo = self.addk(v, 1);
+        let lo = self.andk(lo, 0xFF);
+        let a = self.get(7);
+        let hi = self.shlk(a, 8);
+        let t = self.or(hi, lo);
+        self.set_wz(t);
+    }
+    fn set_sp(&mut self, v: Value) {
+        self.dirty |= 1 << 11;
+        self.b.def_var(self.sp, v);
+    }
+    fn set_rr(&mut self, v: Value) {
+        self.dirty |= 1 << 12;
+        self.b.def_var(self.rr, v);
+    }
+    fn not_exact(&self, n: u32, exact: u32) -> u32 {
+        if self.opts.exact {
+            exact
+        } else {
+            n
+        }
     }
     fn pair(&mut self, hi: usize, lo: usize) -> Value {
         let h = self.get(hi);
@@ -223,8 +296,14 @@ impl Emitter<'_, '_> {
         let v = self.andk(v, 0xFFFF);
         match x {
             Idx::Hl => self.set_pair(4, 5, v),
-            Idx::Ix => self.b.def_var(self.ix, v),
-            Idx::Iy => self.b.def_var(self.iy, v),
+            Idx::Ix => {
+                self.dirty |= 1 << 9;
+                self.b.def_var(self.ix, v)
+            }
+            Idx::Iy => {
+                self.dirty |= 1 << 10;
+                self.b.def_var(self.iy, v)
+            }
         }
     }
     fn get_rp(&mut self, p: u8, x: Idx) -> Value {
@@ -241,7 +320,7 @@ impl Emitter<'_, '_> {
             0 => self.set_pair(0, 1, v),
             1 => self.set_pair(2, 3, v),
             2 => self.set_idx(x, v),
-            _ => self.b.def_var(self.sp, v),
+            _ => self.set_sp(v),
         }
     }
 
@@ -297,7 +376,7 @@ impl Emitter<'_, '_> {
         self.b.def_var(self.f, v);
         let v = self.b.ins().uload8(I32, fl, self.ctx, o::R);
         self.b.def_var(self.rr, v);
-        for (var, off) in [(self.ix, o::IX), (self.iy, o::IY), (self.sp, o::SP)] {
+        for (var, off) in [(self.ix, o::IX), (self.iy, o::IY), (self.sp, o::SP), (self.wz, o::WZ)] {
             let v = self.b.ins().uload16(I32, fl, self.ctx, off);
             self.b.def_var(var, v);
         }
@@ -305,20 +384,25 @@ impl Emitter<'_, '_> {
     fn store_state(&mut self) {
         let fl = MemFlagsData::trusted();
         for r in 0..8 {
-            if r == 6 {
-                continue;
+            if r != 6 && self.dirty & (1 << r) != 0 {
+                let v = self.b.use_var(self.r8[r]);
+                self.b.ins().istore8(fl, v, self.ctx, REG_OFFSET[r]);
             }
-            let v = self.b.use_var(self.r8[r]);
-            self.b.ins().istore8(fl, v, self.ctx, REG_OFFSET[r]);
         }
-        let v = self.b.use_var(self.f);
-        self.b.ins().istore8(fl, v, self.ctx, o::F);
-        let v = self.b.use_var(self.rr);
-        self.b.ins().istore8(fl, v, self.ctx, o::R);
-        for (var, off) in [(self.ix, o::IX), (self.iy, o::IY), (self.sp, o::SP)] {
-            let v = self.b.use_var(var);
-            self.b.ins().istore16(fl, v, self.ctx, off);
+        for (bit, var, off) in [(8, self.f, o::F), (12, self.rr, o::R)] {
+            if self.dirty & (1 << bit) != 0 {
+                let v = self.b.use_var(var);
+                self.b.ins().istore8(fl, v, self.ctx, off);
+            }
         }
+        for (bit, var, off) in [(9, self.ix, o::IX), (10, self.iy, o::IY), (11, self.sp, o::SP), (13, self.wz, o::WZ)] {
+            if self.dirty & (1 << bit) != 0 {
+                let v = self.b.use_var(var);
+                self.b.ins().istore16(fl, v, self.ctx, off);
+            }
+        }
+        let q = if self.flags_set { self.getf() } else { self.k(0) };
+        self.b.ins().istore8(fl, q, self.ctx, o::Q);
     }
     fn exit(&mut self, pc: Value) {
         self.store_state();
@@ -354,15 +438,69 @@ impl Emitter<'_, '_> {
         let call = self.b.ins().call_indirect(sig, p, args);
         self.b.inst_results(call)[0]
     }
+    /// Page directe de l'adresse (0 : runtime).
+    fn page(&mut self, map: Value, a: Value) -> Value {
+        let i = self.shrk(a, 8);
+        let i = self.b.ins().uextend(I64, i);
+        let i = self.b.ins().ishl_imm_u(i, 3);
+        let slot = self.b.ins().iadd(map, i);
+        self.b.ins().load(I64, MemFlagsData::trusted(), slot, 0)
+    }
+    fn note_cycles(&mut self) {
+        if self.opts.direct {
+            let c = self.b.use_var(self.cyc);
+            self.b.ins().store(MemFlagsData::trusted(), c, self.ctx, o::CYCLES);
+        }
+    }
     fn read(&mut self, a: Value) -> Value {
         let ctx = self.ctx;
         let s = self.sig1;
-        self.call(s, H_READ, &[ctx, a])
+        if !self.opts.direct {
+            return self.call(s, H_READ, &[ctx, a]);
+        }
+        let p = self.page(self.rmap, a);
+        let [fast, slow, done] = std::array::from_fn(|_| self.b.create_block());
+        self.b.append_block_param(done, I32);
+        self.b.ins().brif(p, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        let off = self.andk(a, 0xFF);
+        let off = self.b.ins().uextend(I64, off);
+        let at = self.b.ins().iadd(p, off);
+        let v = self.b.ins().uload8(I32, MemFlagsData::new().with_notrap(), at, 0);
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        self.note_cycles();
+        let v = self.call(s, H_READ, &[ctx, a]);
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
     }
     fn write(&mut self, a: Value, v: Value) {
         let ctx = self.ctx;
         let s = self.sig2;
-        let flag = self.call(s, H_WRITE, &[ctx, a, v]);
+        let flag = if self.opts.direct {
+            let p = self.page(self.wmap, a);
+            let [fast, slow, done] = std::array::from_fn(|_| self.b.create_block());
+            self.b.append_block_param(done, I32);
+            self.b.ins().brif(p, fast, &[], slow, &[]);
+            self.b.switch_to_block(fast);
+            let off = self.andk(a, 0xFF);
+            let off = self.b.ins().uextend(I64, off);
+            let at = self.b.ins().iadd(p, off);
+            self.b.ins().istore8(MemFlagsData::new().with_notrap(), v, at, 0);
+            let z = self.k(0);
+            self.b.ins().jump(done, &[z.into()]);
+            self.b.switch_to_block(slow);
+            self.b.set_cold_block(slow);
+            self.note_cycles();
+            let flag = self.call(s, H_WRITE, &[ctx, a, v]);
+            self.b.ins().jump(done, &[flag.into()]);
+            self.b.switch_to_block(done);
+            self.b.block_params(done)[0]
+        } else {
+            self.call(s, H_WRITE, &[ctx, a, v])
+        };
         self.write_flag = Some(match self.write_flag {
             Some(prev) => self.b.ins().bor(prev, flag),
             None => flag,
@@ -371,12 +509,21 @@ impl Emitter<'_, '_> {
     fn port_in(&mut self, p: Value) -> Value {
         let ctx = self.ctx;
         let s = self.sig1;
+        self.note_cycles();
         self.call(s, H_IN, &[ctx, p])
     }
     fn port_out(&mut self, p: Value, v: Value) {
         let ctx = self.ctx;
         let s = self.sig2;
-        self.call(s, H_OUT, &[ctx, p, v]);
+        self.note_cycles();
+        let flag = self.call(s, H_OUT, &[ctx, p, v]);
+        // Mode exact : une écriture de port peut arrêter le bloc (changement de banque).
+        if self.opts.exact {
+            self.write_flag = Some(match self.write_flag {
+                Some(prev) => self.b.ins().bor(prev, flag),
+                None => flag,
+            });
+        }
     }
     fn read16(&mut self, a: Value) -> Value {
         let lo = self.read(a);
@@ -399,7 +546,7 @@ impl Emitter<'_, '_> {
         let sp = self.b.use_var(self.sp);
         let sp = self.addk(sp, 0xFFFF_FFFE);
         let sp = self.andk(sp, 0xFFFF);
-        self.b.def_var(self.sp, sp);
+        self.set_sp(sp);
         self.write16(sp, v);
     }
     fn pop(&mut self) -> Value {
@@ -407,7 +554,7 @@ impl Emitter<'_, '_> {
         let v = self.read16(sp);
         let n = self.addk(sp, 2);
         let n = self.andk(n, 0xFFFF);
-        self.b.def_var(self.sp, n);
+        self.set_sp(n);
         v
     }
     fn mem_addr(&mut self, x: Idx) -> Value {
@@ -417,7 +564,9 @@ impl Emitter<'_, '_> {
                 let d = self.fetch() as i8 as i32 as u32;
                 let base = self.idx(x);
                 let a = self.addk(base, d);
-                self.andk(a, 0xFFFF)
+                let a = self.andk(a, 0xFFFF);
+                self.set_wz(a);
+                a
             }
         }
     }
@@ -694,13 +843,24 @@ impl Emitter<'_, '_> {
         self.setf(nf);
         r
     }
+    /// Bits 3 et 5 de SCF et CCF : A, et F si l'instruction précédente n'y a pas touché.
+    fn scf_xy(&mut self) -> Value {
+        let f = self.getf();
+        let a = self.get(7);
+        let t = match self.q {
+            Some(q) => self.xor(q, f),
+            None => f,
+        };
+        let t = self.or(t, a);
+        self.andk(t, YF | XF)
+    }
     fn r_inc(&mut self) {
         let r = self.b.use_var(self.rr);
         let hi = self.andk(r, 0x80);
         let n = self.addk(r, 1);
         let n = self.andk(n, 0x7F);
         let v = self.or(hi, n);
-        self.b.def_var(self.rr, v);
+        self.set_rr(v);
     }
 
     // --- Instructions ---
@@ -709,6 +869,9 @@ impl Emitter<'_, '_> {
     fn step(&mut self) -> bool {
         self.r_inc();
         let op = self.fetch();
+        if self.opts.exact && matches!(op, 0xCB | 0xDD | 0xFD | 0xED) {
+            self.r_inc();
+        }
         match op {
             0xCB => self.cb(Idx::Hl, None),
             0xDD => self.indexed(Idx::Ix),
@@ -719,6 +882,7 @@ impl Emitter<'_, '_> {
     }
 
     fn indexed(&mut self, x: Idx) -> bool {
+        self.q = None;
         let op = self.fetch();
         match op {
             0xCB => {
@@ -726,14 +890,34 @@ impl Emitter<'_, '_> {
                 let base = self.idx(x);
                 let m = self.addk(base, d);
                 let m = self.andk(m, 0xFFFF);
+                self.set_wz(m);
                 self.cyc_add(8);
                 self.cb(x, Some(m))
             }
-            0xDD => self.indexed(Idx::Ix),
-            0xFD => self.indexed(Idx::Iy),
-            0xED => self.ed(),
+            0xDD | 0xFD | 0xED => {
+                if self.opts.exact {
+                    self.r_inc();
+                    self.cyc_add(4);
+                }
+                match op {
+                    0xDD => self.indexed(Idx::Ix),
+                    0xFD => self.indexed(Idx::Iy),
+                    _ => self.ed(),
+                }
+            }
             _ => {
                 self.cyc_add(4);
+                // Opérande (IX+d) : lecture du déplacement et calcul de l'adresse.
+                let more = match op {
+                    0x36 => 5,
+                    0x34 | 0x35 => 8,
+                    0x76 => 0,
+                    0x40..=0xBF if op & 7 == 6 || op & 0xF8 == 0x70 => 8,
+                    _ => 0,
+                };
+                if self.opts.exact {
+                    self.cyc_add(more);
+                }
                 self.main(op, x)
             }
         }
@@ -789,7 +973,7 @@ impl Emitter<'_, '_> {
                 self.store_u8(a, o::ALT);
                 self.store_u8(f, o::ALT + 1);
                 self.set(7, a2);
-                self.setf(f2);
+                self.setf_quiet(f2);
                 4
             }
             0x10 => {
@@ -800,12 +984,13 @@ impl Emitter<'_, '_> {
                 let b = self.addk(b, 0xFFFF_FFFF);
                 let b = self.andk(b, 0xFF);
                 self.set(0, b);
-                self.branch(b, 13, target, 8, next);
-                return false;
+                return self.branch(b, 13, target, 8, next, true);
             }
             0x18 => {
                 let d = self.fetch() as i8 as i32 as u32;
                 let target = (self.pc as u32).wrapping_add(d) as u16;
+                let t = self.k(target as u32);
+                self.set_wz(t);
                 self.cyc_add(12);
                 self.exit_const(target);
                 return false;
@@ -815,8 +1000,7 @@ impl Emitter<'_, '_> {
                 let next = self.pc;
                 let target = (next as u32).wrapping_add(d) as u16;
                 let t = self.cond(y - 4);
-                self.branch(t, 12, target, 7, next);
-                return false;
+                return self.branch(t, 12, target, 7, next, true);
             }
             _ if z == 1 && q == 0 && op < 0x40 => {
                 let v = self.fetch16() as u32;
@@ -827,6 +1011,7 @@ impl Emitter<'_, '_> {
             _ if z == 1 && q == 1 && op < 0x40 => {
                 let a = self.idx(x);
                 let b = self.get_rp(p, x);
+                self.set_wz1(a);
                 let r = self.add16(a, b);
                 self.set_idx(x, r);
                 11
@@ -835,12 +1020,14 @@ impl Emitter<'_, '_> {
                 let a = if op == 0x02 { self.bc() } else { self.de() };
                 let v = self.get(7);
                 self.write(a, v);
+                self.set_wz_a(a);
                 7
             }
             0x0A | 0x1A => {
                 let a = if op == 0x0A { self.bc() } else { self.de() };
                 let v = self.read(a);
                 self.set(7, v);
+                self.set_wz1(a);
                 7
             }
             0x22 => {
@@ -848,6 +1035,7 @@ impl Emitter<'_, '_> {
                 let a = self.k(a);
                 let v = self.idx(x);
                 self.write16(a, v);
+                self.set_wz1(a);
                 16
             }
             0x2A => {
@@ -855,6 +1043,7 @@ impl Emitter<'_, '_> {
                 let a = self.k(a);
                 let v = self.read16(a);
                 self.set_idx(x, v);
+                self.set_wz1(a);
                 16
             }
             0x32 => {
@@ -862,6 +1051,7 @@ impl Emitter<'_, '_> {
                 let a = self.k(a);
                 let v = self.get(7);
                 self.write(a, v);
+                self.set_wz_a(a);
                 13
             }
             0x3A => {
@@ -869,6 +1059,7 @@ impl Emitter<'_, '_> {
                 let a = self.k(a);
                 let v = self.read(a);
                 self.set(7, v);
+                self.set_wz1(a);
                 13
             }
             _ if z == 3 && op < 0x40 => {
@@ -941,8 +1132,7 @@ impl Emitter<'_, '_> {
             0x37 => {
                 let f = self.getf();
                 let keep = self.andk(f, SF | ZF | PF);
-                let a = self.get(7);
-                let xy = self.andk(a, YF | XF);
+                let xy = self.scf_xy();
                 let c = self.k(CF);
                 let t = self.or(keep, c);
                 let t = self.or(t, xy);
@@ -953,8 +1143,7 @@ impl Emitter<'_, '_> {
                 let f = self.getf();
                 let c = self.andk(f, CF);
                 let keep = self.andk(f, SF | ZF | PF);
-                let a = self.get(7);
-                let xy = self.andk(a, YF | XF);
+                let xy = self.scf_xy();
                 // C mis : H, C effacé ; C effacé : C mis.
                 let had = self.cmpk(IntCC::NotEqual, c, 0);
                 let hf = self.k(HF);
@@ -971,11 +1160,20 @@ impl Emitter<'_, '_> {
                 let no = self.b.create_block();
                 self.b.ins().brif(t, yes, &[], no, &[]);
                 self.b.switch_to_block(yes);
+                let (dirty, cyc) = (self.dirty, self.b.use_var(self.cyc));
                 let pc = self.pop();
+                self.set_wz(pc);
                 self.cyc_add(11);
                 self.exit(pc);
+                self.dirty = dirty;
                 self.b.switch_to_block(no);
+                self.b.def_var(self.cyc, cyc);
                 self.cyc_add(5);
+                // Écritures de la pile : aucune sur ce chemin.
+                self.write_flag = None;
+                if self.opts.exact {
+                    return true;
+                }
                 let next = self.pc;
                 self.exit_const(next);
                 return false;
@@ -990,13 +1188,14 @@ impl Emitter<'_, '_> {
                         let a = self.shrk(v, 8);
                         let f = self.andk(v, 0xFF);
                         self.set(7, a);
-                        self.setf(f);
+                        self.setf_quiet(f);
                     }
                 }
                 10
             }
             0xC9 => {
                 let pc = self.pop();
+                self.set_wz(pc);
                 self.cyc_add(10);
                 self.exit(pc);
                 return false;
@@ -1018,18 +1217,21 @@ impl Emitter<'_, '_> {
             }
             0xF9 => {
                 let v = self.idx(x);
-                self.b.def_var(self.sp, v);
+                self.set_sp(v);
                 6
             }
             _ if op >> 6 == 3 && z == 2 => {
                 let a = self.fetch16();
                 let next = self.pc;
                 let t = self.cond(y);
-                self.branch(t, 10, a, 10, next);
-                return false;
+                let w = self.k(a as u32);
+                self.set_wz(w);
+                return self.branch(t, 10, a, 10, next, false);
             }
             0xC3 => {
                 let a = self.fetch16();
+                let w = self.k(a as u32);
+                self.set_wz(w);
                 self.cyc_add(10);
                 self.exit_const(a);
                 return false;
@@ -1042,9 +1244,11 @@ impl Emitter<'_, '_> {
                 let port = self.or(nk, hi);
                 if op == 0xD3 {
                     self.port_out(port, a);
+                    self.set_wz_a(nk);
                 } else {
                     let v = self.port_in(port);
                     let v = self.andk(v, 0xFF);
+                    self.set_wz1(port);
                     self.set(7, v);
                 }
                 11
@@ -1055,6 +1259,7 @@ impl Emitter<'_, '_> {
                 let cur = self.idx(x);
                 self.write16(sp, cur);
                 self.set_idx(x, v);
+                self.set_wz(v);
                 19
             }
             0xEB => {
@@ -1083,6 +1288,9 @@ impl Emitter<'_, '_> {
                 let a = self.fetch16();
                 let next = self.pc;
                 let t = self.cond(y);
+                let w = self.k(a as u32);
+                self.set_wz(w);
+                let (dirty, cyc) = (self.dirty, self.b.use_var(self.cyc));
                 let yes = self.b.create_block();
                 let no = self.b.create_block();
                 self.b.ins().brif(t, yes, &[], no, &[]);
@@ -1091,8 +1299,14 @@ impl Emitter<'_, '_> {
                 self.push(n);
                 self.cyc_add(17);
                 self.exit_const(a);
+                self.dirty = dirty;
+                self.write_flag = None;
                 self.b.switch_to_block(no);
+                self.b.def_var(self.cyc, cyc);
                 self.cyc_add(10);
+                if self.opts.exact {
+                    return true;
+                }
                 self.exit_const(next);
                 return false;
             }
@@ -1116,6 +1330,8 @@ impl Emitter<'_, '_> {
                 let next = self.pc;
                 let n = self.k(next as u32);
                 self.push(n);
+                let w = self.k(a as u32);
+                self.set_wz(w);
                 self.cyc_add(17);
                 self.exit_const(a);
                 return false;
@@ -1130,6 +1346,8 @@ impl Emitter<'_, '_> {
                 let next = self.pc;
                 let n = self.k(next as u32);
                 self.push(n);
+                let w = self.k(y as u32 * 8);
+                self.set_wz(w);
                 self.cyc_add(11);
                 self.exit_const(y as u16 * 8);
                 return false;
@@ -1140,17 +1358,29 @@ impl Emitter<'_, '_> {
         true
     }
 
-    /// Branchement conditionnel qui termine le bloc : `t` non nul → `target` (`yes` cycles), sinon `next`.
-    fn branch(&mut self, t: Value, yes_cycles: u32, target: u16, no_cycles: u32, next: u16) {
+    /// Branchement conditionnel : `t` non nul → `target` (`yes` cycles) ; sinon le bloc s'arrête en `next`
+    /// ou, en mode exact, continue.
+    fn branch(&mut self, t: Value, yes_cycles: u32, target: u16, no_cycles: u32, next: u16, wz: bool) -> bool {
         let yes = self.b.create_block();
         let no = self.b.create_block();
+        let (dirty, cyc) = (self.dirty, self.b.use_var(self.cyc));
         self.b.ins().brif(t, yes, &[], no, &[]);
         self.b.switch_to_block(yes);
+        if wz {
+            let w = self.k(target as u32);
+            self.set_wz(w);
+        }
         self.cyc_add(yes_cycles);
         self.exit_const(target);
+        self.dirty = dirty;
         self.b.switch_to_block(no);
+        self.b.def_var(self.cyc, cyc);
         self.cyc_add(no_cycles);
+        if self.opts.exact {
+            return true;
+        }
         self.exit_const(next);
+        false
     }
 
     fn cb(&mut self, x: Idx, base: Option<Value>) -> bool {
@@ -1170,7 +1400,14 @@ impl Emitter<'_, '_> {
                 let h = self.k(HF);
                 let zp = self.flag_if(zero, ZF);
                 let pp = self.flag_if(zero, PF);
-                let xy = self.andk(v, YF | XF);
+                // Bits 3 et 5 : ceux de WZ pour un opérande en mémoire.
+                let xy = if z == 6 || indexed {
+                    let w = self.b.use_var(self.wz);
+                    self.shrk(w, 8)
+                } else {
+                    v
+                };
+                let xy = self.andk(xy, YF | XF);
                 let mut t = self.or(c, h);
                 t = self.or(t, zp);
                 t = self.or(t, pp);
@@ -1216,6 +1453,7 @@ impl Emitter<'_, '_> {
                     let bc = self.bc();
                     let v = self.port_in(bc);
                     let v = self.andk(v, 0xFF);
+                    self.set_wz1(bc);
                     if y != 6 {
                         self.set_r(y, Idx::Hl, None, v);
                     }
@@ -1230,11 +1468,13 @@ impl Emitter<'_, '_> {
                     let v = if y == 6 { self.k(0) } else { self.get_r(y, Idx::Hl, None) };
                     let bc = self.bc();
                     self.port_out(bc, v);
+                    self.set_wz1(bc);
                     12
                 }
                 2 => {
                     let a = self.hl();
                     let b = self.get_rp(p, Idx::Hl);
+                    self.set_wz1(a);
                     let r = self.adc_sbc16(a, b, q == 0);
                     self.set_pair(4, 5, r);
                     15
@@ -1249,6 +1489,7 @@ impl Emitter<'_, '_> {
                         let v = self.read16(a);
                         self.set_rp(p, Idx::Hl, v);
                     }
+                    self.set_wz1(a);
                     20
                 }
                 4 => {
@@ -1260,6 +1501,7 @@ impl Emitter<'_, '_> {
                 }
                 5 => {
                     let pc = self.pop();
+                    self.set_wz(pc);
                     let iff2 = self.load_u8(o::IFF2);
                     self.store_u8(iff2, o::IFF1);
                     self.cyc_add(14);
@@ -1284,7 +1526,7 @@ impl Emitter<'_, '_> {
                         }
                         1 => {
                             let a = self.get(7);
-                            self.b.def_var(self.rr, a);
+                            self.set_rr(a);
                         }
                         2 | 3 => {
                             let v = if y == 2 { self.load_u8(o::I) } else { self.b.use_var(self.rr) };
@@ -1321,6 +1563,7 @@ impl Emitter<'_, '_> {
                             };
                             let nm = self.andk(nm, 0xFF);
                             self.set(7, na);
+                            self.set_wz1(hl);
                             self.write(hl, nm);
                             let f = self.getf();
                             let c = self.andk(f, CF);
@@ -1330,7 +1573,7 @@ impl Emitter<'_, '_> {
                         }
                         _ => {}
                     }
-                    9
+                    self.not_exact(9, if y < 4 { 9 } else if y < 6 { 18 } else { 8 })
                 }
             },
             0xA0..=0xBB if z <= 3 && y >= 4 => {
@@ -1350,7 +1593,7 @@ impl Emitter<'_, '_> {
             let n = if inc { e.addk(v, 1) } else { e.addk(v, 0xFFFF_FFFF) };
             e.andk(n, 0xFFFF)
         };
-        let again = match z {
+        let (again, value) = match z {
             0 => {
                 let hl = self.hl();
                 let v = self.read(hl);
@@ -1366,11 +1609,15 @@ impl Emitter<'_, '_> {
                 self.set_pair(0, 1, bc);
                 let f = self.getf();
                 let keep = self.andk(f, SF | ZF | CF);
+                let a = self.get(7);
+                let n = self.b.ins().iadd(a, v);
+                let xy = self.block_xy(n);
                 let nz = self.cmpk(IntCC::NotEqual, bc, 0);
                 let pv = self.flag_if(nz, PF);
                 let t = self.or(keep, pv);
+                let t = self.or(t, xy);
                 self.setf(t);
-                nz
+                (nz, v)
             }
             1 => {
                 let hl = self.hl();
@@ -1384,6 +1631,9 @@ impl Emitter<'_, '_> {
                 let bc = self.addk(bc, 0xFFFF_FFFF);
                 let bc = self.andk(bc, 0xFFFF);
                 self.set_pair(0, 1, bc);
+                let w = self.b.use_var(self.wz);
+                let w = stepv(self, w);
+                self.set_wz(w);
                 let f = self.getf();
                 let c = self.andk(f, CF);
                 let n = self.k(NF);
@@ -1393,23 +1643,26 @@ impl Emitter<'_, '_> {
                 let al = self.andk(a, 0xF);
                 let vl = self.andk(v, 0xF);
                 let hl_ = self.b.ins().icmp(IntCC::UnsignedLessThan, al, vl);
-                let h = self.b01(hl_);
-                let h = self.flag_if(h, HF);
+                let h01 = self.b01(hl_);
+                let h = self.flag_if(h01, HF);
+                let m = self.b.ins().isub(r, h01);
+                let xy = self.block_xy(m);
                 let nz = self.cmpk(IntCC::NotEqual, bc, 0);
                 let pv = self.flag_if(nz, PF);
                 let mut t = self.or(c, n);
-                t = self.or(t, s);
-                t = self.or(t, zf);
-                t = self.or(t, h);
-                t = self.or(t, pv);
+                for x in [s, zf, h, pv, xy] {
+                    t = self.or(t, x);
+                }
                 self.setf(t);
                 let rnz = self.cmpk(IntCC::NotEqual, r, 0);
-                self.b.ins().band(nz, rnz)
+                (self.b.ins().band(nz, rnz), v)
             }
             2 => {
                 let bc = self.bc();
                 let v = self.port_in(bc);
                 let v = self.andk(v, 0xFF);
+                let w = stepv(self, bc);
+                self.set_wz(w);
                 let hl = self.hl();
                 self.write(hl, v);
                 let nhl = stepv(self, hl);
@@ -1418,12 +1671,12 @@ impl Emitter<'_, '_> {
                 let b = self.addk(b, 0xFFFF_FFFF);
                 let b = self.andk(b, 0xFF);
                 self.set(0, b);
-                let zb = self.cmpk(IntCC::Equal, b, 0);
-                let zf = self.flag_if(zb, ZF);
-                let n = self.k(NF);
-                let t = self.or(n, zf);
-                self.setf(t);
-                self.cmpk(IntCC::NotEqual, b, 0)
+                let c = self.get(1);
+                let c = if inc { self.addk(c, 1) } else { self.addk(c, 0xFFFF_FFFF) };
+                let c = self.andk(c, 0xFF);
+                let t = self.b.ins().iadd(v, c);
+                self.block_io_flags(v, t, b);
+                (self.cmpk(IntCC::NotEqual, b, 0), v)
             }
             _ => {
                 let hl = self.hl();
@@ -1433,15 +1686,15 @@ impl Emitter<'_, '_> {
                 let b = self.andk(b, 0xFF);
                 self.set(0, b);
                 let bc = self.bc();
+                let w = stepv(self, bc);
+                self.set_wz(w);
                 self.port_out(bc, v);
                 let nhl = stepv(self, hl);
                 self.set_pair(4, 5, nhl);
-                let zb = self.cmpk(IntCC::Equal, b, 0);
-                let zf = self.flag_if(zb, ZF);
-                let n = self.k(NF);
-                let t = self.or(n, zf);
-                self.setf(t);
-                self.cmpk(IntCC::NotEqual, b, 0)
+                let l = self.get(5);
+                let t = self.b.ins().iadd(v, l);
+                self.block_io_flags(v, t, b);
+                (self.cmpk(IntCC::NotEqual, b, 0), v)
             }
         };
         if !repeat {
@@ -1450,12 +1703,83 @@ impl Emitter<'_, '_> {
         }
         let lp = self.b.create_block();
         let done = self.b.create_block();
+        let (dirty, cyc, f) = (self.dirty, self.b.use_var(self.cyc), self.getf());
         self.b.ins().brif(again, lp, &[], done, &[]);
         self.b.switch_to_block(lp);
+        // Recommencée : bits 3 et 5 pris dans PC (parité et H retouchés pour les entrées-sorties).
+        let keep = self.andk(f, !(YF | XF) & 0xFF);
+        let xy = self.k((start >> 8) as u32 & (YF | XF));
+        let mut nf = self.or(keep, xy);
+        if z >= 2 {
+            nf = self.block_io_again(nf, value);
+        }
+        self.setf(nf);
+        let w = self.k(start.wrapping_add(1) as u32);
+        self.set_wz(w);
         self.cyc_add(21);
         self.exit_const(start);
+        self.dirty = dirty;
         self.b.switch_to_block(done);
+        self.b.def_var(self.cyc, cyc);
         self.cyc_add(16);
         true
+    }
+
+    /// Bits 3 et 5 de LDI et CPI : bits 3 et 1 de la somme interne.
+    fn block_xy(&mut self, n: Value) -> Value {
+        let x = self.andk(n, XF);
+        let y = self.shlk(n, 4);
+        let y = self.andk(y, YF);
+        self.or(x, y)
+    }
+    /// PF si `v` a un nombre pair de bits.
+    fn even(&mut self, v: Value) -> Value {
+        let n = self.b.ins().popcnt(v);
+        let odd = self.andk(n, 1);
+        let e = self.cmpk(IntCC::Equal, odd, 0);
+        self.flag_if(e, PF)
+    }
+    fn block_io_flags(&mut self, v: Value, t: Value, b: Value) {
+        let base = self.andk(b, SF | YF | XF);
+        let zb = self.cmpk(IntCC::Equal, b, 0);
+        let zf = self.flag_if(zb, ZF);
+        let n = self.shrk(v, 6);
+        let n = self.andk(n, NF);
+        let over = self.cmpk(IntCC::UnsignedGreaterThan, t, 0xFF);
+        let h = self.flag_if(over, HF);
+        let low = self.andk(t, 7);
+        let px = self.xor(low, b);
+        let p = self.even(px);
+        let mut f = self.or(base, zf);
+        for x in [n, over, h, p] {
+            f = self.or(f, x);
+        }
+        self.setf(f);
+    }
+    fn block_io_again(&mut self, f: Value, v: Value) -> Value {
+        let b = self.get(0);
+        let one = self.k(1);
+        let odd = |e: &mut Self, x: Value| {
+            let x = e.andk(x, 7);
+            let p = e.even(x);
+            let pf = e.k(PF);
+            e.xor(p, pf)
+        };
+        let dec = self.b.ins().isub(b, one);
+        let inc = self.b.ins().iadd(b, one);
+        let neg = self.andk(v, 0x80);
+        let (pd, pi, p0) = (odd(self, dec), odd(self, inc), odd(self, b));
+        let carry_p = self.b.ins().select(neg, pd, pi);
+        let lowb = self.andk(b, 0xF);
+        let h0 = self.cmpk(IntCC::Equal, lowb, 0);
+        let hf = self.cmpk(IntCC::Equal, lowb, 0xF);
+        let h = self.b.ins().select(neg, h0, hf);
+        let h = self.flag_if(h, HF);
+        let c = self.andk(f, CF);
+        let noh = self.andk(f, !HF & 0xFF);
+        let with = self.xor(noh, carry_p);
+        let with = self.or(with, h);
+        let without = self.xor(f, p0);
+        self.b.ins().select(c, with, without)
     }
 }
