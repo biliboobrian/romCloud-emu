@@ -4,7 +4,7 @@ use super::fs::{self, OpenErr, Volume, Want};
 use super::kernel::*;
 use crate::x86::{EAX, ECX, EDX, ESP};
 
-/// Heure de démarrage (unités de 100 ns depuis 1601) : 1er janvier 2004, pour des exécutions identiques.
+/// Heure de démarrage (unités de 100 ns depuis 1601) : 30 décembre 2003, pour des exécutions identiques.
 pub const BOOT_TIME: u64 = 127_172_160_000_000_000;
 
 pub fn name(ord: u32) -> &'static str {
@@ -2805,5 +2805,5 @@ fn dates() {
         let (y, m, j) = civil_from_days(d);
         assert_eq!(days_from_civil(y, m, j), d);
     }
-    assert_eq!(civil_from_days((BOOT_TIME / 864_000_000_000) as i64 - 134_774), (2004, 1, 1));
+    assert_eq!(civil_from_days((BOOT_TIME / 864_000_000_000) as i64 - 134_774), (2003, 12, 30));
 }

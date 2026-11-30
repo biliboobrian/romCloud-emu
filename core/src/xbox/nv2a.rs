@@ -20,6 +20,8 @@ const PGRAPH_NSOURCE: usize = 0x40_0108;
 const PGRAPH_INTR_EN: usize = 0x40_0140;
 const PGRAPH_SURFACE: usize = 0x40_0710;
 const PGRAPH_INCREMENT: usize = 0x40_071C;
+/// Bit 0 : la file alimente PGRAPH (le gestionnaire d interruption la suspend).
+const PGRAPH_FIFO: usize = 0x40_0720;
 const PTIMER_0: usize = 0x9400;
 const PTIMER_1: usize = 0x9410;
 const DMA_PUT: usize = 0x3240;
@@ -140,6 +142,7 @@ impl Nv2a {
         g.regs[0x100204 / 4] = 0x11448000;
         g.regs[0x10020C / 4] = ram_len as u32;
         g.regs[0x1214 / 4] = 0;
+        g.regs[PGRAPH_FIFO / 4] = 1;
         g.m[0x2C0 / 4] = 0xFFFF_0000;
         Ok(g)
     }
@@ -162,7 +165,7 @@ impl Nv2a {
             PMC_INTR => self.pmc_intr(),
             0x40_0700 => 0, // PGRAPH inoccupé
             0x10_0410 => self.regs[w / 4] & !0x1_0000,
-            0x3214 => 0x10, // file vide
+            0x3214 | 0x2400 => 0x10, // files vides
             0x3220 => self.regs[w / 4] & !0x10,
             PTIMER_0 => (self.timer as u32) << 5,
             PTIMER_1 => (self.timer >> 27) as u32 & 0x1FFF_FFFF,
@@ -241,7 +244,7 @@ impl Nv2a {
                 self.regs[DMA_PUT / 4] = v;
                 self.pump();
             }
-            0x3220 | 0x3200 | 0x3250 | 0x3240..=0x3247 => {
+            PGRAPH_FIFO | 0x3220 | 0x3200 | 0x3250 | 0x3240..=0x3247 => {
                 self.regs[w / 4] = v;
                 self.pump();
             }
@@ -338,7 +341,7 @@ impl Nv2a {
         }
         self.running = true;
         let mut guard = 0u64;
-        while !self.stall_intr && !self.stall_flip_now() {
+        while !self.stall_intr && self.regs[PGRAPH_FIFO / 4] & 1 != 0 && !self.stall_flip_now() {
             let (get, put) = (self.regs[DMA_GET / 4], self.regs[DMA_PUT / 4]);
             if get == put {
                 break;
@@ -1000,6 +1003,9 @@ impl Nv2a {
         let (x0, x1) = ((h & 0xFFFF) as usize, ((h >> 16) as usize + 1).min(s.w as usize));
         let (y0, y1) = ((w & 0xFFFF) as usize, ((w >> 16) as usize + 1).min(s.h as usize));
         let (c, z) = (self.m[0x1D90 / 4], self.m[0x1D8C / 4]);
+        if self.trace {
+            eprintln!("effacement {v:x} : {x0},{y0} à {x1},{y1} couleur {c:x} en {:x} pas {:x} format {} ; profondeur {z:x} en {:x} pas {:x} format {}", s.color, s.color_pitch, s.color_fmt, s.zeta, s.zeta_pitch, s.zeta_fmt);
+        }
         if v & 0xF0 != 0 && s.color_fmt != 0 {
             let b = Surface::bpp(s.color_fmt);
             let full = v & 0xF0 == 0xF0;

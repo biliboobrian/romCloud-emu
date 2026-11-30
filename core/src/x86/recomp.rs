@@ -691,7 +691,7 @@ pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: 
             e.live = lives[j + 1];
             e.live_before = lives[j];
             e.end = false;
-            e.calls = all_calls || mode.single || sites.contains(&pc);
+            e.calls = all_calls || mode.single || sites.contains(&(pc >> 8));
             match i.op {
                 0x70..=0x7F | 0x180..=0x18F | 0xE0..=0xE3 => {
                     let t = target(&i, pc);

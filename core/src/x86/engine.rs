@@ -47,7 +47,7 @@ pub struct Engine {
     by_page: HashMap<u32, Vec<usize>>,
     /// Adresses dont la voie rapide FPU échoue souvent.
     slow: HashMap<u32, u32>,
-    /// Instructions dont l'accès mémoire sort souvent de la voie directe.
+    /// Blocs de 256 octets de code dont des accès mémoire sortent souvent de la voie directe.
     sites: HashSet<u32>,
     site_hits: HashMap<u32, u32>,
     /// Zone d'adresses des routines du système.
@@ -677,7 +677,7 @@ impl Engine {
 
     /// L'instruction à `at` accède souvent hors de la mémoire directe : ses régions sont retraduites.
     fn add_site(&mut self, c: &mut Cpu, at: u32) {
-        self.sites.insert(at);
+        self.sites.insert(at >> 8);
         if let Some(p) = c.mem.phys(at) {
             c.mem.dirty.push((p >> 12, 1 << ((p >> 6) & 63)));
             self.flush_dirty(c);
