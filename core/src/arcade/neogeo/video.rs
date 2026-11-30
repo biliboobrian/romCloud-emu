@@ -6,6 +6,7 @@ pub const W: usize = 320;
 pub const H: usize = 224;
 /// Première ligne visible (compteur de lignes du circuit).
 pub const TOP: u32 = 16;
+const MARGIN: usize = 16;
 
 /// Colonnes gardées selon la réduction horizontale (bit n : colonne n).
 const ZOOM_X: [u16; 16] = [
@@ -36,7 +37,12 @@ pub struct Video {
     fix_board: Arc<Vec<u32>>,
     pub fix_from_cart: bool,
     pub frame: Vec<u32>,
-    line: Box<[u16; 512]>,
+    /// Ligne en cours, avec 16 points de marge de chaque côté.
+    line: Box<[u16; MARGIN + W + MARGIN]>,
+    /// Sprites de chaque ligne (96 au plus), refaits quand SCB3 a changé.
+    lists: Arc<Vec<[u16; 96]>>,
+    counts: Box<[u8; 512]>,
+    scb3_dirty: bool,
 }
 
 /// ROM C entrelacées → 8 octets par ligne de 16 points.
@@ -90,7 +96,10 @@ impl Video {
             fix_board,
             fix_from_cart: false,
             frame: vec![0xFF00_0000; W * H],
-            line: Box::new([0; 512]),
+            line: Box::new([0; MARGIN + W + MARGIN]),
+            lists: Arc::new(vec![[0; 96]; 512]),
+            counts: Box::new([0; 512]),
+            scb3_dirty: true,
         }
     }
 
@@ -112,6 +121,7 @@ impl Video {
     }
     pub fn write(&mut self, v: u16) {
         self.vram[self.addr as usize] = v;
+        self.scb3_dirty |= self.addr & 0xFE00 == 0x8200;
         let next = (self.addr & 0x8000) | (self.addr.wrapping_add(self.modulo) & 0x7FFF);
         self.set_addr(next);
     }
@@ -147,38 +157,48 @@ impl Video {
 
     /// Ligne `line` du circuit (16 à 239 : visibles).
     pub fn draw_line(&mut self, line: u32) {
-        self.line[..W].fill(0x0FFF);
+        self.line.fill(0x0FFF);
         self.draw_sprites(line);
         self.draw_fix(line);
         let base = self.pal_bank * 0x1000 + if self.shadow { 0x2000 } else { 0 };
         let colors = &self.colors[base..base + 0x1000];
         let y = (line - TOP) as usize;
-        for (o, &p) in self.frame[y * W..(y + 1) * W].iter_mut().zip(&self.line[..W]) {
+        for (o, &p) in self.frame[y * W..(y + 1) * W].iter_mut().zip(&self.line[MARGIN..MARGIN + W]) {
             *o = colors[(p & 0xFFF) as usize];
         }
     }
 
-    fn draw_sprites(&mut self, line: u32) {
-        let vram = &self.vram;
-        let (scb2, scb3, scb4) = (&vram[0x8000..0x8200], &vram[0x8200..0x8400], &vram[0x8400..0x8600]);
-        // Sprites de la ligne, 96 au plus ; un sprite collé suit la hauteur et la position du précédent.
-        let mut list = [0u16; 96];
-        let mut n = 0;
+    /// Sprites de chaque ligne ; un sprite collé suit la hauteur et la position du précédent.
+    fn build_lists(&mut self) {
+        self.scb3_dirty = false;
+        self.counts.fill(0);
+        let lists = Arc::make_mut(&mut self.lists);
         let (mut y, mut rows) = (0u32, 0u32);
         for s in 1..382usize {
-            let c = scb3[s] as u32;
+            let c = self.vram[0x8200 + s] as u32;
             if c & 0x40 == 0 {
                 y = 0x200 - (c >> 7);
                 rows = c & 0x3F;
             }
-            if line.wrapping_sub(y) & 0x1FF < rows * 16 {
-                list[n] = s as u16;
-                n += 1;
-                if n == 96 {
-                    break;
+            for i in 0..(rows * 16).min(512) {
+                let l = ((y + i) & 0x1FF) as usize;
+                let n = self.counts[l] as usize;
+                if n < 96 {
+                    lists[l][n] = s as u16;
+                    self.counts[l] = n as u8 + 1;
                 }
             }
         }
+    }
+
+    fn draw_sprites(&mut self, line: u32) {
+        if self.scb3_dirty {
+            self.build_lists();
+        }
+        let vram = &self.vram;
+        let (scb2, scb3, scb4) = (&vram[0x8000..0x8200], &vram[0x8200..0x8400], &vram[0x8400..0x8600]);
+        let (lists, n) = (self.lists.clone(), self.counts[line as usize] as usize);
+        let list = &lists[line as usize];
         let (mut x, mut y, mut rows, mut zx, mut zy) = (0u32, 0u32, 0u32, 0u32, 0u32);
         let mut row_cache = (u32::MAX, false, 0u32, 0u32);
         for &s in &list[..n] {
@@ -241,15 +261,13 @@ impl Video {
             // Symétrie horizontale : quartets inversés.
             let mut px = if attr & 1 != 0 { ((px & 0x0F0F_0F0F_0F0F_0F0F) << 4 | (px >> 4) & 0x0F0F_0F0F_0F0F_0F0F).swap_bytes() } else { px };
             let pal = ((attr >> 8) << 4) as u16;
-            let mut dx = x as usize;
+            let mut dx = if x > 0x1F0 { x as usize + MARGIN - 0x200 } else { x as usize + MARGIN };
             if zx == 15 {
-                while px != 0 {
-                    let p = (px & 15) as u16;
-                    if p != 0 {
-                        self.line[dx & 0x1FF] = pal | p;
-                    }
-                    px >>= 4;
-                    dx += 1;
+                let out: &mut [u16; 16] = (&mut self.line[dx..dx + 16]).try_into().unwrap();
+                for (o, b) in out.chunks_exact_mut(2).zip(px.to_le_bytes()) {
+                    let (l, h) = ((b & 15) as u16, (b >> 4) as u16);
+                    o[0] = if l != 0 { pal | l } else { o[0] };
+                    o[1] = if h != 0 { pal | h } else { o[1] };
                 }
             } else {
                 let mut keep = ZOOM_X[zx as usize];
@@ -257,7 +275,7 @@ impl Video {
                     if keep & 1 != 0 {
                         let p = (px & 15) as u16;
                         if p != 0 {
-                            self.line[dx & 0x1FF] = pal | p;
+                            self.line[dx] = pal | p;
                         }
                         dx += 1;
                     }
@@ -276,7 +294,7 @@ impl Video {
             let Some(&px) = fix.get(((w & 0xFFF) as usize) << 3 | ty) else { continue };
             let mut px = px;
             let pal = w >> 12 << 4;
-            let mut dx = col * 8;
+            let mut dx = MARGIN + col * 8;
             while px != 0 {
                 let p = (px & 15) as u16;
                 if p != 0 {

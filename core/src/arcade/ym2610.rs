@@ -928,3 +928,107 @@ impl Ym2610 {
         (l, r)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chip(rom: Vec<u8>) -> Ym2610 {
+        let r = Arc::new(rom);
+        Ym2610::new(r.clone(), r)
+    }
+    fn w(y: &mut Ym2610, part: u8, r: u8, v: u8) {
+        y.write(part * 2, r);
+        y.write(part * 2 + 1, v);
+    }
+    /// Fréquence mesurée aux passages par zéro montants, après stabilisation.
+    fn pitch(s: &[f64], rate: f64) -> f64 {
+        let mean = s.iter().sum::<f64>() / s.len() as f64;
+        let up: Vec<usize> = (1..s.len()).filter(|&i| s[i - 1] < mean && s[i] >= mean).collect();
+        (up.len() - 1) as f64 * rate / (up[up.len() - 1] - up[0]) as f64
+    }
+    const RATE: f64 = 8_000_000.0 / 144.0;
+
+    /// Hauteurs du manuel : FM F-num × 2^(bloc−1) × Fs / 2^20 ; SSG horloge / 64 / TP.
+    #[test]
+    fn pitches() {
+        let mut y = chip(vec![]);
+        for (part, r, key) in [(0u8, 1u8, 1u8), (0, 2, 2), (1, 1, 5), (1, 2, 6)] {
+            let mut y = chip(vec![]);
+            for s in 0..4 {
+                w(&mut y, part, 0x30 + 4 * s + r, 1);
+                w(&mut y, part, 0x40 + 4 * s + r, if s == 3 { 0 } else { 127 });
+                w(&mut y, part, 0x50 + 4 * s + r, 31);
+                w(&mut y, part, 0x80 + 4 * s + r, 15);
+            }
+            w(&mut y, part, 0xB0 + r, 7);
+            w(&mut y, part, 0xB4 + r, 0xC0);
+            let (fnum, block) = (1083u16, 4u8);
+            w(&mut y, part, 0xA4 + r, block << 3 | (fnum >> 8) as u8);
+            w(&mut y, part, 0xA0 + r, fnum as u8);
+            w(&mut y, 0, 0x28, 0xF0 | key);
+            let s: Vec<f64> = (0..20000).map(|_| y.sample().0 as f64).collect();
+            let want = fnum as f64 * 8.0 * RATE / (1 << 20) as f64;
+            let got = pitch(&s[200..], RATE);
+            println!("FM {key} : {got:.2} Hz pour {want:.2}");
+            assert!((got / want - 1.0).abs() < 0.002);
+            assert!(s.iter().cloned().fold(0.0, f64::max) > 8000.0);
+        }
+        w(&mut y, 0, 0, 0x1C);
+        w(&mut y, 0, 1, 0x01);
+        w(&mut y, 0, 7, 0x3E);
+        w(&mut y, 0, 8, 15);
+        let s: Vec<f64> = (0..20000).map(|_| y.sample().0 as f64).collect();
+        let want = 8_000_000.0 / 64.0 / 0x11C as f64;
+        let got = pitch(&s[200..], RATE);
+        println!("SSG : {got:.2} Hz pour {want:.2}");
+        assert!((got / want - 1.0).abs() < 0.002);
+    }
+
+    /// Sinusoïdes codées ici (codeurs écrits d'après les tables publiées) puis décodées par le circuit.
+    #[test]
+    fn adpcm() {
+        let t = tables();
+        let signal = |i: usize, a: f64, p: f64| (i as f64 * 2.0 * std::f64::consts::PI / p).sin() * a;
+        // ADPCM-A.
+        let (mut acc, mut step, mut nibs) = (0i32, 0i32, Vec::new());
+        for i in 0..8192 {
+            let v = signal(i, 1500.0, 40.0) as i32;
+            let n = (0..16).min_by_key(|&n| (acc + t.adpcm_a[step as usize * 16 + n] as i32 - v).abs()).unwrap();
+            acc += t.adpcm_a[step as usize * 16 + n] as i32;
+            step = (step + [-1, -1, -1, -1, 2, 5, 7, 9][n & 7]).clamp(0, 48);
+            nibs.push(n as u8);
+        }
+        let rom: Vec<u8> = nibs.chunks(2).map(|c| c[0] << 4 | c[1]).collect();
+        let mut y = chip(rom);
+        w(&mut y, 1, 1, 0x3F);
+        w(&mut y, 1, 8, 0xDF);
+        w(&mut y, 1, 0x20, 0x0F);
+        w(&mut y, 1, 0, 1);
+        let s: Vec<f64> = (0..8192 * 3).map(|_| y.sample().0 as f64).collect();
+        let got = pitch(&s[600..24000], RATE);
+        println!("ADPCM-A : {got:.2} Hz pour {:.2}, crête {}", RATE / 120.0, s.iter().cloned().fold(0.0, f64::max));
+        assert!((got / (RATE / 120.0) - 1.0).abs() < 0.005);
+        for _ in 0..10 {
+            y.sample();
+        }
+        assert_eq!(y.read(2), 1, "fin de l'échantillon");
+        // ADPCM-B, à demi-vitesse (delta-N 0x8000).
+        let (mut acc, mut step, mut nibs) = (0i32, 127i32, Vec::new());
+        for i in 0..8192 {
+            let v = signal(i, 12000.0, 40.0) as i32;
+            let n = (0..16).min_by_key(|&n: &i32| (acc + (2 * (n & 7) + 1) * step / 8 * if n & 8 != 0 { -1 } else { 1 } - v).abs()).unwrap();
+            acc = (acc + (2 * (n & 7) + 1) * step / 8 * if n & 8 != 0 { -1 } else { 1 }).clamp(-32768, 32767);
+            step = (step * [57, 57, 57, 57, 77, 102, 128, 153][(n & 7) as usize] / 64).clamp(127, 24576);
+            nibs.push(n as u8);
+        }
+        let mut y = chip(nibs.chunks(2).map(|c| c[0] << 4 | c[1]).collect());
+        for (r, v) in [(0x11, 0xC0), (0x14, 0x0F), (0x1A, 0x80), (0x1B, 255), (0x10, 0x80)] {
+            w(&mut y, 0, r, v);
+        }
+        let s: Vec<f64> = (0..16000).map(|_| y.sample().0 as f64).collect();
+        let got = pitch(&s[600..], RATE);
+        println!("ADPCM-B : {got:.2} Hz pour {:.2}, crête {}", RATE / 80.0, s.iter().cloned().fold(0.0, f64::max));
+        assert!((got / (RATE / 80.0) - 1.0).abs() < 0.005);
+    }
+}

@@ -539,6 +539,8 @@ pub struct NeoGeo {
     /// Filtre passe-haut de la sortie (composante continue du SSG).
     dc: [f32; 2],
     notes: Vec<String>,
+    verify: bool,
+    verify_from: u64,
 }
 
 fn swap16(d: &mut [u8]) {
@@ -631,7 +633,7 @@ impl NeoGeo {
         }
         bus.map = Map(cpu.cpu.read_map as *mut usize);
         bus.zmap = Map(snd.cpu.read_map as *mut usize);
-        let mut m = Box::new(NeoGeo { bus, cpu, snd, title: roms.title, dir: dir.map(Path::to_path_buf), frames: 0, sound_cycles: 0, z80_budget: 0, audio: Vec::new(), dc: [0.0; 2], notes: set.notes.clone() });
+        let mut m = Box::new(NeoGeo { bus, cpu, snd, title: roms.title, dir: dir.map(Path::to_path_buf), frames: 0, sound_cycles: 0, z80_budget: 0, audio: Vec::new(), dc: [0.0; 2], notes: set.notes.clone(), verify: false, verify_from: 0 });
         m.reset();
         for (file, card) in [("sauvegarde.srm", false), ("carte.mem", true)] {
             if let Some(d) = m.dir.as_ref().and_then(|d| std::fs::read(d.join(file)).ok()) {
@@ -739,6 +741,8 @@ impl Machine for NeoGeo {
 
     fn run_frame(&mut self, buttons: u32) {
         self.bus.buttons = buttons;
+        let check = self.verify && self.frames >= self.verify_from;
+        (self.cpu.check.on, self.snd.check.on) = (check, check);
         let start = self.bus.frame_start;
         for line in 0..LINES {
             if line == VBLANK {
@@ -777,7 +781,13 @@ impl Machine for NeoGeo {
         self.bus.sram[..n].copy_from_slice(&data[..n]);
     }
     fn precompile(&mut self) -> usize {
-        0
+        // Vecteurs du système et du jeu, et points d'entrée de l'en-tête de la cartouche.
+        let long = |d: &[u8], i: usize| u32::from_be_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]);
+        let mut e: Vec<u32> = (1..32).flat_map(|v| [long(&self.bus.page0[0], v * 4), long(&self.bus.page0[1], v * 4)]).collect();
+        e.extend([0x122, 0x128, 0x12E, 0x134]);
+        let n = self.cpu.precompile(&e, 20_000);
+        self.cpu.blocks.jit.save_cache();
+        n
     }
     fn flush(&mut self) {
         self.cpu.blocks.jit.save_cache();
@@ -808,8 +818,9 @@ impl Machine for NeoGeo {
         s
     }
     fn set_verify(&mut self, on: bool) {
-        self.cpu.check.on = on;
-        self.snd.check.on = on;
+        self.verify = on;
+        // Essais : première image vérifiée (chaque bloc vérifié recopie toute la machine).
+        self.verify_from = std::env::var("ARCADE_VERIFY_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     }
     fn verify_report(&self) -> Vec<String> {
         let mut v = self.cpu.check.report("68000");

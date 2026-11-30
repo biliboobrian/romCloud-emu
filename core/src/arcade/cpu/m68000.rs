@@ -34,6 +34,8 @@ pub struct M68kCore<B> {
     write_map: Vec<usize>,
     /// Pages dont l'écriture directe est suspendue : elles portent du code traduit.
     suspended: Vec<(usize, usize)>,
+    /// Adresses (clés) des instructions déjà traduites.
+    covered: std::collections::HashSet<u32>,
 }
 
 const TRACE: u32 = 0x8000_0000;
@@ -41,7 +43,7 @@ const TRACE: u32 = 0x8000_0000;
 impl<B: Host68k> M68kCore<B> {
     /// `bus` doit vivre aussi longtemps que le processeur, sans changer d'adresse.
     pub fn new(bus: *mut B, dir: Option<&Path>, name: &str, hash: u64) -> Result<Box<M68kCore<B>>, String> {
-        let mut c = Box::new(M68kCore { cpu: M68k::default(), bus, blocks: Blocks::new(dir, name, hash)?, check: Check::default(), read_map: vec![0; 4096], write_map: vec![0; 4096], suspended: Vec::new() });
+        let mut c = Box::new(M68kCore { cpu: M68k::default(), bus, blocks: Blocks::new(dir, name, hash)?, check: Check::default(), read_map: vec![0; 4096], write_map: vec![0; 4096], suspended: Vec::new(), covered: Default::default() });
         c.cpu.exact = true;
         c.cpu.read_map = c.read_map.as_ptr() as usize;
         c.cpu.write_map = c.write_map.as_ptr() as usize;
@@ -110,7 +112,8 @@ impl<B: Host68k> M68kCore<B> {
             return f;
         }
         let build = |n: usize| recomp::build_opt(&*self.blocks.jit.isa, &|a| bus.code16(a & 0xFF_FFFF), pc, n, Opts { exact: true, direct: true });
-        let mut n = limit;
+        // Entrée au milieu d'un bloc déjà traduit (boucles déroulées, entrées calculées) : bloc court.
+        let mut n = if self.covered.contains(&key) { limit.min(8) } else { limit };
         let mut built = build(n);
         while built.end > span.end && n > 1 {
             n = (built.instructions - 1).clamp(1, n - 1);
@@ -126,7 +129,37 @@ impl<B: Host68k> M68kCore<B> {
                 }
             }
         }
+        for a in (pc..built.end).step_by(2) {
+            self.covered.insert(key & 0xFF00_0000 | a & 0xFF_FFFF);
+        }
         self.blocks.add(key, built.func, keep)
+    }
+
+    /// Traduction d'avance du code gardé atteignable depuis `entries` (sauts et appels suivis).
+    pub fn precompile(&mut self, entries: &[u32], limit: usize) -> usize {
+        // SAFETY : voir `bus`.
+        let bus = unsafe { &mut *self.bus };
+        let mut work = entries.to_vec();
+        let mut seen = std::collections::HashSet::new();
+        let mut n = 0;
+        while let Some(pc) = work.pop() {
+            let pc = pc & 0xFF_FFFF;
+            let span = bus.span(pc);
+            if n >= limit || pc & 1 != 0 || !span.keep || !seen.insert(span.key) || self.blocks.get(span.key).is_some() {
+                continue;
+            }
+            let built = recomp::build_opt(&*self.blocks.jit.isa, &|a| bus.code16(a & 0xFF_FFFF), pc, recomp::MAX_INSTRUCTIONS, Opts { exact: true, direct: true });
+            if built.end > span.end {
+                continue;
+            }
+            for a in (pc..built.end).step_by(2) {
+                self.covered.insert(span.key & 0xFF00_0000 | a);
+            }
+            work.extend(&built.successors);
+            self.blocks.add(span.key, built.func, true);
+            n += 1;
+        }
+        n
     }
 
     /// Un bloc ; rend ses cycles.

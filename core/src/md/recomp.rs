@@ -22,6 +22,7 @@ use super::m68k::offsets as o;
 use super::m68k_info as info;
 
 pub const MAX_INSTRUCTIONS: usize = 48;
+const MAX_BLOCKS: usize = 120;
 
 pub const H_READ8: usize = 0;
 pub const H_READ16: usize = 1;
@@ -170,7 +171,8 @@ pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u16, start: u32, lim
     let mut count = 0;
     let mut end = start;
     loop {
-        if count >= limit {
+        // Beaucoup d'accès directs : le code grossit, le bloc s'arrête.
+        if count >= limit || opts.direct && e.b.func.dfg.num_blocks() > MAX_BLOCKS {
             let pc = e.pc;
             e.successors.push(pc);
             e.exit_const(pc);
@@ -1678,54 +1680,128 @@ impl Emitter<'_, '_> {
         let n = list.count_ones();
         self.cyc_add(n * size * 2);
         self.ex(n * size * 2);
-        if !to_regs && mode == 4 {
-            let mut a = self.geta(r);
+        // Registres dans l'ordre des adresses croissantes ; (An) prédécrémenté : liste inversée.
+        let pre = !to_regs && mode == 4;
+        let regs: Vec<usize> = (0..16).filter(|&i| list & (1 << if pre { 15 - i } else { i }) != 0).collect();
+        let base = if pre {
+            let a = self.geta(r);
             if n > 0 {
                 let at = self.addk(a, (-2i32) as u32);
                 self.guard(at, 2, false, false);
             }
-            for i in (0..16).rev() {
-                if list & (1 << (15 - i)) != 0 {
-                    a = self.addk(a, size.wrapping_neg());
-                    let v = self.getr(i);
-                    let exact = self.opts.exact;
-                    self.wr_at(size, a, v, exact, false);
-                }
-            }
-            self.seta(r, a);
-            return;
-        }
-        let mut a = match mode {
-            3 => {
-                self.program = false;
-                self.geta(r)
-            }
-            _ => match self.ea(mode, reg, size) {
+            self.addk(a, (n * size).wrapping_neg())
+        } else if mode == 3 {
+            self.program = false;
+            self.geta(r)
+        } else {
+            match self.ea(mode, reg, size) {
                 Ea::Mem(a) => a,
                 _ => return,
-            },
-        };
-        if n > 0 {
-            let p = self.program;
-            self.guard(a, 2, to_regs, p);
-        }
-        for i in 0..16 {
-            if list & (1 << i) == 0 {
-                continue;
             }
-            if to_regs {
-                let v = self.rd(size, a);
+        };
+        if n > 0 && !pre {
+            let p = self.program;
+            self.guard(base, 2, to_regs, p);
+        }
+        if n > 0 {
+            let values: Vec<Value> = if to_regs { Vec::new() } else { regs.iter().map(|&i| self.getr(i)).collect() };
+            let loaded = self.movem_run(size, base, &values, if to_regs { regs.len() } else { 0 }, pre);
+            for (&i, &v) in regs.iter().zip(&loaded) {
                 let v = if size == 2 { self.sext(v, 2) } else { v };
                 self.setr(i, v);
-            } else {
-                let v = self.getr(i);
-                self.wr_at(size, a, v, false, false);
             }
-            a = self.addk(a, size);
         }
-        if mode == 3 {
-            self.seta(r, a);
+        if pre {
+            self.seta(r, base);
+        } else if mode == 3 {
+            let end = self.addk(base, n * size);
+            self.seta(r, end);
         }
+    }
+
+    /// Suite de `reads` lectures, ou écriture de `values`, à partir de `base`. Une seule recherche de page si
+    /// tout y tient ; sinon chaque accès par le runtime. `down` : les écritures se font en descendant.
+    fn movem_run(&mut self, size: u32, base: Value, values: &[Value], reads: usize, down: bool) -> Vec<Value> {
+        let count = values.len().max(reads);
+        let total = count as u32 * size;
+        let [fast, slow, done] = std::array::from_fn(|_| self.b.create_block());
+        let write = reads == 0;
+        if self.opts.direct {
+            let (p, off) = self.page(if write { self.wmap } else { self.rmap }, base);
+            let z = self.b.ins().iconst(I64, 0);
+            let there = self.b.ins().icmp(IntCC::NotEqual, p, z);
+            let last = self.b.ins().iconst(I64, 0x1000 - total as i64);
+            let fits = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, off, last);
+            let ok = self.b.ins().band(there, fits);
+            for _ in 0..if write { 1 } else { reads } {
+                self.b.append_block_param(done, I32);
+            }
+            self.b.ins().brif(ok, fast, &[], slow, &[]);
+            self.b.switch_to_block(fast);
+            let at = self.b.ins().iadd(p, off);
+            let fl = MemFlagsData::new().with_notrap();
+            let mut out = Vec::new();
+            for i in 0..count {
+                let d = (i as u32 * size) as i32;
+                if write {
+                    if size == 4 {
+                        let t = self.b.ins().bswap(values[i]);
+                        self.b.ins().store(fl, t, at, d);
+                    } else {
+                        let t = self.b.ins().ireduce(I16, values[i]);
+                        let t = self.b.ins().bswap(t);
+                        self.b.ins().store(fl, t, at, d);
+                    }
+                } else if size == 4 {
+                    let v = self.b.ins().load(I32, fl, at, d);
+                    out.push(self.b.ins().bswap(v));
+                } else {
+                    let v = self.b.ins().load(I16, fl, at, d);
+                    let v = self.b.ins().bswap(v);
+                    out.push(self.b.ins().uextend(I32, v));
+                }
+            }
+            if write {
+                out.push(self.k(0));
+            }
+            let args: Vec<_> = out.iter().map(|&v| v.into()).collect();
+            self.b.ins().jump(done, &args);
+            self.b.switch_to_block(slow);
+            self.b.set_cold_block(slow);
+        }
+        let mut out = vec![base; reads];
+        let mut flags: Option<Value> = None;
+        let order: Vec<usize> = if down { (0..count).rev().collect() } else { (0..count).collect() };
+        for i in order {
+            let a = self.addk(base, i as u32 * size);
+            if write {
+                let f = self.wr_slow(size, a, values[i], down && self.opts.exact);
+                flags = Some(match flags {
+                    Some(p) => self.b.ins().bor(p, f),
+                    None => f,
+                });
+            } else {
+                out[i] = self.rd_slow(size, a);
+            }
+        }
+        if self.opts.direct {
+            let args: Vec<_> = if write { vec![flags.unwrap().into()] } else { out.iter().map(|&v| v.into()).collect() };
+            self.b.ins().jump(done, &args);
+            self.b.switch_to_block(done);
+            let params = self.b.block_params(done).to_vec();
+            if write {
+                flags = Some(params[0]);
+            } else {
+                out = params;
+            }
+        }
+        if let Some(f) = flags {
+            self.write_flag = Some(match self.write_flag {
+                Some(p) => self.b.ins().bor(p, f),
+                None => f,
+            });
+        }
+        out
     }
 
     fn group5(&mut self, op: u16, mode: u16, reg: u16, rx: usize) -> bool {

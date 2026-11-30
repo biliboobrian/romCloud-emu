@@ -35,7 +35,7 @@ impl Blocks {
         if let Some(d) = &d {
             let _ = std::fs::create_dir_all(d);
         }
-        Ok(Blocks { jit: Jit::new(d.as_deref(), hash)?, table: vec![(0, None); TABLE], volatile: Vec::new(), run: 0 })
+        Ok(Blocks { jit: Jit::with_opt(d.as_deref(), hash, "none")?, table: vec![(0, None); TABLE], volatile: Vec::new(), run: 0 })
     }
     #[inline]
     fn slot(key: u32) -> usize {
