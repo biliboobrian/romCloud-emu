@@ -60,6 +60,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         VulkanDrivers.applyEnv(this)
+        Native.setBiosDir(GameLibrary.biosDir(this).absolutePath)
         val library = GameLibrary(this)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF9BBC0F), secondary = Color(0xFFB0305C))) {
@@ -124,11 +125,22 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
         }
     }
 
+    val biosPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            val names = withContext(Dispatchers.IO) { uris.mapNotNull { runCatching { library.addBios(it) }.getOrNull() } }
+            message = if (names.isEmpty()) "Aucun fichier copié." else "Fichiers BIOS ajoutés : " + names.joinToString(", ")
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("RomCloud Emu") },
-                actions = { IconButton(onClick = { drivers = true }) { Icon(Icons.Default.Memory, "Pilote Vulkan") } },
+                actions = {
+                    TextButton(onClick = { biosPicker.launch(arrayOf("*/*")) }) { Text("BIOS") }
+                    IconButton(onClick = { drivers = true }) { Icon(Icons.Default.Memory, "Pilote Vulkan") }
+                },
             )
         },
         floatingActionButton = {

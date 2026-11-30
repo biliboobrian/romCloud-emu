@@ -10,6 +10,13 @@ pub fn root() -> PathBuf {
     base.join("RomCloud Emu")
 }
 
+/// Fichiers BIOS de l'utilisateur.
+pub fn bios_dir() -> PathBuf {
+    let d = root().join("bios");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 #[derive(Default)]
 pub struct Settings {
     values: BTreeMap<String, String>,

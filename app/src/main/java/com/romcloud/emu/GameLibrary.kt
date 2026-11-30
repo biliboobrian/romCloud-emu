@@ -99,6 +99,14 @@ class GameLibrary(private val context: Context) {
         return g
     }
 
+    /** Copie un fichier BIOS choisi par l'utilisateur, sous son nom en minuscules ; rend ce nom. */
+    fun addBios(uri: Uri): String? {
+        val name = (displayName(uri) ?: return null).lowercase().replace('/', '_')
+        val out = File(biosDir(context), name)
+        context.contentResolver.openInputStream(uri)?.use { input -> out.outputStream().use { input.copyTo(it) } } ?: return null
+        return name
+    }
+
     fun delete(game: Game) {
         game.dir.deleteRecursively()
     }
@@ -107,4 +115,9 @@ class GameLibrary(private val context: Context) {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
             if (c.moveToFirst()) c.getString(0) else null
         } ?: uri.lastPathSegment?.substringAfterLast('/')
+
+    companion object {
+        /** Fichiers BIOS de l'utilisateur. */
+        fun biosDir(context: Context) = File(context.filesDir, "bios").apply { mkdirs() }
+    }
 }

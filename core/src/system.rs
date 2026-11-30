@@ -56,6 +56,11 @@ pub trait Machine {
 /// Identifiants des systèmes recompilés (ceux de l'application).
 pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds"];
 
+/// Dossier des BIOS de l'utilisateur, à donner avant `open` (systèmes qui en ont besoin).
+pub fn set_bios_dir(dir: &Path) {
+    crate::nds::set_bios_dir(Some(dir));
+}
+
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
 pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
     match system {

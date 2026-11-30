@@ -8,6 +8,9 @@ object Native {
         System.loadLibrary("romcloud_emu")
     }
 
+    /** Dossier des fichiers BIOS de l'utilisateur, à donner avant [open]. */
+    @JvmStatic external fun setBiosDir(dir: String)
+
     /** Machine du système [system] pour le jeu [rom] ; [dir] : dossier du jeu. 0 en cas d'erreur ([lastError]). */
     @JvmStatic external fun open(system: String, rom: String, dir: String, recompile: Boolean): Long
     @JvmStatic external fun lastError(): String

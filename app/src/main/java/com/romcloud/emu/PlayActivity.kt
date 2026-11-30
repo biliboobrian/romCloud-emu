@@ -37,6 +37,9 @@ class PlayActivity : Activity() {
     private var handle = 0L
     private var thread: EmuThread? = null
     @Volatile private var padMask = 0
+    /** Stylet (écran tactile) : bits à envoyer, et doigt qui le tient. */
+    @Volatile private var penMask = 0
+    private var penId = -1
     @Volatile private var paused = false
     /** Touche attendue pour le bouton (réglage de la manette). */
     private var capture: ((Int) -> Unit)? = null
@@ -53,6 +56,7 @@ class PlayActivity : Activity() {
         system = s
         controllers = Controllers(this, system)
         VulkanDrivers.applyEnv(this)
+        Native.setBiosDir(GameLibrary.biosDir(this).absolutePath)
         handle = Native.open(system.id, game.rom.absolutePath, game.dir.absolutePath, true)
         if (handle == 0L) {
             Toast.makeText(this, "Lancement impossible : ${Native.lastError()}", Toast.LENGTH_LONG).show()
@@ -81,6 +85,14 @@ class PlayActivity : Activity() {
             root.addView(screen, FrameLayout.LayoutParams(-1, -1))
         }
         root.addView(pad, FrameLayout.LayoutParams(-1, -1))
+        if (system.touch) {
+            pad.pen = ::onPen
+            // Manette virtuelle masquée : les gestes arrivent à l'image.
+            screen.setOnTouchListener { _, e ->
+                onPen(e)
+                true
+            }
+        }
         setContentView(root)
         hideSystemBars()
         matchRefreshRate(Native.fpsMilli(handle) / 1000f)
@@ -180,13 +192,37 @@ class PlayActivity : Activity() {
     override fun onGenericMotionEvent(event: MotionEvent): Boolean =
         (!paused && controllers.onMotion(event)) || super.onGenericMotionEvent(event)
 
-    private fun buttons(): Int = if (paused) 0 else padMask or controllers.keyMask or controllers.axisMask
+    /**
+     * Écran tactile : un doigt posé sur la moitié basse de l'image, hors des boutons, est le stylet
+     * jusqu'à ce qu'il se lève. Rend ce doigt, ou -1.
+     */
+    private fun onPen(e: MotionEvent): Int {
+        val r = screen.gameRect
+        val top = r.top + r.height() / 2
+        val i = e.actionIndex
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val (x, y) = e.getX(i) to e.getY(i)
+                val free = pad.visibility != View.VISIBLE || pad.hit(x, y) == 0
+                if (penId == -1 && free && x >= r.left && x < r.right && y >= top && y < r.bottom) penId = e.getPointerId(i)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> penId = -1
+            MotionEvent.ACTION_POINTER_UP -> if (e.getPointerId(i) == penId) penId = -1
+        }
+        val p = if (penId == -1) -1 else e.findPointerIndex(penId)
+        penMask = if (p < 0) 0 else Systems.touchMask((e.getX(p) - r.left) / r.width(), (e.getY(p) - top) / (r.height() / 2))
+        return penId
+    }
+
+    private fun buttons(): Int = if (paused) 0 else penMask or padMask or controllers.keyMask or controllers.axisMask
 
     // --- Menu ---
 
     private fun showMenu() {
         paused = true
         pad.release()
+        penMask = 0
+        penId = -1
         controllers.releaseAll()
         val padShown = pad.visibility == View.VISIBLE
         val choices = filterChoices()
@@ -525,6 +561,8 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
             postInvalidate()
         }
     private val dst = RectF()
+    /** Rectangle de l'image dans la vue. */
+    val gameRect: RectF get() = dst
     var onLayoutGame: ((Float) -> Unit)? = null
 
     /** Nouvelle image (thread de l'émulation), à montrer à `at` (System.nanoTime) ; attend une place libre. */

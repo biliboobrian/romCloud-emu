@@ -41,6 +41,7 @@ const AUDIO_LATENCY: f64 = 0.06;
 const ID_OPEN: usize = 100;
 const ID_CLOSE: usize = 101;
 const ID_QUIT: usize = 102;
+const ID_BIOS: usize = 103;
 const ID_RECENT: usize = 110; // 110..120
 const ID_PAUSE: usize = 200;
 const ID_RESET: usize = 201;
@@ -93,6 +94,8 @@ struct View {
 
 thread_local! {
     static EVENTS: RefCell<VecDeque<Event>> = const { RefCell::new(VecDeque::new()) };
+    /// Bouton gauche de la souris enfoncé dans la fenêtre (écran tactile).
+    static PEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static VIEW: RefCell<View> = RefCell::new(View::default());
 }
 
@@ -218,6 +221,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KILLFOCUS => {
             push(Event::FocusLost);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            PEN.set(true);
+            SetCapture(hwnd);
+            0
+        }
+        WM_LBUTTONUP => {
+            PEN.set(false);
+            ReleaseCapture();
             0
         }
         WM_SIZE => {
@@ -357,6 +370,7 @@ impl App {
             }
             sub(file, r, "Jeux &récents");
         }
+        add(file, ID_BIOS, "Ajouter des fichiers &BIOS…", 0);
         add(file, ID_CLOSE, "&Fermer le jeu", gray(has_game));
         sep(file);
         add(file, ID_QUIT, "&Quitter\tAlt+F4", 0);
@@ -589,11 +603,28 @@ impl App {
 
     fn buttons(&self) -> u32 {
         let Some(g) = &self.game else { return 0 };
-        self.keys
+        let keys = self.keys
             .iter()
             .filter(|(c, _)| self.input.held(*c))
             .filter_map(|(_, b)| g.sys.button(b))
-            .fold(0, |m, b| m | b.bit)
+            .fold(0, |m, b| m | b.bit);
+        keys | if g.sys.touch { self.pen(g.sys.aspect) } else { 0 }
+    }
+
+    /// Stylet : souris au-dessus de la moitié basse de l'image, bouton gauche enfoncé.
+    fn pen(&self, aspect: f32) -> u32 {
+        if !PEN.get() {
+            return 0;
+        }
+        let (mut p, mut rc) = (POINT { x: 0, y: 0 }, RECT { left: 0, top: 0, right: 0, bottom: 0 });
+        unsafe {
+            GetCursorPos(&mut p);
+            ScreenToClient(self.hwnd, &mut p);
+            GetClientRect(self.hwnd, &mut rc);
+        }
+        let (x, y, w, h) = image_rect(rc.right, rc.bottom, aspect);
+        let (fx, fy) = ((p.x - x) as f32 / w.max(1) as f32, (p.y - y) as f32 / h.max(1) as f32 * 2.0 - 1.0);
+        if (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy) { systems::touch_mask(fx, fy) } else { 0 }
     }
 
     /// Une image si c'est l'heure ; sinon attend (en restant à l'écoute des messages).
@@ -811,6 +842,30 @@ impl App {
         Some(String::from_utf16_lossy(&file[..n]))
     }
 
+    /// Fichiers BIOS choisis (plusieurs à la fois).
+    fn choose_bios(&self) -> Vec<String> {
+        let mut file = vec![0u16; 16384];
+        let filter: Vec<u16> = "Tous les fichiers\0*.*\0\0".encode_utf16().collect();
+        let title = wide("Ajouter des fichiers BIOS");
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = file.as_mut_ptr();
+        ofn.nMaxFile = file.len() as u32;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+        ofn.lpstrTitle = title.as_ptr();
+        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+            return Vec::new();
+        }
+        // Un fichier : son chemin ; plusieurs : le dossier, puis chaque nom.
+        let parts: Vec<String> = file.split(|&c| c == 0).take_while(|p| !p.is_empty()).map(String::from_utf16_lossy).collect();
+        match parts.split_first() {
+            Some((dir, names)) if !names.is_empty() => names.iter().map(|n| format!("{dir}\\{n}")).collect(),
+            _ => parts,
+        }
+    }
+
     fn help(&self) -> String {
         let mut s = String::from(
             "Raccourcis\n  Ctrl+O : ouvrir un jeu\n  Échap : pause / reprendre (quitte aussi le plein écran)\n  F11 ou Alt+Entrée : plein écran\n  Tab (maintenu) : accéléré\n  F5 : redémarrer le jeu\n  F2 : informations sur la traduction\n",
@@ -879,6 +934,7 @@ impl App {
             }
             Event::FocusLost => {
                 self.input.release_all();
+                PEN.set(false);
                 self.fast = false;
             }
             Event::Drop(p) => self.open(&p, None),
@@ -950,6 +1006,21 @@ impl App {
                 unsafe { self.build_menu() };
             }
             ID_QUIT => push(Event::Close),
+            ID_BIOS => {
+                let files = self.choose_bios();
+                let dir = settings::bios_dir();
+                let done: Vec<String> = files
+                    .iter()
+                    .filter_map(|f| {
+                        let n = std::path::Path::new(f).file_name()?.to_string_lossy().to_ascii_lowercase();
+                        std::fs::copy(f, dir.join(&n)).ok().map(|_| n)
+                    })
+                    .collect();
+                if !files.is_empty() {
+                    message(self.hwnd, &format!("Fichiers BIOS copiés dans {} :\n{}", dir.display(), done.join("\n")), done.len() < files.len());
+                }
+                self.deadline = Instant::now();
+            }
             _ if (ID_RECENT..ID_RECENT + 10).contains(&id) => {
                 if let Some(p) = self.settings.recent().get(id - ID_RECENT).cloned() {
                     self.open(&p, None);
@@ -1058,6 +1129,7 @@ fn main() {
         let gwc = WNDCLASSW { lpfnWndProc: Some(gpu_wndproc), hInstance: hinst, lpszClassName: gclass.as_ptr(), ..std::mem::zeroed() };
         RegisterClassW(&gwc);
         let settings = Settings::load();
+        romcloud_emu::system::set_bios_dir(&settings::bios_dir());
         let k = settings.int("taille", 3).clamp(1, 5);
         let mut rc = RECT { left: 0, top: 0, right: 320 * k, bottom: 240 * k };
         AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, 1, 0);

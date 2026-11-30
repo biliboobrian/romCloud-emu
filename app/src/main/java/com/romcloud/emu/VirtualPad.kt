@@ -20,6 +20,9 @@ import kotlin.math.min
  * En portrait, la manette occupe le bas de l'écran (sous l'image du jeu, voir [gameBottom]).
  */
 class VirtualPad(context: Context, private val system: EmuSystem, private val onChange: (Int) -> Unit) : View(context) {
+    /** Doigt du stylet (écran tactile) : ne commande pas de bouton. Reçoit aussi chaque geste. */
+    var pen: ((MotionEvent) -> Int)? = null
+
     private class Zone(val id: String, val label: String, val bit: Int, val rect: RectF, val round: Boolean)
 
     private val zones = mutableListOf<Zone>()
@@ -132,7 +135,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
     }
 
     /** Boutons sous le point (x, y). */
-    private fun hit(x: Float, y: Float): Int {
+    fun hit(x: Float, y: Float): Int {
         var m = 0
         if (system.pad.dpad) {
             val dx = x - dpadCenter.first
@@ -170,6 +173,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         var m = 0
+        val penId = pen?.invoke(event) ?: -1
         val lifting = when (event.actionMasked) {
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> event.actionIndex
             MotionEvent.ACTION_CANCEL -> -2
@@ -177,7 +181,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
         }
         if (lifting != -2) {
             for (i in 0 until event.pointerCount) {
-                if (i != lifting) m = m or hit(event.getX(i), event.getY(i))
+                if (i != lifting && event.getPointerId(i) != penId) m = m or hit(event.getX(i), event.getY(i))
             }
         }
         if (m != mask) {

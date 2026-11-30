@@ -35,6 +35,8 @@ data class EmuSystem(
     val aspect: Float,
     /** Code traduit en natif ; sinon le jeu tourne sur l'interpréteur (recompilateur à venir). */
     val recompiled: Boolean = false,
+    /** Écran tactile : moitié basse de l'image (Nintendo DS). */
+    val touch: Boolean = false,
 ) {
     fun button(id: String) = buttons.firstOrNull { it.id == id }
 }
@@ -317,7 +319,41 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64)
+    /**
+     * Nintendo DS (bits de core/src/nds/mod.rs) : boutons 0-11, stylet 12 (position en 13-20 et 21-28,
+     * voir [touchMask]). Image : écran du haut puis écran tactile.
+     */
+    val NDS = EmuSystem(
+        id = "nds",
+        name = "Nintendo DS",
+        shortName = "NDS",
+        extensions = listOf("nds"),
+        buttons = listOf(
+            PadButton("A", "A", 1 shl 0),
+            PadButton("B", "B", 1 shl 1),
+            PadButton("SELECT", "SELECT", 1 shl 2),
+            PadButton("START", "START", 1 shl 3),
+            PadButton("RIGHT", "→", 1 shl 4),
+            PadButton("LEFT", "←", 1 shl 5),
+            PadButton("UP", "↑", 1 shl 6),
+            PadButton("DOWN", "↓", 1 shl 7),
+            PadButton("R", "R", 1 shl 8),
+            PadButton("L", "L", 1 shl 9),
+            PadButton("X", "X", 1 shl 10),
+            PadButton("Y", "Y", 1 shl 11),
+        ),
+        pad = PadLayout(face = listOf("Y", "B", "X", "A"), center = listOf("SELECT", "START"), shoulders = listOf("L", "R")),
+        defaultKeys = SNES.defaultKeys,
+        aspect = 256f / 384f,
+        recompiled = true,
+        touch = true,
+    )
+
+    /** Bits du stylet posé en ([x], [y]) de l'écran tactile (0 à 1). */
+    fun touchMask(x: Float, y: Float): Int =
+        (1 shl 12) or ((x * 256).toInt().coerceIn(0, 255) shl 13) or ((y * 192).toInt().coerceIn(0, 191) shl 21)
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

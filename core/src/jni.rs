@@ -102,6 +102,13 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_open(env: Env, _: JOb
     })
 }
 
+/// setBiosDir(dossier) : fichiers BIOS de l'utilisateur, à donner avant open.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setBiosDir(env: Env, _: JObject, dir: JObject) {
+    let dir = string(env, dir);
+    guard((), || system::set_bios_dir(Path::new(&dir)));
+}
+
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_lastError(env: Env, _: JObject) -> JObject {
     let e = LAST_ERROR.lock().unwrap().clone();

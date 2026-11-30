@@ -23,6 +23,8 @@ pub struct System {
     pub aspect: f32,
     /// Lissage par plans (sprites et décors séparés) possible.
     pub layers: bool,
+    /// Écran tactile : moitié basse de l'image, commandée à la souris.
+    pub touch: bool,
 }
 
 const fn b(id: &'static str, label: &'static str, bit: u32) -> Button {
@@ -92,8 +94,8 @@ const GB_KEYS: &[(u32, &str)] = keys! {
 };
 
 pub const ALL: &[System] = &[
-    System { id: "gb", name: "Game Boy", short: "GB", extensions: &["gb", "dmg", "sgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false },
-    System { id: "gbc", name: "Game Boy Color", short: "GBC", extensions: &["gbc", "cgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false },
+    System { id: "gb", name: "Game Boy", short: "GB", extensions: &["gb", "dmg", "sgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false, touch: false },
+    System { id: "gbc", name: "Game Boy Color", short: "GBC", extensions: &["gbc", "cgb"], buttons: GB_BUTTONS, keys: GB_KEYS, aspect: 160.0 / 144.0, layers: false, touch: false },
     System {
         id: "snes",
         name: "Super Nintendo",
@@ -121,6 +123,7 @@ pub const ALL: &[System] = &[
         },
         aspect: 4.0 / 3.0,
         layers: true,
+        touch: false,
     },
     System {
         id: "md",
@@ -144,6 +147,7 @@ pub const ALL: &[System] = &[
         },
         aspect: 4.0 / 3.0,
         layers: false,
+        touch: false,
     },
     System {
         id: "sms",
@@ -165,6 +169,7 @@ pub const ALL: &[System] = &[
         },
         aspect: 4.0 / 3.0,
         layers: false,
+        touch: false,
     },
     System {
         id: "nes",
@@ -187,6 +192,7 @@ pub const ALL: &[System] = &[
         },
         aspect: 4.0 / 3.0,
         layers: false,
+        touch: false,
     },
     System {
         id: "n64",
@@ -223,8 +229,44 @@ pub const ALL: &[System] = &[
         },
         aspect: 4.0 / 3.0,
         layers: false,
+        touch: false,
+    },
+    System {
+        id: "nds",
+        name: "Nintendo DS",
+        short: "NDS",
+        extensions: &["nds"],
+        // Bits 0-11 : boutons (core/src/nds/mod.rs) ; 12-28 : stylet (`touch_mask`).
+        buttons: &[
+            b("A", "A", 1 << 0),
+            b("B", "B", 1 << 1),
+            b("SELECT", "Select", 1 << 2),
+            b("START", "Start", 1 << 3),
+            b("RIGHT", "Droite", 1 << 4),
+            b("LEFT", "Gauche", 1 << 5),
+            b("UP", "Haut", 1 << 6),
+            b("DOWN", "Bas", 1 << 7),
+            b("R", "R", 1 << 8),
+            b("L", "L", 1 << 9),
+            b("X", "X", 1 << 10),
+            b("Y", "Y", 1 << 11),
+        ],
+        keys: keys! {
+            PAD_A => "B", PAD_B => "A", PAD_X => "Y", PAD_Y => "X", PAD_LB => "L", PAD_RB => "R",
+            PAD_LT => "L", PAD_RT => "R", PAD_START => "START", PAD_BACK => "SELECT",
+            K_Z => "B", K_X => "A", K_A => "Y", K_S => "X", K_Q => "L", K_W => "R", K_ENTER => "START", K_RSHIFT => "SELECT",
+        },
+        aspect: 256.0 / 384.0,
+        layers: false,
+        touch: true,
     },
 ];
+
+/// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).
+pub fn touch_mask(x: f32, y: f32) -> u32 {
+    let p = |v: f32, n: f32| (v * n).clamp(0.0, n - 1.0) as u32;
+    1 << 12 | p(x, 256.0) << 13 | p(y, 192.0) << 21
+}
 
 
 /// Système reconnu d'après l'extension (minuscules, sans le point).
