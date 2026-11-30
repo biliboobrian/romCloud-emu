@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::path::Path;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::types::{I16, I32, I64};
 use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, UserFuncName, Value};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -25,14 +25,14 @@ pub struct State {
     /// Cycles écoulés dans le bloc, notés avant les accès lents.
     pub cycles: u32,
     pub halted: u32,
-    helpers: [usize; 4],
+    helpers: [usize; 8],
     read_map: usize,
     write_map: usize,
 }
 
 impl Default for State {
     fn default() -> State {
-        State { r: [0; REGS], pc: 0, cycles: 0, halted: 0, helpers: [0; 4], read_map: 0, write_map: 0 }
+        State { r: [0; REGS], pc: 0, cycles: 0, halted: 0, helpers: [0; 8], read_map: 0, write_map: 0 }
     }
 }
 
@@ -75,6 +75,12 @@ pub trait Sem {
     /// Octet (ou petit mot) à une adresse du processeur.
     fn read8(&mut self, a: Self::V) -> Self::V;
     fn write8(&mut self, a: Self::V, v: Self::V);
+    /// Mot de `n` octets (1, 2 ou 4), poids fort d'abord.
+    fn read_be(&mut self, a: Self::V, n: u32) -> Self::V;
+    fn write_be(&mut self, a: Self::V, v: Self::V, n: u32);
+    /// Port d'entrée-sortie (adresse au-delà de l'espace mémoire) : toujours par le bus.
+    fn port_in(&mut self, a: Self::V) -> Self::V;
+    fn port_out(&mut self, a: Self::V, v: Self::V);
     fn cycles(&mut self, n: u32);
     fn cycles_v(&mut self, n: Self::V);
     /// Fonction concrète du processeur (`Isa::call`), pour les opérations longues ; peut tout modifier.
@@ -163,6 +169,15 @@ pub trait Isa: 'static {
 pub trait Host: Clone {
     fn read(&mut self, a: u32) -> u8;
     fn write(&mut self, a: u32, v: u8);
+    /// Mots de 16 et 32 bits, poids fort d'abord (registres à accès large).
+    fn read_wide(&mut self, a: u32, n: u32) -> u32 {
+        (0..n).fold(0, |v, i| v << 8 | self.read(a.wrapping_add(i)) as u32)
+    }
+    fn write_wide(&mut self, a: u32, v: u32, n: u32) {
+        for i in 0..n {
+            self.write(a.wrapping_add(i), (v >> (8 * (n - 1 - i))) as u8);
+        }
+    }
     fn span(&self, pc: u32) -> Span;
     fn code8(&self, a: u32) -> u8;
     fn mark_code(&mut self, from: u32, to: u32);
@@ -178,6 +193,8 @@ pub struct Interp<'a, I, H> {
     pub st: &'a mut State,
     pub bus: &'a mut H,
     pub cyc: u32,
+    /// Cycles du bloc avant cette instruction (essais).
+    base: u32,
     /// Saut pris : l'instruction est finie.
     pub next: Option<u32>,
     isa: PhantomData<I>,
@@ -185,12 +202,16 @@ pub struct Interp<'a, I, H> {
 
 impl<'a, I: Isa, H: Host> Interp<'a, I, H> {
     pub fn new(st: &'a mut State, bus: &'a mut H) -> Self {
-        Interp { st, bus, cyc: 0, next: None, isa: PhantomData }
+        Interp { st, bus, cyc: 0, base: 0, next: None, isa: PhantomData }
     }
     /// Une instruction ; rend ses cycles.
     pub fn step(st: &'a mut State, bus: &'a mut H) -> u32 {
+        Self::step_at(st, bus, 0)
+    }
+    fn step_at(st: &'a mut State, bus: &'a mut H, base: u32) -> u32 {
         let pc = st.pc;
         let mut m = Interp::<I, H>::new(st, bus);
+        m.base = base;
         let (next, _) = I::step(&mut m, pc);
         let (n, c) = (m.next.unwrap_or(next), m.cyc);
         m.st.pc = n;
@@ -266,6 +287,7 @@ impl<I: Isa, H: Host> Sem for Interp<'_, I, H> {
     }
     fn read8(&mut self, a: u32) -> u32 {
         if self.live() {
+            self.bus.set_block_cycles(self.base + self.cyc);
             self.bus.read(a) as u32
         } else {
             0
@@ -273,8 +295,28 @@ impl<I: Isa, H: Host> Sem for Interp<'_, I, H> {
     }
     fn write8(&mut self, a: u32, v: u32) {
         if self.live() {
+            self.bus.set_block_cycles(self.base + self.cyc);
             self.bus.write(a, v as u8);
         }
+    }
+    fn read_be(&mut self, a: u32, n: u32) -> u32 {
+        if !self.live() {
+            return 0;
+        }
+        self.bus.set_block_cycles(self.base + self.cyc);
+        self.bus.read_wide(a, n)
+    }
+    fn write_be(&mut self, a: u32, v: u32, n: u32) {
+        if self.live() {
+            self.bus.set_block_cycles(self.base + self.cyc);
+            self.bus.write_wide(a, v, n);
+        }
+    }
+    fn port_in(&mut self, a: u32) -> u32 {
+        self.read8(a)
+    }
+    fn port_out(&mut self, a: u32, v: u32) {
+        self.write8(a, v)
     }
     fn cycles(&mut self, n: u32) {
         if self.live() {
@@ -563,6 +605,93 @@ impl Sem for Trans<'_, '_> {
             None => f,
         });
     }
+    fn read_be(&mut self, a: Value, n: u32) -> Value {
+        let (p, o) = self.page(self.rmap, a);
+        let [fast, slow, done] = std::array::from_fn(|_| self.b.create_block());
+        self.b.append_block_param(done, I32);
+        // Dans la page entièrement, sinon par le bus.
+        let last = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, o, (1i64 << self.page_bits) - n as i64);
+        let z = self.b.ins().iconst(I64, 0);
+        let ok = self.b.ins().select(last, p, z);
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.seal_block(fast);
+        self.b.seal_block(slow);
+        self.b.switch_to_block(fast);
+        let at = self.b.ins().iadd(p, o);
+        let fl = MemFlagsData::new().with_notrap();
+        let v = match n {
+            1 => self.b.ins().uload8(I32, fl, at, 0),
+            2 => {
+                let v = self.b.ins().load(I16, fl, at, 0);
+                let v = self.b.ins().bswap(v);
+                self.b.ins().uextend(I32, v)
+            }
+            _ => {
+                let v = self.b.ins().load(I32, fl, at, 0);
+                self.b.ins().bswap(v)
+            }
+        };
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        let nk = self.k(n);
+        let v = self.helper(3, a, nk);
+        self.b.ins().jump(done, &[v.into()]);
+        self.b.seal_block(done);
+        self.b.switch_to_block(done);
+        self.b.block_params(done)[0]
+    }
+    fn write_be(&mut self, a: Value, v: Value, n: u32) {
+        let (p, o) = self.page(self.wmap, a);
+        let [fast, slow, done] = std::array::from_fn(|_| self.b.create_block());
+        self.b.append_block_param(done, I32);
+        let last = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThanOrEqual, o, (1i64 << self.page_bits) - n as i64);
+        let z = self.b.ins().iconst(I64, 0);
+        let ok = self.b.ins().select(last, p, z);
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.seal_block(fast);
+        self.b.seal_block(slow);
+        self.b.switch_to_block(fast);
+        let at = self.b.ins().iadd(p, o);
+        let fl = MemFlagsData::new().with_notrap();
+        match n {
+            1 => {
+                self.b.ins().istore8(fl, v, at, 0);
+            }
+            2 => {
+                let t = self.b.ins().ireduce(I16, v);
+                let t = self.b.ins().bswap(t);
+                self.b.ins().store(fl, t, at, 0);
+            }
+            _ => {
+                let t = self.b.ins().bswap(v);
+                self.b.ins().store(fl, t, at, 0);
+            }
+        }
+        let zero = self.k(0);
+        self.b.ins().jump(done, &[zero.into()]);
+        self.b.switch_to_block(slow);
+        self.b.set_cold_block(slow);
+        let f = self.helper(if n == 1 { 4 } else if n == 2 { 5 } else { 6 }, a, v);
+        self.b.ins().jump(done, &[f.into()]);
+        self.b.seal_block(done);
+        self.b.switch_to_block(done);
+        let f = self.b.block_params(done)[0];
+        self.sync = Some(match self.sync {
+            Some(p) => self.b.ins().bor(p, f),
+            None => f,
+        });
+    }
+    fn port_in(&mut self, a: Value) -> Value {
+        self.helper(0, a, a)
+    }
+    fn port_out(&mut self, a: Value, v: Value) {
+        let f = self.helper(1, a, v);
+        self.sync = Some(match self.sync {
+            Some(p) => self.b.ins().bor(p, f),
+            None => f,
+        });
+    }
     fn cycles(&mut self, n: u32) {
         let c = self.b.use_var(self.cyc);
         let c = self.b.ins().iadd_imm_u(c, n as i64);
@@ -647,7 +776,7 @@ impl<I: Isa, H: Host> SemCore<I, H> {
         let mut c = Box::new(SemCore { st: State::default(), bus, blocks: Blocks::new(dir, name, hash)?, check: Check::default(), read_map: vec![0; pages], write_map: vec![0; pages], suspended: Vec::new(), name: name.into(), isa: PhantomData });
         c.st.read_map = c.read_map.as_ptr() as usize;
         c.st.write_map = c.write_map.as_ptr() as usize;
-        c.st.helpers = [h_read::<I, H> as *const () as usize, h_write::<I, H> as *const () as usize, h_call::<I> as *const () as usize, 0];
+        c.st.helpers = [h_read::<I, H> as *const () as usize, h_write::<I, H> as *const () as usize, h_call::<I> as *const () as usize, h_read_wide::<I, H> as *const () as usize, h_write_wide::<I, H, 1> as *const () as usize, h_write_wide::<I, H, 2> as *const () as usize, h_write_wide::<I, H, 4> as *const () as usize, 0];
         Ok(c)
     }
     pub fn bus(&mut self) -> &mut H {
@@ -744,8 +873,7 @@ impl<I: Isa, H: Host> SemCore<I, H> {
         let mut done = 0;
         let mut n = 0;
         while done < cycles && st.halted == 0 && n < 200 {
-            other.set_block_cycles(done);
-            done += Interp::<I, H>::step(&mut st, &mut other);
+            done += Interp::<I, H>::step_at(&mut st, &mut other, done);
             n += 1;
         }
         self.check.blocks += 1;
@@ -769,6 +897,19 @@ extern "C" fn h_write<I: Isa, H: Host>(c: *mut SemCore<I, H>, a: u32, v: u32) ->
     let (st, bus) = unsafe { (&mut (*c).st, &mut *(*c).bus) };
     bus.set_block_cycles(st.cycles);
     bus.write(a, v as u8);
+    *bus.sync_flag() as u32
+}
+extern "C" fn h_read_wide<I: Isa, H: Host>(c: *mut SemCore<I, H>, a: u32, n: u32) -> u32 {
+    // SAFETY : voir `h_read`.
+    let (st, bus) = unsafe { (&mut (*c).st, &mut *(*c).bus) };
+    bus.set_block_cycles(st.cycles);
+    bus.read_wide(a, n)
+}
+extern "C" fn h_write_wide<I: Isa, H: Host, const N: u32>(c: *mut SemCore<I, H>, a: u32, v: u32) -> u32 {
+    // SAFETY : voir `h_read`.
+    let (st, bus) = unsafe { (&mut (*c).st, &mut *(*c).bus) };
+    bus.set_block_cycles(st.cycles);
+    bus.write_wide(a, v, N);
     *bus.sync_flag() as u32
 }
 extern "C" fn h_call<I: Isa>(st: *mut State, f: u32, a: u32, b: u32) -> u32 {

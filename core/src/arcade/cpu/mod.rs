@@ -8,6 +8,8 @@ pub mod m6502;
 pub mod m6809;
 pub mod m68000;
 pub mod sem;
+pub mod sh2;
+pub mod v30;
 pub mod z80;
 
 /// D'où vient le code à une adresse.
@@ -89,6 +91,8 @@ pub fn translators_hash() -> u64 {
             include_str!("sem.rs"),
             include_str!("m6502.rs"),
             include_str!("m6809.rs"),
+            include_str!("v30.rs"),
+            include_str!("sh2.rs"),
         )
         .as_bytes(),
     )
