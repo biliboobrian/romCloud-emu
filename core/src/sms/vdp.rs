@@ -133,15 +133,24 @@ impl Vdp {
             let mut prio = [false; W];
             let base = (self.regs[2] as usize & 0x0E) << 10;
             let hs = if self.regs[0] & 0x40 != 0 && y < 16 { 0 } else { self.regs[8] as usize };
+            let (mut at, mut t, mut planes) = (usize::MAX, 0u16, 0u32);
             for (x, px) in line.iter_mut().enumerate() {
                 let vs = if self.regs[0] & 0x80 != 0 && x >= 192 { 0 } else { self.vscroll as usize };
-                let sy = (y + vs) % 224;
                 let sx = (x + 256 - hs) & 255;
-                let e = base + (sy >> 3) * 64 + (sx >> 3) * 2;
-                let t = u16::from_le_bytes([self.vram[e & 0x3FFF], self.vram[(e + 1) & 0x3FFF]]);
-                let row = if t & 0x400 != 0 { 7 - (sy & 7) } else { sy & 7 };
+                if x & 7 == 0 || sx & 7 == 0 || at == usize::MAX {
+                    let sy = (y + vs) % 224;
+                    let e = base + (sy >> 3) * 64 + (sx >> 3) * 2;
+                    if e != at {
+                        at = e;
+                        t = u16::from_le_bytes([self.vram[e & 0x3FFF], self.vram[(e + 1) & 0x3FFF]]);
+                    }
+                    let row = if t & 0x400 != 0 { 7 - (sy & 7) } else { sy & 7 };
+                    let a = (t as usize & 0x1FF) * 32 + row * 4;
+                    planes = u32::from_le_bytes([self.vram[a], self.vram[a + 1], self.vram[a + 2], self.vram[a + 3]]);
+                }
                 let bit = if t & 0x200 != 0 { sx & 7 } else { 7 - (sx & 7) };
-                let c = self.pixel((t as usize & 0x1FF) * 32 + row * 4, bit);
+                let p = planes >> bit;
+                let c = (p & 1 | p >> 7 & 2 | p >> 14 & 4 | p >> 21 & 8) as u8;
                 prio[x] = t & 0x1000 != 0 && c != 0;
                 *px = c + if t & 0x800 != 0 { 16 } else { 0 };
             }
@@ -150,8 +159,9 @@ impl Vdp {
                 line[..8].fill(border);
             }
         }
-        for (x, &c) in line.iter().enumerate() {
-            self.frame[y * W + x] = self.color(c as usize);
+        let colors: [u32; 32] = std::array::from_fn(|i| self.color(i));
+        for (d, &c) in self.frame[y * W..][..W].iter_mut().zip(&line) {
+            *d = colors[c as usize];
         }
     }
 

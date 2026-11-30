@@ -134,6 +134,8 @@ pub struct MasterSystem {
     jit: Jit,
     /// Clés des blocs à oublier quand `dirty` est posé.
     volatile: Vec<u32>,
+    /// Table rapide (clé, bloc) indexée par l'adresse : blocs de ROM seulement (jamais oubliés).
+    fast: Vec<(u32, usize)>,
     budget: i32,
     pause: bool,
     dir: Option<PathBuf>,
@@ -177,6 +179,7 @@ impl MasterSystem {
             bus,
             jit,
             volatile: Vec::new(),
+            fast: vec![(u32::MAX, 0); 0x10000],
             budget: 0,
             pause: false,
             dir: dir.map(Path::to_path_buf),
@@ -228,7 +231,14 @@ impl MasterSystem {
         let pc = self.z80.pc;
         let (end, bank) = self.page(pc);
         if let Some(b) = bank {
-            if let Some(f) = self.jit.get(b << 16 | pc as u32) {
+            let key = b << 16 | pc as u32;
+            let e = &mut self.fast[pc as usize];
+            if e.0 == key {
+                // SAFETY : adresse d'un bloc de ROM, rangée ci-dessous.
+                return unsafe { std::mem::transmute::<usize, BlockFn>(e.1) };
+            }
+            if let Some(f) = self.jit.get(key) {
+                *e = (key, f as usize);
                 return f;
             }
         }

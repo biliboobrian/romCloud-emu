@@ -104,6 +104,9 @@ pub struct Apu {
     acc: f64,
     n: f64,
     hp: f64,
+    /// Niveaux des voies à la dernière mesure, et sortie correspondante.
+    levels: (u8, u8, u8, u8),
+    level: f64,
     pub out: Vec<i16>,
 }
 
@@ -133,6 +136,8 @@ impl Apu {
             acc: 0.0,
             n: 0.0,
             hp: 0.0,
+            levels: (0, 0, 0, 0),
+            level: 0.0,
             out: Vec::new(),
         }
     }
@@ -330,19 +335,23 @@ impl Apu {
     }
 
     fn mix(&mut self) {
-        let sq = self.v[0].square(true) as f64 + self.v[1].square(false) as f64;
         let s = self.v[2].step;
-        let tri = if s < 16 { 15 - s } else { s - 16 } as f64;
-        let noise = if self.v[3].length == 0 || self.lfsr & 1 != 0 { 0 } else { self.v[3].volume() } as f64;
-        let mut o = 0.0;
-        if sq > 0.0 {
-            o += 95.88 / (8128.0 / sq + 100.0);
+        let tri = if s < 16 { 15 - s } else { s - 16 };
+        let noise = if self.v[3].length == 0 || self.lfsr & 1 != 0 { 0 } else { self.v[3].volume() };
+        let levels = (self.v[0].square(true) + self.v[1].square(false), tri, noise, self.dmc_out);
+        if levels != self.levels {
+            self.levels = levels;
+            let mut o = 0.0;
+            if levels.0 > 0 {
+                o += 95.88 / (8128.0 / levels.0 as f64 + 100.0);
+            }
+            let tnd = tri as f64 / 8227.0 + noise as f64 / 12241.0 + self.dmc_out as f64 / 22638.0;
+            if tnd > 0.0 {
+                o += 159.79 / (1.0 / tnd + 100.0);
+            }
+            self.level = o;
         }
-        let tnd = tri / 8227.0 + noise / 12241.0 + self.dmc_out as f64 / 22638.0;
-        if tnd > 0.0 {
-            o += 159.79 / (1.0 / tnd + 100.0);
-        }
-        self.acc += o;
+        self.acc += self.level;
         self.n += 1.0;
         self.frac += 44_100.0 / super::CLOCK;
         if self.frac >= 1.0 {

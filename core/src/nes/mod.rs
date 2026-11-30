@@ -295,6 +295,8 @@ pub struct Nes {
     bus: Bus,
     jit: Jit,
     volatile: Vec<u32>,
+    /// Table rapide (clé, bloc) indexée par l'adresse : blocs de ROM seulement (jamais oubliés).
+    fast: Vec<(u32, usize)>,
     dir: Option<PathBuf>,
     blocks_run: u64,
     verify: bool,
@@ -368,7 +370,7 @@ impl Nes {
             bus.regs = [0, 2, 4, 5, 6, 7, 0, 1];
             bus.mmc3_map();
         }
-        let mut m = Box::new(Nes { cpu: Cpu { s: 0xFD, p: cpu::IF, ..Default::default() }, bus, jit, volatile: Vec::new(), dir: dir.map(Path::to_path_buf), blocks_run: 0, verify: false, mismatches: 0, log: Vec::new() });
+        let mut m = Box::new(Nes { cpu: Cpu { s: 0xFD, p: cpu::IF, ..Default::default() }, bus, jit, volatile: Vec::new(), fast: vec![(u32::MAX, 0); 0x8000], dir: dir.map(Path::to_path_buf), blocks_run: 0, verify: false, mismatches: 0, log: Vec::new() });
         m.cpu.helpers = [h_read as *const () as usize, h_write as *const () as usize];
         m.cpu.pc = u16::from_le_bytes([m.bus.peek(0xFFFC), m.bus.peek(0xFFFD)]);
         if let Some(d) = m.save_path().and_then(|p| std::fs::read(p).ok()) {
@@ -384,8 +386,17 @@ impl Nes {
     fn block(&mut self, max: usize) -> BlockFn {
         let pc = self.cpu.pc;
         let bank = (pc >= 0x8000).then(|| self.bus.pages[(pc >> 13) as usize & 3] as u32);
-        if let Some(f) = bank.and_then(|b| self.jit.get(b << 16 | pc as u32)) {
-            return f;
+        if let Some(b) = bank {
+            let key = b << 16 | pc as u32;
+            let e = &mut self.fast[(pc & 0x7FFF) as usize];
+            if e.0 == key {
+                // SAFETY : adresse d'un bloc de ROM, rangée ci-dessous.
+                return unsafe { std::mem::transmute::<usize, BlockFn>(e.1) };
+            }
+            if let Some(f) = self.jit.get(key) {
+                *e = (key, f as usize);
+                return f;
+            }
         }
         if let Some(f) = self.jit.get(VOLATILE | pc as u32) {
             return f;
