@@ -54,7 +54,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "psx"];
 
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
 pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
@@ -66,5 +66,13 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
+    }
+}
+
+/// Comme `open`, d'après le chemin du jeu : systèmes dont les jeux sont lus au fur et à mesure (disques).
+pub fn open_path(system: &str, path: &Path, dir: Option<&Path>) -> Result<Box<dyn Machine>, String> {
+    match system {
+        "psx" => Ok(crate::psx::Psx::open(path, None, dir)?),
+        _ => open(system, std::fs::read(path).map_err(|e| e.to_string())?, dir, true),
     }
 }

@@ -40,6 +40,8 @@ pub const ENTRY: usize = 7;
 pub struct Variant {
     pub ld_reg: u8,
     pub slot: bool,
+    /// Cache isolé : toute écriture passe par le runtime.
+    pub iso: bool,
 }
 
 pub struct Built {
@@ -123,6 +125,7 @@ struct Emitter<'a, 'c> {
     t: Timing,
     cop2_ok: bool,
     peeks: Vec<(u32, u32)>,
+    iso: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -164,7 +167,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         cmd: mk(&mut b, cc, &[I64], None),
         tail: mk(&mut b, CallConv::Tail, &[I64], None),
     };
-    let mut e = Emitter { b, code, ctx, sigs, rc: [None; 34], known: [None; 32], old: None, pend: None, t: Timing::default(), cop2_ok: false, peeks: Vec::new() };
+    let mut e = Emitter { b, code, ctx, sigs, rc: [None; 34], known: [None; 32], old: None, pend: None, t: Timing::default(), cop2_ok: false, peeks: Vec::new(), iso: var.iso };
     e.known[0] = Some(0);
     let fl = MemFlagsData::trusted();
     if var.ld_reg != 0 {
@@ -601,8 +604,8 @@ impl Emitter<'_, '_> {
         let keep = if kind >= 3 { !3u32 } else { !0 };
         let slow = self.cold();
         let done = self.b.create_block();
-        let is_ram = ka.is_some_and(|a| a & align == 0 && a & 0x5F80_0000 == 0);
-        let is_io = !is_ram && ka.is_some_and(|a| a & align != 0 || a & 0x7FFF_FC00 != 0x1F80_0000);
+        let is_ram = !self.iso && ka.is_some_and(|a| a & align == 0 && a & 0x5F80_0000 == 0);
+        let is_io = self.iso || (!is_ram && ka.is_some_and(|a| a & align != 0 || a & 0x7FFF_FC00 != 0x1F80_0000));
         if is_io {
             self.b.ins().jump(slow, &[]);
         } else {
