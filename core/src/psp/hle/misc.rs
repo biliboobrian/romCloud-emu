@@ -286,13 +286,16 @@ fn d_set_fb(p: &mut Psp) {
     }
     if sync == 0 {
         // Immédiat : mêmes format et largeur seulement.
-        if fmt != p.k.display.fmt || stride != p.k.display.stride {
+        if p.k.display.set && (fmt != p.k.display.fmt || stride != p.k.display.stride) {
             return p.ret(0x8000_0107);
         }
         if p.k.display.addr != addr {
             p.k.display.flips += 1;
         }
         p.k.display.addr = addr;
+        p.k.display.stride = stride;
+        p.k.display.fmt = fmt;
+        p.k.display.set = true;
         p.k.display.next = None;
     } else {
         p.k.display.next = Some((addr, stride, fmt));
@@ -1162,7 +1165,7 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceCtrlSetSamplingCycle", |p| {
         let c = p.a(0);
         if c > 0 && c < 5555 || c > 20000 {
-            return p.ret(0x8000_0104);
+            return p.ret(0x8000_01FE);
         }
         let old = p.k.ctrl.cycle;
         p.k.ctrl.cycle = c;
@@ -1178,7 +1181,7 @@ pub const TABLE: &[(&str, F)] = &[
         let (a, b) = (p.a(0), p.a(1));
         for v in [a, b] {
             if v != u32::MAX && v > 128 {
-                return p.ret(0x8000_0104);
+                return p.ret(0x8000_01FE);
             }
         }
         p.k.ctrl.idle = (a, b);

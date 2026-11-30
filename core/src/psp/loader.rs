@@ -73,6 +73,10 @@ impl Psp {
             Some(i) => arg[..i].to_string(),
             None => "ms0:".into(),
         };
+        let ms = self.ms_root();
+        for d in ["PSP/GAME", "PSP/SAVEDATA"] {
+            let _ = std::fs::create_dir_all(ms.join(d));
+        }
         let id = self.load_module(&data, &arg)?;
         self.k.main_module = id;
         self.start_main(id, &arg);
@@ -247,7 +251,8 @@ impl Psp {
             None => (format!("{nid:08x}"), None),
         };
         let k = self.imports.len() as u32;
-        self.imports.push(super::hle::Import { lib: lib.into(), nid, name, f, stubs: Vec::new(), calls: 0 });
+        let forbidden = (name.starts_with("sceKernelCreate") || name.starts_with("sceKernelDelete")) && !name.contains("Callback");
+        self.imports.push(super::hle::Import { forbidden, lib: lib.into(), nid, name, f, stubs: Vec::new(), calls: 0 });
         self.import_index.insert((lib.into(), nid), k);
         k
     }

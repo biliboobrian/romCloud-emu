@@ -133,6 +133,7 @@ impl Heap {
 fn heap_of(p: &mut Psp, part: u32) -> Option<&mut Heap> {
     match part {
         2 | 6 => Some(&mut p.k.user),
+        5 => Some(&mut p.k.volatile),
         1 | 3 | 4 => Some(&mut p.k.kernel),
         _ => None,
     }
@@ -148,9 +149,6 @@ fn alloc_part(p: &mut Psp) {
         return p.ret(err::ILLEGAL_ARGUMENT);
     }
     if part != 2 && part != 6 && part != 5 {
-        return p.ret(err::ILLEGAL_PARTITION);
-    }
-    if part == 5 {
         return p.ret(err::ILLEGAL_PARTITION);
     }
     if kind > 4 {
@@ -181,7 +179,7 @@ fn free_part(p: &mut Psp) {
     match p.objs.get(&id) {
         Some(Obj::Block(b)) => {
             let a = b.addr;
-            if !p.k.user.free(a) {
+            if !p.k.user.free(a) && !p.k.volatile.free(a) {
                 p.k.kernel.free(a);
             }
             p.objs.remove(&id);

@@ -69,11 +69,13 @@ pub struct Wait {
     pub seq: u64,
     pub active: bool,
     pub expired: bool,
+    /// Issue survenue pendant un rappel (objet supprimé, attente annulée).
+    pub result: Option<u32>,
 }
 
 impl Wait {
     pub fn none() -> Wait {
-        Wait { kind: W::None, id: 0, d: [0; 4], tptr: 0, deadline: 0, cb: false, seq: 0, active: false, expired: false }
+        Wait { kind: W::None, id: 0, d: [0; 4], tptr: 0, deadline: 0, cb: false, seq: 0, active: false, expired: false, result: None }
     }
 }
 
@@ -110,6 +112,8 @@ pub struct Thread {
     pub releases: u32,
     pub module: u32,
     pub k0: u32,
+    /// Prêt seulement pour exécuter un rappel ; son attente continue ensuite.
+    pub cb_ready: bool,
     /// Piles étendues : (sp, ra, pile, taille) à reprendre.
     pub ext: Vec<(Regs, u32, u32)>,
 }
@@ -146,6 +150,7 @@ impl Psp {
             releases: 0,
             module: self.k.main_module,
             k0: 0,
+            cb_ready: false,
             ext: Vec::new(),
         };
         self.mem.w32(st, id);
@@ -251,6 +256,14 @@ impl Psp {
         self.cur = id;
         self.e.cpu.s.clone_from(&t.regs);
         self.e.cpu.s.ll = 0;
+        if std::mem::take(&mut t.cb_ready) {
+            if self.has_callback(id) {
+                self.run_callback(id, false);
+            } else {
+                // Rappel annulé entre-temps : l'attente reprend.
+                self.thread_mut(id).unwrap().status = WAIT;
+            }
+        }
     }
     fn save_cur(&mut self) {
         let c = self.cur;
@@ -291,15 +304,11 @@ impl Psp {
         let seq = self.k.wait_seq;
         let mut deadline = 0;
         if tptr != 0 && self.mem.valid(tptr) {
-            let us = match self.mem.r32(tptr) as u64 {
-                0..=3 => 24,
-                4..=249 => 245,
-                n => n,
-            };
+            let us = (self.mem.r32(tptr) as u64).max(20);
             deadline = self.schedule_us(us, Ev::Wake(th, seq));
         }
         let Some(t) = self.thread_mut(th) else { return };
-        t.wait = Wait { kind, id, d, tptr, deadline, cb, seq, active: true, expired: false };
+        t.wait = Wait { kind, id, d, tptr, deadline, cb, seq, active: true, expired: false, result: None };
         t.status = WAIT | t.status & SUSPEND;
         self.resched = true;
         if cb && self.has_callback(th) {
@@ -313,11 +322,24 @@ impl Psp {
         let seq = self.k.wait_seq;
         let deadline = self.schedule_us(us, Ev::Wake(th, seq));
         let Some(t) = self.thread_mut(th) else { return };
-        t.wait = Wait { kind, id: 0, d: [0; 4], tptr: 0, deadline, cb, seq, active: true, expired: false };
+        t.wait = Wait { kind, id: 0, d: [0; 4], tptr: 0, deadline, cb, seq, active: true, expired: false, result: None };
         t.status = WAIT | t.status & SUSPEND;
         self.resched = true;
         if cb && self.has_callback(th) {
             self.run_callback(th, false);
+        }
+    }
+
+    /// Appel qui dure `us` microsecondes : les autres fils s'exécutent pendant ce temps.
+    pub fn busy(&mut self, us: u64) {
+        if self.in_intr.is_some() || !self.dispatch || !self.intr_enabled {
+            return self.eat_us(us);
+        }
+        let v = self.e.cpu.s.r[2];
+        self.wait_us(W::Media, us, false);
+        let th = self.cur;
+        if let Some(t) = self.thread_mut(th) {
+            t.wait.d[0] = v;
         }
     }
 
@@ -347,6 +369,11 @@ impl Psp {
             return;
         }
         t.wait.active = false;
+        if t.cb_ready {
+            t.cb_ready = false;
+            self.unready(id);
+        }
+        let Some(t) = self.thread_mut(id) else { return };
         if t.wait.tptr != 0 && t.wait.deadline != 0 {
             mem.w32(t.wait.tptr, (t.wait.deadline.saturating_sub(now) / mhz) as u32);
         }
@@ -368,6 +395,9 @@ impl Psp {
         }
         let w = t.wait.clone();
         t.wait.active = false;
+        if std::mem::take(&mut t.cb_ready) {
+            self.unready(id);
+        }
         if w.tptr != 0 {
             mem.w32(w.tptr, 0);
         }
@@ -526,6 +556,9 @@ impl Psp {
             self.wake(th, 0);
             return;
         }
+        if let Some(v) = self.thread_mut(th).and_then(|t| t.wait.result.take()) {
+            return self.wake(th, v);
+        }
         self.poke(kind, id);
         if expired && self.thread(th).is_some_and(|t| t.wait.active) {
             self.wake_timeout(th, seq);
@@ -539,7 +572,12 @@ impl Psp {
         c.arg = arg;
         let th = c.thread;
         if self.thread(th).is_some_and(|t| t.wait.active && t.wait.cb && t.status & WAIT != 0) {
-            self.run_callback(th, false);
+            // Le rappel n'est préparé que lorsque le fil obtient le processeur.
+            if let Some(t) = self.thread_mut(th) {
+                t.cb_ready = true;
+            }
+            self.make_ready(th, false);
+            self.resched = true;
         }
     }
 
@@ -680,7 +718,7 @@ fn start(p: &mut Psp) {
     p.start_thread_raw(id, &args);
     if argp == 0 && len != 0 {
         if let Some(t) = p.thread_mut(id) {
-            t.regs.r[4] = len;
+            t.regs.r[4] = 0;
         }
     }
     p.eat(1000);
@@ -837,17 +875,17 @@ fn cancel_wakeup(p: &mut Psp) {
     p.ret(n);
 }
 fn delay_us(us: u64) -> u64 {
-    if us < 200 {
-        210
-    } else {
-        us.min(1 << 50) + 10
-    }
+    us.clamp(200, 1 << 50) + 22
 }
 fn delay(p: &mut Psp, us: u64, cb: bool) {
     if !p.can_wait() {
         return;
     }
     p.ret(0);
+    if us == 0 && !cb {
+        p.eat_us(2);
+        return;
+    }
     p.wait_us(W::Delay, delay_us(us), cb);
 }
 
@@ -922,7 +960,8 @@ fn change_prio(p: &mut Psp) {
     } else {
         p.thread_mut(id).unwrap().prio = prio;
         // Le fil courant repasse derrière ceux de sa nouvelle priorité.
-        if st == RUNNING && !p.ready[prio as usize].is_empty() && old != prio {
+        let _ = old;
+        if st == RUNNING && p.in_intr.is_none() {
             p.save_cur();
             p.make_ready(id, false);
         }
@@ -958,7 +997,7 @@ fn get_prio(p: &mut Psp) {
     p.ret(v);
 }
 fn exit_status(p: &mut Psp) {
-    let id = if p.a(0) == 0 { p.cur } else { p.a(0) };
+    let id = p.a(0);
     let v = match p.thread(id) {
         None => err::UNKNOWN_THID,
         Some(t) if t.status != DORMANT => err::NOT_DORMANT,
@@ -1088,7 +1127,7 @@ fn idlist(p: &mut Psp) {
         }
     };
     if !(1..=14).contains(&kind) && !(64..=67).contains(&kind) {
-        return p.ret(0x8002_00D2);
+        return p.ret(0x8002_01BB);
     }
     if at == 0 && n > 0 || n > 0x2_0000 {
         return p.ret(err::ILLEGAL_ADDR);
@@ -1136,6 +1175,9 @@ fn check_callback(p: &mut Psp) {
         return p.ret(err::ILLEGAL_CONTEXT);
     }
     p.ret(0);
+    if p.thread(th).is_some_and(|t| t.frames.iter().any(|f| f.post.is_none())) {
+        return p.ret(err::ILLEGAL_CONTEXT);
+    }
     if p.has_callback(th) {
         p.run_callback(th, true);
     }

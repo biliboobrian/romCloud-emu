@@ -99,6 +99,7 @@ pub struct Import {
     pub f: Option<F>,
     pub stubs: Vec<u32>,
     pub calls: u64,
+    pub forbidden: bool,
 }
 
 pub struct Module {
@@ -191,6 +192,7 @@ pub struct SubIntr {
 pub struct State {
     pub user: Heap,
     pub kernel: Heap,
+    pub volatile: Heap,
     pub display: Display,
     pub host_dir: PathBuf,
     pub ms_boot: Option<PathBuf>,
@@ -237,6 +239,7 @@ impl State {
     pub fn new() -> State {
         State {
             user: Heap::new(super::USER_BASE, 0x0180_0000),
+            volatile: Heap::new(0x0840_0000, 0x40_0000),
             kernel: Heap::new(0x0810_0000, 0x0070_0000),
             display: Display { addr: 0, stride: 0, fmt: 0, next: None, mode: 0, w: 480, h: 272, flips: 0, brightness: 64, set: false },
             host_dir: PathBuf::new(),
@@ -405,6 +408,8 @@ impl Psp {
             SYS_RET_CB => return self.end_callback(),
             SYS_THREAD_EXIT => {
                 let v = self.e.cpu.s.r[2];
+                let ext = self.thread(self.cur).is_some_and(|t| !t.ext.is_empty());
+                let v = if (v as i32) < 0 && !ext { err::ILLEGAL_ARGUMENT } else { v };
                 return self.exit_thread(v, false);
             }
             _ => {}
@@ -423,7 +428,12 @@ impl Psp {
                 let th = self.cur;
                 let ra = self.e.cpu.s.r[31];
                 self.eat(120);
-                f(self);
+                // Créations et suppressions d'objets : interdites dans une interruption.
+                if self.in_intr.is_some() && self.imports[code as usize].forbidden {
+                    self.ret(err::ILLEGAL_CONTEXT);
+                } else {
+                    f(self);
+                }
                 if let Some((n, a)) = log {
                     eprintln!("[{}] {:08x} {n}({:x}, {:x}, {:x}, {:x}) = {:x} ra {ra:08x}", self.now_us(), th, a[0], a[1], a[2], a[3], if self.cur == th { self.e.cpu.s.r[2] } else { 0xDEAD });
                 }

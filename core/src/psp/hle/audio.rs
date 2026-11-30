@@ -128,7 +128,7 @@ fn chan(p: &mut Psp, i: u32) -> Result<usize, u32> {
         return Err(INVALID_CH);
     }
     if !p.k.audio.ch[i as usize].reserved {
-        return Err(NOT_INIT);
+        return Err(NOT_RESERVED);
     }
     Ok(i as usize)
 }

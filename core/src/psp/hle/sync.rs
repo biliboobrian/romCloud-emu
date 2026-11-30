@@ -148,6 +148,14 @@ impl Psp {
     fn wake_all(&mut self, kind: W, id: u32, v: u32) -> u32 {
         let l = self.waiters(kind, id, false);
         let n = l.len() as u32;
+        // Attentes suspendues par un rappel : issue connue à leur reprise.
+        for o in self.objs.values_mut() {
+            if let Obj::Thread(t) = o {
+                for f in t.frames.iter_mut().filter(|f| f.wait.kind == kind && f.wait.id == id) {
+                    f.wait.result = Some(v);
+                }
+            }
+        }
         for t in l {
             let w = self.thread(t).map(|t| t.wait.clone());
             self.wake(t, v);
@@ -394,7 +402,11 @@ impl Psp {
         let Some(prio) = self.tls(id).map(|f| f.attr & 0x100 != 0) else { return };
         for th in self.waiters(W::Tls, id, prio) {
             let Some(a) = self.tls_take(id, th) else { return };
-            self.wake(th, a);
+            let out = self.thread(th).unwrap().wait.d[0];
+            if out != 0 {
+                self.mem.w32(out, a);
+            }
+            self.wake(th, if out != 0 { 0 } else { a });
         }
     }
     pub fn tls_thread_gone(&mut self, th: u32) {
@@ -537,11 +549,11 @@ fn sema_wait(p: &mut Psp, cb: bool) {
     let w = p.count_waiters(W::Sema, id);
     let dis = !p.dispatch || !p.intr_enabled;
     let Some(s) = p.sema_mut(id) else { return p.ret(err::UNKNOWN_SEMID) };
-    if n > s.max {
-        return p.ret(err::ILLEGAL_COUNT);
-    }
     if dis {
         return p.ret(err::CAN_NOT_WAIT);
+    }
+    if n > s.max {
+        return p.ret(err::ILLEGAL_COUNT);
     }
     let pend = cb && p.has_callback(p.cur);
     let s = p.sema_mut(id).unwrap();
@@ -1056,12 +1068,12 @@ fn mbx_refer(p: &mut Psp) {
 fn partition(v: u32) -> Result<(), u32> {
     match v {
         2 | 6 => Ok(()),
-        1..=9 if v != 7 => Err(0x8002_00D1),
+        1..=5 => Err(0x8002_00D1),
         _ => Err(err::ILLEGAL_ARGUMENT),
     }
 }
 fn pipe_create(p: &mut Psp) {
-    let Some(name) = p.mem.cstr(p.a(0)).filter(|_| p.a(0) != 0) else { return p.ret(err::ERROR) };
+    let Some(name) = p.mem.cstr(p.a(0)).filter(|_| p.a(0) != 0) else { return p.ret(err::NO_MEMORY) };
     let (part, attr, size) = (p.a(1), p.a(2), p.a(3));
     if let Err(e) = partition(part) {
         return p.ret(e);
@@ -1114,7 +1126,7 @@ fn pipe_op(p: &mut Psp, send: bool, poll: bool, cb: bool) {
     }
     let Some(pp) = p.pipe(id) else { return p.ret(err::UNKNOWN_MPPID) };
     let psize = pp.size;
-    if mode == 0 && poll && size > psize && psize > 0 || (!poll && mode == 0 && psize != 0 && size > psize) {
+    if psize != 0 && size > psize {
         return p.ret(err::ILLEGAL_SIZE);
     }
     if size == 0 {
@@ -1300,6 +1312,9 @@ fn fpl_alloc(p: &mut Psp, poll: bool, cb: bool) {
 }
 fn fpl_free(p: &mut Psp) {
     let (id, a) = (p.a(0), p.a(1));
+    if !p.mem.valid(a) {
+        return p.ret(err::ILLEGAL_ADDR);
+    }
     let Some(f) = p.fpl_mut(id) else { return p.ret(err::UNKNOWN_FPLID) };
     let i = a.wrapping_sub(f.addr) / f.step;
     if a < f.addr || i >= f.n || a != f.addr + f.step * i || !f.used[i as usize] {
@@ -1394,6 +1409,9 @@ fn vpl_allocate(p: &mut Psp, poll: bool, cb: bool) {
 }
 fn vpl_free(p: &mut Psp) {
     let (id, a) = (p.a(0), p.a(1));
+    if a != 0 && !p.mem.valid(a) {
+        return p.ret(err::ILLEGAL_ADDR);
+    }
     let Some(v) = p.vpl_mut(id) else { return p.ret(err::UNKNOWN_VPLID) };
     if !v.heap.free_exact(a.wrapping_sub(8)) {
         return p.ret(err::ILLEGAL_MEMBLOCK);
@@ -1485,6 +1503,21 @@ fn tls_get(p: &mut Psp) {
     }
     p.wait(W::Tls, id, [0; 4], 0, false);
 }
+/// _sceKernelAllocateTlspl : adresse écrite, attente possible avec délai.
+fn tls_alloc(p: &mut Psp) {
+    let (id, out, t) = (p.a(0), p.a(1), p.a(2));
+    let cur = p.cur;
+    let Some(tl) = p.tls(id) else { return p.ret(err::UNKNOWN_TLSPL) };
+    let have = tl.used.iter().position(|&u| u == cur).map(|i| tl.addr + tl.step * i as u32);
+    if let Some(a) = have.or_else(|| p.tls_take(id, cur)) {
+        p.mem.w32(out, a);
+        return p.ret(0);
+    }
+    if !may_wait(p) {
+        return;
+    }
+    p.wait(W::Tls, id, [out, 0, 0, 0], t, false);
+}
 fn tls_free(p: &mut Psp) {
     let id = p.a(0);
     let cur = p.cur;
@@ -1517,7 +1550,7 @@ fn alarm_set(p: &mut Psp, us: u64, func: u32, arg: u32) {
     }
     let a = Alarm { at: p.now_us() + us, func, arg, gp: p.gp(), gen: 1 };
     let id = p.new_obj(Obj::Alarm(a));
-    p.schedule_us(us.max(1), Ev::Alarm(id, 1));
+    p.schedule_us(us + 30, Ev::Alarm(id, 1));
     p.ret(id);
 }
 fn alarm_cancel(p: &mut Psp) {
@@ -1815,6 +1848,8 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceKernelCreateTlspl", tls_create),
     ("sceKernelDeleteTlspl", tls_delete),
     ("sceKernelGetTlsAddr", tls_get),
+    ("0xFA835CDE sceKernelGetTlsAddr", tls_get),
+    ("0x65F54FFB _sceKernelAllocateTlspl", tls_alloc),
     ("sceKernelFreeTlspl", tls_free),
     ("sceKernelReferTlsplStatus", tls_refer),
     ("sceKernelSetAlarm", |p| alarm_set(p, p.a(0) as u64, p.a(1), p.a(2))),

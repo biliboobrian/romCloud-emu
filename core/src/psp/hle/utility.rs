@@ -395,7 +395,7 @@ fn load_module(p: &mut Psp) {
     }
     p.k.util.modules.push(id);
     p.ret(0);
-    p.eat_us(200);
+    p.busy(200);
 }
 fn unload_module(p: &mut Psp) {
     let id = p.a(0);

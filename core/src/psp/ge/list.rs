@@ -70,7 +70,7 @@ impl Psp {
             let stop = self.ge.run(&mut l);
             self.ge.flush();
             self.ge_time += t.elapsed().as_secs_f64();
-            let us = 1 + self.ge.cost / 200;
+            let us = 2 + self.ge.cost / 200 + self.ge.r.take_pixels() / 100;
             match stop {
                 Stop::Stall => {
                     l.state = STALLING;
@@ -203,8 +203,8 @@ fn enqueue(p: &mut Psp, head: bool) {
         p.ge.queue.push(id);
     }
     p.ret(BASE_ID + id);
-    p.eat_us(5);
     p.ge_advance();
+    p.eat_us(12);
 }
 fn id_of(p: &Psp, v: u32) -> Option<u32> {
     let i = v.wrapping_sub(BASE_ID);

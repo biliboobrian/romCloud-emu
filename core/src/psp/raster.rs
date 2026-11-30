@@ -112,6 +112,8 @@ pub struct Raster {
     bins: Vec<Vec<u32>>,
     target: Option<(u32, u32, u32, u32, u32)>,
     pixels: u64,
+    /// Pixels dessinés (durée simulée).
+    total: u64,
     shared: Option<Arc<Shared>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     seq: u64,
@@ -122,7 +124,10 @@ impl Raster {
     pub fn new(mem: Mem) -> Raster {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = std::env::var("PSP_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(n.saturating_sub(2).clamp(1, 8));
-        Raster { mem, prims: Vec::new(), states: Vec::new(), bins: (0..BANDS).map(|_| Vec::new()).collect(), target: None, pixels: 0, shared: None, workers: Vec::new(), seq: 0, threads }
+        Raster { mem, prims: Vec::new(), states: Vec::new(), bins: (0..BANDS).map(|_| Vec::new()).collect(), target: None, pixels: 0, total: 0, shared: None, workers: Vec::new(), seq: 0, threads }
+    }
+    pub fn take_pixels(&mut self) -> u64 {
+        std::mem::take(&mut self.total)
     }
     pub fn pending(&self) -> bool {
         !self.prims.is_empty()
@@ -175,7 +180,9 @@ impl Raster {
             x0 = x0.min(v.x);
             x1 = x1.max(v.x);
         }
-        self.pixels += ((x1.min(16 * 480) - x0.max(0)).max(0) as u64 / 16 + 1) * (b - a + 1) as u64;
+        let n = ((x1.min(16 * 480) - x0.max(0)).max(0) as u64 / 16 + 1) * (b - a + 1) as u64;
+        self.pixels += n;
+        self.total += n;
         self.prims.push(p);
         if self.prims.len() >= 16384 {
             self.flush();

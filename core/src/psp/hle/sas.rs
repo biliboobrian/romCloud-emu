@@ -45,6 +45,8 @@ pub struct Voice {
     prev: i16,
     cur: i16,
     cur_valid: bool,
+    /// Silence après le départ d'une voix (32 échantillons).
+    delay: u32,
 }
 
 #[derive(Clone)]
@@ -161,6 +163,7 @@ impl Voice {
         self.at_end = false;
         self.noise = 1;
         self.cur_valid = false;
+        self.delay = 32;
         self.prev = 0;
         self.cur = 0;
     }
@@ -284,6 +287,10 @@ fn mix(p: &mut Psp, with: bool) {
             continue;
         }
         for b in buf.iter_mut() {
+            if v.delay > 0 {
+                v.delay -= 1;
+                continue;
+            }
             while !v.cur_valid || v.frac >= 0x1000 {
                 let s = v.next_sample(&mem);
                 let Some(s) = s else {
@@ -340,7 +347,7 @@ fn mix(p: &mut Psp, with: bool) {
     let us = n as u64 / 4;
     p.k.sas.insert(a, c);
     p.ret(0);
-    p.eat_us(us.min(300));
+    p.busy(us.min(300));
 }
 
 fn simple_rate(n: u32) -> i32 {
