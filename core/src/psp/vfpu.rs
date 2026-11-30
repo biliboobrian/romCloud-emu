@@ -196,7 +196,7 @@ pub fn dot(s: &[u32; 4], t: &[u32; 4]) -> u32 {
     if !exact() {
         let p = |i: usize| fl(flush((fl(s[i]) * fl(t[i])).to_bits()));
         let f = |x: f32| fl(x.to_bits());
-        return out(f(f(p(0) + p(1)) + p(2)) + p(3));
+        return out(f(f(f(p(0) + p(1)) + p(2)) + p(3)) + 0.0);
     }
     dot_n(s, t, 4)
 }

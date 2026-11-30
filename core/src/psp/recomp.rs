@@ -1484,7 +1484,11 @@ impl Em<'_> {
                     n == side || n + 1 == side
                 }
                 16..=19 => n > 1,
-                20..=23 => n == 3 || n == 4,
+                // vcrsp.t écrit voie par voie : destination mêlée aux sources par la routine partagée.
+                20..=23 => {
+                    let (d, s, t) = (vfpu::vec((op & 127) as usize, n), vfpu::vec((op >> 8 & 127) as usize, n), vfpu::vec((op >> 16 & 127) as usize, n));
+                    n == 4 || n == 3 && !d[..n].iter().any(|x| s[..n].contains(x) || t[..n].contains(x))
+                }
                 28 => matches!((op >> 16) & 15, 0 | 3 | 6 | 7) && n > 1,
                 _ => false,
             },
@@ -1635,9 +1639,11 @@ impl Em<'_> {
                 });
             }
         }
+        // Une somme nulle vaut toujours +0.
+        let z = self.fk(0);
         match sum {
-            Some(s) => s,
-            None => self.fk(0),
+            Some(s) => self.b.ins().fadd(s, z),
+            None => z,
         }
     }
 
@@ -1890,6 +1896,13 @@ impl Em<'_> {
         o
     }
 
+    /// Zéros négatifs remis à +0 (quatre voies).
+    fn plus0(&mut self, v: Value) -> Value {
+        let z = self.fk(0);
+        let z = self.b.ins().splat(F32X4, z);
+        self.b.ins().fadd(v, z)
+    }
+
     fn matrix_op(&mut self, op: u32, n: usize, vd: usize, vs: usize, vt: usize) {
         match op >> 21 & 31 {
             0..=3 => {
@@ -1912,7 +1925,7 @@ impl Em<'_> {
                                     Some(x) => self.b.ins().fadd(x, m),
                                 });
                             }
-                            sum.unwrap()
+                            self.plus0(sum.unwrap())
                         })
                         .collect();
                     for a in 0..4 {
@@ -1959,7 +1972,7 @@ impl Em<'_> {
                             Some(x) => self.b.ins().fadd(x, m),
                         });
                     }
-                    let sum = sum.unwrap();
+                    let sum = self.plus0(sum.unwrap());
                     if side == 4 && (0..4).all(|i| rd[i] == rd[0] + i) {
                         return self.qst(rd[0], sum);
                     }
@@ -2023,7 +2036,8 @@ impl Em<'_> {
                                 Some(s) => self.b.ins().fadd(s, m),
                             });
                         }
-                        sum.unwrap()
+                        let z = self.fk(0);
+                        self.b.ins().fadd(sum.unwrap(), z)
                     })
                     .collect();
                 self.put(vd, n, &o, 0);

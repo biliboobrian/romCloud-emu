@@ -1000,6 +1000,14 @@ fn rect(job: &Job, st: &State, p: &Prim, y0: i32, y1: i32) {
     if xa == xb || ya == yb {
         return;
     }
+    // Quart de tour : u suit y et v suit x, chacun depuis son propre sommet.
+    let (ua, ub, va, vb) = if p.swap {
+        let (u0, u1) = if a.y <= b.y { (a.u, b.u) } else { (b.u, a.u) };
+        let (v0, v1) = if a.x <= b.x { (a.v, b.v) } else { (b.v, a.v) };
+        (u0, u1, v0, v1)
+    } else {
+        (ua, ub, va, vb)
+    };
     let (dx, dy) = ((xb - xa) as f32, (yb - ya) as f32);
     // Premier et dernier pixels dont le centre est couvert.
     let (l, r) = (((xa + 7) >> 4).max(st.sc.0), (((xb + 7) >> 4) - 1).min(st.sc.2));

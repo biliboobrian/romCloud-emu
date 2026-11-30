@@ -312,7 +312,10 @@ impl Engine {
         }
         self.checked += 1;
         let mem_ok = log.iter().zip(&new).all(|(e, v)| rd(&self.cpu.mem, e) == *v);
-        let d = if !mem_ok { Some("mémoire".to_string()) } else { diff(&after, &self.cpu.s) };
+        let d = if !mem_ok { {
+            let k = log.iter().zip(&new).position(|(e, v)| rd(&self.cpu.mem, e) != *v).unwrap();
+            Some(format!("mémoire {:08x} genre {} : {:08x} au lieu de {:08x} (avant {:08x})", log[k].0, log[k].1, new[k], rd(&self.cpu.mem, &log[k]), log[k].2))
+        } } else { diff(&after, &self.cpu.s) };
         if let Some(d) = d.or_else(|| (ev != self.cpu.event).then(|| "événement".into())) {
             self.mismatches += 1;
             if self.report.len() < 20 {
