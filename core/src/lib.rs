@@ -17,6 +17,7 @@ pub mod snes;
 pub mod system;
 pub mod vk_driver;
 pub mod x86;
+pub mod xbox;
 
 #[cfg(target_os = "android")]
 mod jni;

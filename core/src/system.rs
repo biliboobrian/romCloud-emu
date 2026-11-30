@@ -54,7 +54,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "xbox"];
 
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
 pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
@@ -64,6 +64,7 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "nes" => Ok(crate::nes::Nes::new(rom, dir)?),
         "sms" => Ok(crate::sms::MasterSystem::new(rom, dir)?),
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
+        "xbox" => Ok(crate::xbox::Xbox::new(rom, dir)?),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
     }

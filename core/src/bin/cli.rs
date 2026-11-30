@@ -85,7 +85,8 @@ fn main() {
         i += 1;
     }
     inputs.sort();
-    let rom = std::fs::read(rom_path).expect("lecture du jeu");
+    // Xbox : disque lu au fil du jeu.
+    let rom = if system == "xbox" { rom_path.clone().into_bytes() } else { std::fs::read(rom_path).expect("lecture du jeu") };
     if system != "gb" && system != "gbc" {
         run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
         return;
@@ -144,7 +145,7 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     if let Some(d) = dir {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    let mut m = if system == "xbox" { romcloud_emu::xbox::Xbox::open_path(std::path::Path::new(&String::from_utf8(rom).unwrap()), dir) } else { romcloud_emu::system::open(system, rom, dir, true) }.expect("jeu");
     m.set_verify(verify);
     m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     m.set_internal_scale(scale);
