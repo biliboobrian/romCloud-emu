@@ -1,10 +1,13 @@
 //! Image de la Master System (VDP 315-5124/5246, mode 4) : rendu ligne par ligne, interruptions de ligne
-//! et de trame. Les modes hérités du TMS9918 (jeux SG-1000) ne sont pas gérés.
+//! et de trame. Game Gear : couleurs de 12 bits, fenêtre de 160 × 144 au centre de l'image. Les modes hérités du TMS9918 (jeux SG-1000) ne sont pas gérés.
 
 #[derive(Clone)]
 pub struct Vdp {
     pub vram: Vec<u8>,
-    pub cram: [u8; 32],
+    pub cram: [u8; 64],
+    /// Game Gear, et son octet de couleur en attente (les couleurs s'écrivent par paires d'octets).
+    gg: bool,
+    cram_latch: u8,
     pub regs: [u8; 16],
     addr: u16,
     code: u8,
@@ -21,12 +24,19 @@ pub struct Vdp {
 
 pub const W: usize = 256;
 pub const H: usize = 192;
+/// Fenêtre de la Game Gear.
+pub const GG_W: usize = 160;
+pub const GG_H: usize = 144;
+const GG_X: usize = 48;
+const GG_Y: usize = 24;
 
 impl Vdp {
-    pub fn new() -> Vdp {
+    pub fn new(gg: bool) -> Vdp {
         Vdp {
             vram: vec![0; 0x4000],
-            cram: [0; 32],
+            cram: [0; 64],
+            gg,
+            cram_latch: 0,
             regs: [0; 16],
             addr: 0,
             code: 0,
@@ -37,7 +47,7 @@ impl Vdp {
             line_counter: 0xFF,
             vscroll: 0,
             line: 0,
-            frame: vec![0xFF00_0000; W * H],
+            frame: vec![0xFF00_0000; if gg { GG_W * GG_H } else { W * H }],
         }
     }
 
@@ -57,7 +67,15 @@ impl Vdp {
     pub fn write_data(&mut self, v: u8) {
         self.latch = false;
         self.buffer = v;
-        if self.code == 3 {
+        if self.code == 3 && self.gg {
+            let a = (self.addr & 63) as usize;
+            if a & 1 == 0 {
+                self.cram_latch = v;
+            } else {
+                self.cram[a - 1] = self.cram_latch;
+                self.cram[a] = v & 0x0F;
+            }
+        } else if self.code == 3 {
             self.cram[(self.addr & 31) as usize] = v & 0x3F;
         } else {
             self.vram[self.addr as usize] = v;
@@ -122,6 +140,10 @@ impl Vdp {
     }
 
     fn color(&self, i: usize) -> u32 {
+        if self.gg {
+            let c = u16::from_le_bytes([self.cram[2 * i], self.cram[2 * i + 1]]) as u32;
+            return 0xFF00_0000 | ((c & 15) * 17) | ((c >> 4 & 15) * 17) << 8 | ((c >> 8 & 15) * 17) << 16;
+        }
         let c = self.cram[i] as u32;
         0xFF00_0000 | ((c & 3) * 85) | (((c >> 2) & 3) * 85) << 8 | (((c >> 4) & 3) * 85) << 16
     }
@@ -160,7 +182,14 @@ impl Vdp {
             }
         }
         let colors: [u32; 32] = std::array::from_fn(|i| self.color(i));
-        for (d, &c) in self.frame[y * W..][..W].iter_mut().zip(&line) {
+        let (out, src) = if !self.gg {
+            (&mut self.frame[y * W..][..W], &line[..])
+        } else if (GG_Y..GG_Y + GG_H).contains(&y) {
+            (&mut self.frame[(y - GG_Y) * GG_W..][..GG_W], &line[GG_X..GG_X + GG_W])
+        } else {
+            return;
+        };
+        for (d, &c) in out.iter_mut().zip(src) {
             *d = colors[c as usize];
         }
     }

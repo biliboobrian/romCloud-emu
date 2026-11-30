@@ -74,6 +74,18 @@ impl Psg {
         }
     }
 
+    /// Sortie stéréo de la Game Gear : `pan`, bits 4-7 voies à gauche, bits 0-3 à droite.
+    pub fn output_stereo(&self, pan: u8) -> (i32, i32) {
+        let (mut l, mut r) = (0, 0);
+        for i in 0..4 {
+            let v = self.volume[self.regs[i * 2 + 1] as usize];
+            let v = if if i < 3 { self.high[i] } else { self.lfsr & 1 != 0 } { v } else { -v };
+            l += if pan >> (4 + i) & 1 != 0 { v } else { 0 };
+            r += if pan >> i & 1 != 0 { v } else { 0 };
+        }
+        (l, r)
+    }
+
     pub fn output(&self) -> i32 {
         let mut s = 0;
         for i in 0..3 {
