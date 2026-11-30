@@ -502,7 +502,7 @@ pub fn yl2x(x: F80, y: F80, env: &mut Env) -> F80 {
         let mut e = *env;
         e.prec = 64;
         let r = mul(F80::from_i64(k as i64), y, &mut e);
-        env.flags |= e.flags;
+        env.flags |= e.flags | PE;
         env.up = e.up;
         return r;
     }
@@ -523,6 +523,9 @@ pub fn yl2xp1(x: F80, y: F80, env: &mut Env) -> F80 {
         if x.sign() || cy == Class::Zero {
             env.flags |= IE;
             return INDEF;
+        }
+        if cy == Class::Denormal {
+            env.flags |= DE;
         }
         return F80::inf(y.sign());
     }

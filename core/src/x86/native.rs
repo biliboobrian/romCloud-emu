@@ -27,7 +27,8 @@ const HOST_FX: u32 = STATE;
 const IN_FX: u32 = STATE + 0x200;
 const OUT_FX: u32 = STATE + 0x400;
 const IN_R: u32 = STATE + 0x600;
-const IN_FL: u32 = STATE + 0x620;
+/// Sommet de pile au chargement : une interruption y range un contexte, donc loin de l'état.
+const IN_FL: u32 = BASE + 0xF000;
 const OUT_R: u32 = STATE + 0x640;
 const OUT_FL: u32 = STATE + 0x660;
 const SAVE_RSP: u32 = STATE + 0x668;

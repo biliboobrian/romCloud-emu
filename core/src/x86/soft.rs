@@ -695,7 +695,12 @@ pub fn prem(a: F80, b: F80, nearest: bool, env: &mut Env) -> (F80, u32, bool) {
         return (a, 0, true);
     }
     if cb == Class::Inf {
-        return (a, 0, true);
+        let mut x = *env;
+        x.prec = 64;
+        let (e, m) = a.norm();
+        let r = round80(a.sign(), e, (m as u128) << 64, &mut x);
+        env.flags |= x.flags & UE;
+        return (r, 0, true);
     }
     let ((ea, ma), (eb, mb)) = (a.norm(), b.norm());
     let d = ea - eb;

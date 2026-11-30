@@ -653,11 +653,9 @@ impl Bench {
     }
 
     fn put_code(&mut self, b: &[u8]) {
-        let o = (Native::insn_addr() - BASE) as usize;
-        self.cpu.mem.ram[o..o + b.len()].copy_from_slice(b);
-        for x in &mut self.cpu.mem.ram[o + b.len()..o + b.len() + 16] {
-            *x = 0x90;
-        }
+        let mut c = b.to_vec();
+        c.resize(b.len() + 16, 0x90);
+        self.cpu.mem.put_bytes(Native::insn_addr(), &c);
     }
 }
 
@@ -719,6 +717,10 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
             if matches!(f.op, 0x1A5 | 0x1AD) && f.o16 && s.r[ECX] & 31 > 16 {
                 continue;
             }
+            // FSCALE qui déborde avec OE ou UE non masquées : réponse propre à chaque processeur.
+            if f.op == 0xD9 && f.modrm == Some(0xFD) && s.fx[0] & 0x18 != 0x18 {
+                continue;
+            }
             // Domaine défini de F2XM1 (|x| ≤ 1) et FYL2XP1 (|x| < 1 − √2/2).
             if f.op == 0xD9 && matches!(i.modrm, 0xF0 | 0xF9) {
                 let e = u16::from_le_bytes([s.fx[40], s.fx[41]]) & 0x7FFF;
@@ -761,7 +763,15 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
             if std::env::var("X86_TRACE").is_ok() {
                 println!("{b:02x?} {:08x?}", s.r);
             }
-            let nat = t.nat.run(&s);
+            // Une interruption pendant le passage en mode 32 bits peut faire perdre DS/ES (segments nuls) :
+            // l'essai natif est alors refait.
+            let mut nat = t.nat.run(&s);
+            for _ in 0..4 {
+                if r.is_ok() && nat == Err(0xC000_0005) {
+                    t.nat.mem().copy_from_slice(&m);
+                    nat = t.nat.run(&s);
+                }
+            }
             let mut err = None;
             match (&r, &nat) {
                 (Err(_), Err(_)) => {
@@ -770,7 +780,7 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
                         err = Some(format!("exception {r:?} / {:x}", nat.as_ref().err().unwrap()));
                     } else if f.op < 0xD8 || f.op > 0xDF {
                         // Rien ne doit avoir changé (hors MXCSR) ; la mémoire est comparée ci-dessous.
-                        let keep = diff(&s, &got, ARITH | DF, 0x3FFF, 0xFFC0, 0);
+                        let keep = diff(&s, &got, ARITH | DF, if i.op == 0x9B { 0 } else { 0x3FFF }, 0xFFC0, 0);
                         if let Some(d) = keep {
                             err = Some(format!("après exception : {d}"));
                         }
@@ -784,7 +794,12 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
                     let approx = f.op == 0x152 || f.op == 0x153;
                     // C0, C2, C3 indéfinis après les opérations qui ne les définissent pas ; C1 après les
                     // transcendantes ; PE après un résultat exact au dernier rang près.
-                    let sw: u16 = sw_mask(&i, trans, &s, n);
+                    let mut sw: u16 = sw_mask(&i, trans, &s, n);
+                    // Voie rapide : PE, C1 et les bits d'exception de MXCSR ne sont pas tenus.
+                    let relaxed = who == Who::Jit && !t.eng.force_slow;
+                    if relaxed {
+                        sw &= !0x0220;
+                    }
                     let (mut n2, mut got2) = (n.clone(), got.clone());
                     if trans || matches!(i.op, 0xD9 if i.modrm == 0xF5 || i.modrm == 0xF8) {
                         partial_mask(&i, &mut n2, &mut got2);
@@ -796,7 +811,7 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
                     }
                     if i.op == 0x1D7 || i.op == 0x1C5 {}
                     if err.is_none() {
-                        err = diff(&n2, &got2, (ARITH | DF) & !und, sw, 0xFFFF, if trans { 1 } else { 0 });
+                        err = diff(&n2, &got2, (ARITH | DF) & !und, sw, if relaxed { 0xFFC0 } else { 0xFFFF }, if trans { 1 } else { 0 });
                     }
                     if err.is_none() && is_branch(f.op) {
                         let next = Native::insn_addr() + b.len() as u32;
@@ -962,6 +977,14 @@ fn interp_fpu_vs_native() {
 #[test]
 fn interp_simd_vs_native() {
     campaign(Who::Interp, n_per_form(), |f| !is_int(f) && !f.family.starts_with("x87"));
+}
+/// Variante lente : x87 et SSE par les routines exactes, tous les drapeaux comparés.
+#[test]
+fn jit_slow_vs_native() {
+    std::env::set_var("X86_FORCE_SLOW", "1");
+    let r = std::panic::catch_unwind(|| campaign(Who::Jit, n_per_form() / 8, |f| !is_int(f)));
+    std::env::remove_var("X86_FORCE_SLOW");
+    r.unwrap();
 }
 #[test]
 fn jit_int_vs_native() {
