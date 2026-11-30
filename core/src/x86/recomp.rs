@@ -579,6 +579,7 @@ pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: 
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
+    b.seal_block(entry);
     let ctx = b.block_params(entry)[0];
     // Pointeurs des tables : fixes pendant la vie de la machine.
     let ro = MemFlagsData::trusted();
@@ -701,9 +702,9 @@ pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: 
                     e.end_bb();
                     let (yes, no) = (e.b.create_block(), e.b.create_block());
                     e.b.ins().brif(c, yes, &[], no, &[]);
-                    e.b.switch_to_block(no);
+                    e.enter(no);
                     e.goto(&mut bbs, &index, pc, e.next, mode.single);
-                    e.b.switch_to_block(yes);
+                    e.enter(yes);
                     e.goto(&mut bbs, &index, pc, t, mode.single);
                     e.done = true;
                 }
@@ -760,6 +761,11 @@ fn may_write_flags(i: &Insn) -> bool {
 }
 
 impl E<'_> {
+    /// Passe à un bloc dont tous les prédécesseurs sont déjà émis (sans attendre la fin : moins de travail).
+    fn enter(&mut self, b: Block) {
+        self.b.switch_to_block(b);
+        self.b.seal_block(b);
+    }
     fn k32(&mut self, v: u32) -> Value {
         self.b.ins().iconst(I32, v as i64)
     }
@@ -776,12 +782,12 @@ impl E<'_> {
         let (out, go) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(out);
         self.b.ins().brif(bad, out, &[], go, &[]);
-        self.b.switch_to_block(out);
+        self.enter(out);
         let pc = self.k32(self.pc);
         self.st32(o::EIP, pc);
         let c = self.k32(EXIT_VARIANT);
         self.b.ins().return_(&[c]);
-        self.b.switch_to_block(go);
+        self.enter(go);
     }
     fn helper(&mut self, idx: usize, args: &[Value], ret: Type) -> Value {
         let key = idx;
@@ -929,9 +935,9 @@ impl E<'_> {
         let (out, go) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(out);
         self.b.ins().brif(code, out, &[], go, &[]);
-        self.b.switch_to_block(out);
+        self.enter(out);
         self.side_exit(code);
-        self.b.switch_to_block(go);
+        self.enter(go);
     }
     fn side_exit(&mut self, code: Value) {
         self.spill();
@@ -944,21 +950,21 @@ impl E<'_> {
         let (out, go) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(out);
         self.b.ins().brif(cond, out, &[], go, &[]);
-        self.b.switch_to_block(out);
+        self.enter(out);
         let c = self.k32(code);
         self.side_exit(c);
-        self.b.switch_to_block(go);
+        self.enter(go);
     }
     fn fault_if(&mut self, cond: Value, vector: u32) {
         let (out, go) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(out);
         self.b.ins().brif(cond, out, &[], go, &[]);
-        self.b.switch_to_block(out);
+        self.enter(out);
         let x = self.k32(vector);
         self.st32(o::FAULT, x);
         let c = self.k32(EXIT_FAULT);
         self.side_exit(c);
-        self.b.switch_to_block(go);
+        self.enter(go);
     }
     /// Fin de bloc : drapeaux dans les variables, FPU et vecteurs dans l'état.
     fn end_bb(&mut self) {
@@ -1010,9 +1016,9 @@ impl E<'_> {
                     let (out, go) = (self.b.create_block(), self.b.create_block());
                     self.b.set_cold_block(out);
                     self.b.ins().brif(c, out, &[], go, &[]);
-                    self.b.switch_to_block(out);
+                    self.enter(out);
                     self.exit(to, EXIT_NEXT);
-                    self.b.switch_to_block(go);
+                    self.enter(go);
                 }
                 self.b.ins().jump(bbs[k].block, &[]);
                 return;
@@ -1044,7 +1050,7 @@ impl E<'_> {
         let bud = self.b.use_var(self.vbud);
         let c = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, bud, 0);
         self.b.ins().brif(c, go, &[], out, &[]);
-        self.b.switch_to_block(go);
+        self.enter(go);
         let fast = self.b.ins().load(I64, FL, self.ctx, o::FAST);
         let idx = self.b.ins().band_imm_u(to, (1 << FAST_BITS) - 1);
         let idx = self.b.ins().ishl_imm_u(idx, 4);
@@ -1054,11 +1060,11 @@ impl E<'_> {
         let t64 = self.b.ins().uextend(I64, to);
         let same = self.b.ins().icmp(IntCC::Equal, tag, t64);
         self.b.ins().brif(same, hit, &[], out, &[]);
-        self.b.switch_to_block(hit);
+        self.enter(hit);
         let f = self.b.ins().load(I64, FL, p, 8);
         let (ts, ctx) = (self.tail, self.ctx);
         self.b.ins().return_call_indirect(ts, f, &[ctx]);
-        self.b.switch_to_block(out);
+        self.enter(out);
         let c = self.k32(EXIT_NEXT);
         self.b.ins().return_(&[c]);
     }
@@ -1410,14 +1416,14 @@ impl E<'_> {
         self.b.set_cold_block(slow);
         let r = self.b.append_block_param(cont, I32);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         let v = match size {
             1 => self.b.ins().uload8(I32, Self::mf(), host, 0),
             2 => self.b.ins().uload16(I32, Self::mf(), host, 0),
             _ => self.b.ins().load(I32, Self::mf(), host, 0),
         };
         self.b.ins().jump(cont, &[BlockArg::Value(v)]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let s = self.k32(size);
         let v = self.helper(H_LOAD, &[addr, s], I64);
         let f = self.b.ins().ushr_imm_u(v, 32);
@@ -1425,7 +1431,7 @@ impl E<'_> {
         self.exit_if(f);
         let v = self.b.ins().ireduce(I32, v);
         self.b.ins().jump(cont, &[BlockArg::Value(v)]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
         r
     }
     fn store(&mut self, addr: Value, size: u32, v: Value) {
@@ -1442,19 +1448,19 @@ impl E<'_> {
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         match size {
             1 => self.b.ins().istore8(Self::mf(), v, host, 0),
             2 => self.b.ins().istore16(Self::mf(), v, host, 0),
             _ => self.b.ins().store(Self::mf(), v, host, 0),
         };
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let s = self.k32(size);
         let c = self.helper(H_STORE, &[addr, v, s], I32);
         self.exit_if(c);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
     }
     fn load64(&mut self, addr: Value) -> Value {
         let (host, bad) = self.probe(addr, 8, false);
@@ -1466,15 +1472,15 @@ impl E<'_> {
         self.b.set_cold_block(slow);
         let r = self.b.append_block_param(cont, I64);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         let v = self.b.ins().load(I64, Self::mf(), host, 0);
         self.b.ins().jump(cont, &[BlockArg::Value(v)]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let c = self.helper(H_LOAD64, &[addr], I32);
         self.exit_if(c);
         let v = self.b.ins().load(I64, FL, self.ctx, o::TMP);
         self.b.ins().jump(cont, &[BlockArg::Value(v)]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
         r
     }
     fn store64(&mut self, addr: Value, v: Value) {
@@ -1487,14 +1493,14 @@ impl E<'_> {
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         self.b.ins().store(Self::mf(), v, host, 0);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let c = self.helper(H_STORE64, &[addr, v], I32);
         self.exit_if(c);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
     }
     /// Vecteur de 16 octets.
     fn load128(&mut self, addr: Value, aligned: bool) -> Value {
@@ -1507,16 +1513,16 @@ impl E<'_> {
         self.b.set_cold_block(slow);
         let r = self.b.append_block_param(cont, I32X4);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         let v = self.b.ins().load(I32X4, Self::mf(), host, 0);
         self.b.ins().jump(cont, &[BlockArg::Value(v)]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let al = self.k32(aligned as u32);
         let c = self.helper(H_LOAD128, &[addr, al], I32);
         self.exit_if(c);
         let v = self.b.ins().load(I32X4, Self::mf(), self.ctx, o::TMP);
         self.b.ins().jump(cont, &[BlockArg::Value(v)]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
         r
     }
     fn store128(&mut self, addr: Value, v: Value, aligned: bool) {
@@ -1529,16 +1535,16 @@ impl E<'_> {
         let (slow, fast, cont) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bad, slow, &[], fast, &[]);
-        self.b.switch_to_block(fast);
+        self.enter(fast);
         self.b.ins().store(Self::mf(), v, host, 0);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         self.b.ins().store(Self::mf(), v, self.ctx, o::TMP);
         let al = self.k32(aligned as u32);
         let c = self.helper(H_STORE128, &[addr, al], I32);
         self.exit_if(c);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
     }
     /// Opérande r/m : (valeur, adresse si en mémoire).
     fn rm(&mut self, i: &Insn, size: u32) -> (Value, Option<Value>) {
@@ -2684,13 +2690,13 @@ impl E<'_> {
         let (slow, cont) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.ins().brif(bit, cont, &[], slow, &[]);
-        self.b.switch_to_block(slow);
+        self.enter(slow);
         let k = self.k32(p as u32);
         let ok = self.helper(H_TODBL, &[k], I32);
         let bad = self.b.ins().icmp_imm_s(IntCC::Equal, ok, 0);
         self.slow_if(bad);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
         let v = self.b.ins().load(F64, FL, self.ctx, o::FD + 8 * p as i32);
         let f = Fv { v, dirty: false, is24: false };
         self.f.c[p] = Some(f);
@@ -2855,7 +2861,7 @@ impl E<'_> {
                 let (chk, go) = (self.b.create_block(), self.b.create_block());
                 self.b.set_cold_block(chk);
                 self.b.ins().brif(odd, chk, &[], go, &[]);
-                self.b.switch_to_block(chk);
+                self.enter(chk);
                 let z = self.b.ins().f64const(0.0);
                 let mut ok = self.b.ins().fcmp(FloatCC::Equal, x, z);
                 if let Some(y) = y {
@@ -2867,7 +2873,7 @@ impl E<'_> {
                 let bad = self.b.ins().bxor_imm_u(ok, 1);
                 self.slow_if(bad);
                 self.b.ins().jump(go, &[]);
-                self.b.switch_to_block(go);
+                self.enter(go);
             }
         }
     }
@@ -3241,10 +3247,10 @@ impl E<'_> {
         let (mat, cont) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(mat);
         self.b.ins().brif(d, mat, &[], cont, &[]);
-        self.b.switch_to_block(mat);
+        self.enter(mat);
         self.helper(H_MATERIALIZE, &[], I32);
         self.b.ins().jump(cont, &[]);
-        self.b.switch_to_block(cont);
+        self.enter(cont);
     }
     /// Pile à plat, une fois l'instruction sûre d'aboutir.
     fn mmx_tag(&mut self) {

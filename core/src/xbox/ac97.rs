@@ -8,13 +8,15 @@ pub struct Ac97 {
     /// Position dans le tampon courant (échantillons de 16 bits), par sortie.
     pos: [u32; 2],
     started: [bool; 2],
+    /// Arrêté au bout de la liste : le prochain descripteur relance au suivant.
+    ended: [bool; 2],
 }
 
 const OUT: [usize; 2] = [0x110, 0x170];
 
 impl Ac97 {
     pub fn new(ram: usize, len: usize) -> Ac97 {
-        Ac97 { regs: vec![0; 0x1000], ram, len, pos: [0; 2], started: [false; 2] }
+        Ac97 { regs: vec![0; 0x1000], ram, len, pos: [0; 2], started: [false; 2], ended: [false; 2] }
     }
     fn g32(&self, a: usize) -> u32 {
         u32::from_le_bytes(self.regs[a..a + 4].try_into().unwrap())
@@ -56,6 +58,7 @@ impl Ac97 {
                         self.pos[s] = 0;
                         self.regs[a] = 0;
                         self.started[s] = false;
+                        self.ended[s] = false;
                     } else {
                         self.regs[a] = b;
                         self.started[s] |= b & 1 != 0;
@@ -76,7 +79,8 @@ impl Ac97 {
     fn sync(&mut self, s: usize) {
         let o = OUT[s];
         let run = self.regs[o + 0xB] & 1 != 0;
-        if run && self.regs[o + 4] != self.regs[o + 5] && self.regs[o + 6] & 1 != 0 {
+        if run && self.ended[s] && self.regs[o + 4] != self.regs[o + 5] {
+            self.ended[s] = false;
             self.regs[o + 6] &= !1;
             self.regs[o + 4] = (self.regs[o + 4] + 1) & 31;
             self.pos[s] = 0;
@@ -86,7 +90,7 @@ impl Ac97 {
             if !self.started[s] {
                 self.regs[o + 6] = 1;
             }
-        } else if self.regs[o + 4] != self.regs[o + 5] || self.pos[s] == 0 {
+        } else if !self.ended[s] {
             self.regs[o + 6] &= !1;
         }
     }
@@ -126,6 +130,7 @@ impl Ac97 {
                     }
                     if civ == self.regs[o + 5] as u32 {
                         self.regs[o + 6] |= 5;
+                        self.ended[s] = true;
                     } else {
                         self.regs[o + 4] = (civ as u8 + 1) & 31;
                         self.pos[s] = 0;

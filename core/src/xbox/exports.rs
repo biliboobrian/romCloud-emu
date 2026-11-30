@@ -1449,7 +1449,8 @@ impl Sys<'_> {
             }
             201 => {
                 let (out, oa) = (self.arg(0), self.arg(1));
-                let (_, n) = self.oa_name(oa);
+                let (root, n) = self.oa_name(oa);
+                let n = if n.is_empty() && root == 0xFFFF_FFFD { "\\??".to_string() } else { n };
                 if n.eq_ignore_ascii_case("\\??") || n.eq_ignore_ascii_case("\\Device") || n == "\\" {
                     let o = match self.named(&n, Kind::Directory) {
                         Some(o) => {
@@ -1542,7 +1543,11 @@ impl Sys<'_> {
                         }
                         Ret(STATUS_SUCCESS, 6)
                     }
-                    Some(_) => Ret(0xC000_0023, 6),
+                    Some(_) => {
+                        // Trop long pour le tampon : entrée sautée.
+                        self.w32(ctx, idx + 1);
+                        Ret(0xC000_0023, 6)
+                    }
                     None => Ret(0x8000_001A, 6),
                 }
             }

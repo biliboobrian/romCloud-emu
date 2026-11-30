@@ -33,6 +33,8 @@ struct Region {
 /// Région gardée sur disque : variante, étendues (décalage depuis le début, longueur), code.
 struct Saved {
     key: u32,
+    /// Blocs de code à accès par routines lors de la traduction (empreinte).
+    sites: u32,
     ranges: Vec<(u32, u32)>,
     code: Vec<u8>,
 }
@@ -223,7 +225,7 @@ impl Engine {
         for (k, p) in h {
             cpu.helpers[k] = p;
         }
-        let src = concat!(include_str!("recomp.rs"), include_str!("decode.rs"), include_str!("mod.rs"));
+        let src = concat!(include_str!("recomp.rs"), include_str!("decode.rs"), include_str!("mod.rs"), include_str!("engine.rs"));
         let cache_tag = crate::jit::hash(src.as_bytes()) ^ tag;
         let mut e = Engine {
             jit,
@@ -343,11 +345,14 @@ impl Engine {
         let r = self.install(c, eip, key, f as usize, &built.ranges, built.insns as u32);
         if !mode.single && self.cache_path.is_some() {
             if let Some(h) = self.content_hash(c, &built.ranges) {
-                let rel = built.ranges.iter().map(|&(s, l)| (s.wrapping_sub(eip), l)).collect();
-                self.cache.entry((eip, 0)).or_default().push(Saved { key, ranges: rel, code });
-                let v = self.cache.get_mut(&(eip, 0)).unwrap();
-                let last = v.last_mut().unwrap();
-                last.code.extend_from_slice(&h.to_le_bytes());
+                let sites = self.sites_of(&built.ranges);
+                let rel: Vec<(u32, u32)> = built.ranges.iter().map(|&(s, l)| (s.wrapping_sub(eip), l)).collect();
+                let mut code = code;
+                code.extend_from_slice(&h.to_le_bytes());
+                let v = self.cache.entry((eip, 0)).or_default();
+                // Même code, autres accès : l'ancienne traduction est remplacée.
+                v.retain(|s| s.key != key || s.ranges != rel || s.code[s.code.len() - 8..] != h.to_le_bytes());
+                v.push(Saved { key, sites, ranges: rel, code });
                 self.cache_new += 1;
             }
         }
@@ -391,6 +396,19 @@ impl Engine {
         Some(hash_fast(&data))
     }
 
+    /// Empreinte des blocs de `ranges` dont les accès passent par des routines.
+    fn sites_of(&self, ranges: &[(u32, u32)]) -> u32 {
+        let mut h = 0u32;
+        for &(s, l) in ranges {
+            for b in s >> 8..=s.wrapping_add(l.max(1) - 1) >> 8 {
+                if self.sites.contains(&b) {
+                    h = (h ^ b).wrapping_mul(0x0100_0193);
+                }
+            }
+        }
+        h
+    }
+
     fn from_cache(&mut self, c: &mut Cpu, eip: u32, mode: Mode) -> Option<usize> {
         let v = self.cache.get(&(eip, 0))?;
         let keys = Self::keys(mode);
@@ -401,7 +419,7 @@ impl Engine {
             let n = s.code.len() - 8;
             let h = u64::from_le_bytes(s.code[n..].try_into().unwrap());
             let ranges: Vec<(u32, u32)> = s.ranges.iter().map(|&(o, l)| (eip.wrapping_add(o), l)).collect();
-            if self.content_hash(c, &ranges) == Some(h) {
+            if s.sites == self.sites_of(&ranges) && self.content_hash(c, &ranges) == Some(h) {
                 let key = s.key;
                 let f = self.jit.place(&s.code[..n]).ok()? as usize;
                 self.loaded += 1;
@@ -427,8 +445,12 @@ impl Engine {
         if a as u64 | (b as u64) << 32 != self.cache_tag {
             return;
         }
+        for _ in 0..r32(&d).unwrap_or(0) {
+            let Some(b) = r32(&d) else { return };
+            self.sites.insert(b);
+        }
         while let Some(eip) = r32(&d) {
-            let (Some(key), Some(n)) = (r32(&d), r32(&d)) else { return };
+            let (Some(key), Some(sites), Some(n)) = (r32(&d), r32(&d), r32(&d)) else { return };
             let mut ranges = Vec::new();
             for _ in 0..n {
                 let (Some(o), Some(l)) = (r32(&d), r32(&d)) else { return };
@@ -441,7 +463,7 @@ impl Engine {
                 code.extend_from_slice(&w.to_le_bytes());
             }
             code.truncate(len as usize);
-            self.cache.entry((eip, 0)).or_default().push(Saved { key, ranges, code });
+            self.cache.entry((eip, 0)).or_default().push(Saved { key, sites, ranges, code });
         }
     }
 
@@ -454,10 +476,15 @@ impl Engine {
         let mut out: Vec<u8> = Vec::new();
         out.extend_from_slice(&CACHE_MAGIC.to_le_bytes());
         out.extend_from_slice(&self.cache_tag.to_le_bytes());
+        out.extend_from_slice(&(self.sites.len() as u32).to_le_bytes());
+        for b in &self.sites {
+            out.extend_from_slice(&b.to_le_bytes());
+        }
         for ((eip, _), v) in &self.cache {
             for s in v {
                 out.extend_from_slice(&eip.to_le_bytes());
                 out.extend_from_slice(&s.key.to_le_bytes());
+                out.extend_from_slice(&s.sites.to_le_bytes());
                 out.extend_from_slice(&(s.ranges.len() as u32).to_le_bytes());
                 for (o, l) in &s.ranges {
                     out.extend_from_slice(&o.to_le_bytes());
@@ -594,6 +621,11 @@ impl Engine {
                 EXIT_MEM => {
                     self.mem_exits += 1;
                     let at = c.eip;
+                    // Périphérique : la région est retraduite tout de suite avec des appels.
+                    if !self.sites.contains(&(at >> 8)) && Self::device_access(c, at) {
+                        self.add_site(c, at);
+                        continue;
+                    }
                     let n = self.site_hits.entry(at).or_default();
                     *n += 1;
                     if *n == 8 {
@@ -673,6 +705,17 @@ impl Engine {
             }
         }
         None
+    }
+
+    /// L'opérande en mémoire de l'instruction à `at` est-il hors de la mémoire vive ?
+    fn device_access(c: &mut Cpu, at: u32) -> bool {
+        match c.fetch(at) {
+            Ok(i) if matches!(i.op, 0xA0..=0xA3) || (i.has_modrm && i.is_mem()) => {
+                let ea = c.ea(&i);
+                c.mem.pt[(ea >> 12) as usize] & super::mem::P_PRESENT == 0
+            }
+            _ => false,
+        }
     }
 
     /// L'instruction à `at` accède souvent hors de la mémoire directe : ses régions sont retraduites.
