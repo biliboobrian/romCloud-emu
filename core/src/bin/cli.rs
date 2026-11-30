@@ -85,6 +85,12 @@ fn main() {
         i += 1;
     }
     inputs.sort();
+    if system == "psp" {
+        // Disque lu au fur et à mesure.
+        let m = romcloud_emu::system::open_path(&system, std::path::Path::new(rom_path), cache.as_deref(), true).expect("jeu");
+        run_machine(m, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
+        return;
+    }
     let rom = std::fs::read(rom_path).expect("lecture du jeu");
     if system != "gb" && system != "gbc" {
         run_generic(&system, rom, frames, &inputs, png, png_every, cache.as_deref(), wav, filter, verify, precompile, scale, view);
@@ -144,7 +150,11 @@ fn run_generic(system: &str, rom: Vec<u8>, frames: u32, inputs: &[(u32, u32)], p
     if let Some(d) = dir {
         std::fs::create_dir_all(d).unwrap();
     }
-    let mut m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    let m = romcloud_emu::system::open(system, rom, dir, true).expect("jeu");
+    run_machine(m, frames, inputs, png, png_every, dir, wav, filter, verify, precompile, scale, view);
+}
+
+fn run_machine(mut m: Box<dyn Machine>, frames: u32, inputs: &[(u32, u32)], png: Option<String>, png_every: Option<(u32, PathBuf)>, _dir: Option<&std::path::Path>, wav: Option<String>, filter: romcloud_emu::filter::Filter, verify: bool, precompile: bool, scale: u32, view: bool) {
     m.set_verify(verify);
     m.set_layer_capture(matches!(filter, romcloud_emu::filter::Filter::XbrzLayers(_)));
     m.set_internal_scale(scale);

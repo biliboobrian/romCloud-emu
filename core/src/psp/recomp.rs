@@ -1501,6 +1501,11 @@ impl Em<'_> {
         if !sat_mask_only {
             return false;
         }
+        // Voie hors du vecteur : résultat nul, par la routine partagée.
+        let n = vfpu::size(op);
+        if vfpu::invalid(p[0], n) | vfpu::invalid(p[1], n) != 0 {
+            return false;
+        }
         match op >> 26 {
             24 => matches!((op >> 23) & 7, 0 | 1),
             25 => matches!((op >> 23) & 7, 0 | 1),
@@ -1750,7 +1755,7 @@ impl Em<'_> {
                 }
             },
             55 => {
-                let v = if op & 0x80_0000 != 0 { vfpu::h2f(op & 0xFFFF) } else { ((op & 0xFFFF) as i16 as f32).to_bits() };
+                let v = if op & 0x80_0000 != 0 { vfpu::vfim(op & 0xFFFF) } else { ((op & 0xFFFF) as i16 as f32).to_bits() };
                 let v = self.fk(v);
                 self.vst(vfpu::reg(vt), v);
             }

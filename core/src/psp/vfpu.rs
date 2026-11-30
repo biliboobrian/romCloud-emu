@@ -360,6 +360,16 @@ fn trunc22(v: f64) -> u32 {
     flush(f & !3)
 }
 
+/// Même chose, un bit d'arrondi en plus (inverses).
+fn trunc22_bias(v: f64) -> u32 {
+    let a = v.abs();
+    let mut f = (a as f32).to_bits();
+    if f32::from_bits(f) as f64 > a && f > 0 {
+        f -= 1;
+    }
+    flush((f + 1) & !3) | if v < 0.0 { 0x8000_0000 } else { 0 }
+}
+
 /// Quart de tour de l'angle `v` (en quarts de tour), reste en virgule fixe sur 23 bits et parité.
 fn quarter(v: u32) -> (u32, u64) {
     // |v| modulo 4, en 2^-23.
@@ -383,10 +393,9 @@ fn quarter(v: u32) -> (u32, u64) {
     ((x >> 23) as u32, x & 0x7F_FFFF)
 }
 
-/// sin(reste · π/2), tronqué à 2^-22.
+/// sin(reste · π/2), sur 22 bits.
 fn sin_fixed(f: u64) -> f64 {
-    let x = f as f64 / 8388608.0 * std::f64::consts::FRAC_PI_2;
-    (x.sin() * 4194304.0).floor() / 4194304.0
+    f32::from_bits(trunc22((f as f64 / 8388608.0 * std::f64::consts::FRAC_PI_2).sin())) as f64
 }
 
 pub fn sin(v: u32) -> u32 {
@@ -424,7 +433,7 @@ pub fn rcp(v: u32) -> u32 {
     if !exact() {
         return flush((1.0 / f32::from_bits(v)).to_bits()) & !3;
     }
-    trunc22(1.0 / f32::from_bits(v) as f64)
+    trunc22_bias(1.0 / f32::from_bits(v) as f64)
 }
 
 pub fn rsq(v: u32) -> u32 {
@@ -438,7 +447,7 @@ pub fn rsq(v: u32) -> u32 {
     if v == 0x7F80_0000 {
         return 0;
     }
-    trunc22(1.0 / (f32::from_bits(v) as f64).sqrt())
+    trunc22_bias(1.0 / (f32::from_bits(v) as f64).sqrt())
 }
 
 pub fn sqrt(v: u32) -> u32 {
@@ -507,7 +516,6 @@ pub fn exp2(v: u32) -> u32 {
     ((i + 127) as u32) << 23 | (r as u32) & 0x7F_FFFC
 }
 
-/// Nombre de bits gardés sous la virgule selon la grandeur du résultat.
 pub fn log2(v: u32) -> u32 {
     if v & 0x7F80_0000 == 0 {
         return 0xFF80_0000;
@@ -520,9 +528,7 @@ pub fn log2(v: u32) -> u32 {
     }
     let e = ((v >> 23) & 255) as i64 - 127;
     let f = (1.0 + (v & 0x7F_FFFF) as f64 / 8388608.0).log2();
-    // Partie fractionnaire sur 22 bits au plus, puis mantisse tronquée à 22 bits.
-    let step = if e == 0 || e == -1 { 4194304.0 } else { (1u64 << (19 - (63 - e.unsigned_abs().leading_zeros() as i64).max(0)).max(8)) as f64 };
-    let r = e as f64 + (f * step).floor() / step;
+    let r = e as f64 + f;
     trunc22(r)
 }
 
@@ -596,14 +602,18 @@ pub fn f2h(v: u32) -> u32 {
         return s | 0x7C00;
     }
     if e <= 0 {
-        if e < -10 {
-            return s;
-        }
-        let m = m | 0x80_0000;
-        let sh = (14 - e) as u32;
-        return s | m >> sh;
+        return s;
     }
     s | (e as u32) << 10 | m >> 13
+}
+
+/// Constante de vfim : demi-flottant dénormalisé mis à zéro.
+pub fn vfim(v: u32) -> u32 {
+    if v & 0x7C00 == 0 {
+        (v & 0x8000) << 16
+    } else {
+        h2f(v)
+    }
 }
 
 pub fn h2f(v: u32) -> u32 {
@@ -661,6 +671,14 @@ fn apply(pfx: u32, r: [u32; 4], n: usize) -> [u32; 4] {
         *x = v;
     }
     o
+}
+
+/// Voies dont le préfixe désigne un élément hors du vecteur : le résultat y vaut zéro.
+pub fn invalid(pfx: u32, n: usize) -> u32 {
+    if pfx == 0xE4 {
+        return 0;
+    }
+    (0..n).filter(|&i| (pfx >> (12 + i)) & 1 == 0 && (pfx >> (2 * i)) & 3 >= n as u32).map(|i| 1 << i).sum()
 }
 
 struct Op<'a> {
@@ -726,12 +744,20 @@ impl Op<'_> {
     fn with_s(&self, swz: u32, r: [u32; 4]) -> [u32; 4] {
         apply(self.s.vc[0] & !0xFF | swz, r, 4)
     }
+    fn zap(&self, o: &mut [u32; 4], m: u32) {
+        for (i, x) in o.iter_mut().enumerate() {
+            if m >> i & 1 != 0 {
+                *x = 0;
+            }
+        }
+    }
     fn map1(&mut self, f: impl Fn(u32) -> u32) {
         let s = self.src(self.n);
         let mut o = [0; 4];
         for i in 0..self.n {
             o[i] = f(s[i]);
         }
+        self.zap(&mut o, invalid(self.s.vc[0], self.n));
         self.dst(self.n, &o);
     }
     fn map2(&mut self, f: impl Fn(u32, u32) -> u32) {
@@ -740,6 +766,7 @@ impl Op<'_> {
         for i in 0..self.n {
             o[i] = f(s[i], t[i]);
         }
+        self.zap(&mut o, invalid(self.s.vc[0], self.n) | invalid(self.s.vc[1], self.n));
         self.dst(self.n, &o);
     }
     /// Colonnes d'une matrice : out[colonne][ligne].
@@ -798,6 +825,9 @@ pub fn exec(s: &mut Regs, op: u32) {
                 for i in 0..n {
                     let (x, y) = if i + 1 < n { (a[i], b[i]) } else { (o.s1(a[i]), o.t1(b[i])) };
                     r[i] = div(x, y);
+                }
+                if (invalid(o.s.vc[0], 1) | invalid(o.s.vc[1], 1)) != 0 {
+                    r[n - 1] = 0;
                 }
                 o.dst_serial(n, &r);
             }
@@ -946,7 +976,7 @@ pub fn exec(s: &mut Regs, op: u32) {
             _ => {}
         },
         55 => {
-            let v = if op & 0x80_0000 != 0 { h2f(op & 0xFFFF) } else { ((op & 0xFFFF) as i16 as f32).to_bits() };
+            let v = if op & 0x80_0000 != 0 { vfim(op & 0xFFFF) } else { ((op & 0xFFFF) as i16 as f32).to_bits() };
             o.vd = vt;
             o.dst(1, &[v, 0, 0, 0]);
         }
@@ -1000,6 +1030,7 @@ fn group0(o: &mut Op, op: u32) {
         }
         5 => {
             let r = o.src(n).map(sat1);
+            o.s.vc[2] &= 0xF00;
             o.dst(n, &r);
         }
         6 | 7 => {
@@ -1013,6 +1044,9 @@ fn group0(o: &mut Op, op: u32) {
             for i in 0..n {
                 let v = if i + 1 < n { s[i] } else { o.s1(s[i]) };
                 r[i] = unary(k, v);
+            }
+            if invalid(o.s.vc[0], 1) != 0 {
+                r[n - 1] = 0;
             }
             o.dst_serial(n, &r);
         }
@@ -1170,8 +1204,8 @@ fn group2(o: &mut Op, op: u32) {
         k @ (0 | 1 | 8 | 9) => {
             let a = o.src(n);
             let r = match k {
-                0 => [min(a[0], a[1]), max(a[0], a[1]), min(a[2], a[3]), max(a[2], a[3])],
-                1 => [min(a[0], a[3]), min(a[1], a[2]), max(a[1], a[2]), max(a[0], a[3])],
+                0 => [min(a[1], a[0]), max(a[1], a[0]), min(a[3], a[2]), max(a[3], a[2])],
+                1 => [min(a[3], a[0]), min(a[2], a[1]), max(a[2], a[1]), max(a[3], a[0])],
                 8 => [max(a[0], a[1]), min(a[0], a[1]), max(a[2], a[3]), min(a[2], a[3])],
                 _ => [max(a[0], a[3]), max(a[1], a[2]), min(a[1], a[2]), min(a[0], a[3])],
             };
@@ -1202,7 +1236,7 @@ fn group2(o: &mut Op, op: u32) {
         5 => {
             let a = o.src(n);
             let one = 0x3F80_0000;
-            let r = [sat0(sub(one, a[0])), sat0(flush(a[0])), sat0(sub(one, a[1])), sat0(flush(a[1]))];
+            let r = [sat0(sub(one, a[0])), sat0(add(0, a[0])), sat0(sub(one, a[1])), sat0(add(0, a[1]))];
             o.dst((n * 2).min(4), &r);
         }
         k @ (6 | 7) => {
@@ -1305,6 +1339,38 @@ fn group6(o: &mut Op, op: u32) {
             o.put_matrix(n, &r);
         }
         20..=23 => {
+            if n == 3 {
+                // Produit vectoriel : voies écrites de la dernière à la première, sources relues à chacune.
+                for i in [2usize, 1, 0] {
+                    let (a, b) = (o.raw(o.vs, 3), o.raw(o.vt, 3));
+                    let (x, y) = [(1, 2), (2, 0), (0, 1)][i];
+                    let (mut p, mut q) = ([0; 4], [0; 4]);
+                    if i == 2 {
+                        (p[x], p[y]) = (o.s1(a[x]), a[y] ^ 0x8000_0000);
+                        (q[x], q[y]) = (o.t1(b[y]), b[x]);
+                        if o.s.pfx != 0 {
+                            let sw = |p: u32, k: u32| p & !0x3F | k;
+                            p = apply(o.s.vc[0] ^ 0x2_0000, a, 3);
+                            q = apply(sw(o.s.vc[1], 0x21), b, 3);
+                            if invalid(o.s.vc[0], 1) != 0 || o.s.vc[0] & 3 == 2 {
+                                p[0] = 0;
+                            }
+                            p[2] = 0;
+                        }
+                    } else {
+                        (p[x], p[y]) = (a[x], a[y] ^ 0x8000_0000);
+                        (q[x], q[y]) = (b[y], b[x]);
+                    }
+                    let v = dot(&p, &q);
+                    let r = vec(o.vd, 3)[i];
+                    if i < 2 {
+                        o.s.v[r] = v;
+                    } else if !o.masked(0) {
+                        o.s.v[r] = o.sat(0, v);
+                    }
+                }
+                return;
+            }
             let (a, b) = (o.raw(o.vs, n), o.raw(o.vt, n));
             let mut r = [0; 4];
             // Chaque voie est un produit scalaire de s par t permuté et signé.
@@ -1387,7 +1453,6 @@ fn group6(o: &mut Op, op: u32) {
             let imm = (op >> 16) & 31;
             let (sl, cl) = (((imm >> 2) & 3) as usize, (imm & 3) as usize);
             let v = o.s.v[reg(o.vs)];
-            let c = cos(v);
             let mut sn = sin(o.s1(v));
             if imm & 16 != 0 {
                 sn = neg(sn);
@@ -1398,13 +1463,14 @@ fn group6(o: &mut Op, op: u32) {
             } else {
                 r[sl] = sn;
             }
-            let mut w = [0; 4];
-            for i in 0..n {
-                w[i] = if i == cl { c } else { o.sat(i, r[i]) };
-            }
+            // Le sinus (ou zéro) est écrit partout d'abord : le cosinus relit l'angle.
             let d = vec(o.vd, n);
             for i in 0..n {
-                o.s.v[d[i]] = w[i];
+                let x = o.sat(i, r[i]);
+                o.s.v[d[i]] = x;
+            }
+            if cl < n {
+                o.s.v[d[cl]] = cos(o.s.v[reg(o.vs)]);
             }
         }
         _ => {}

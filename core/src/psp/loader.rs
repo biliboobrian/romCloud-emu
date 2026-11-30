@@ -137,7 +137,16 @@ impl Psp {
                 }
             }
         }
-        let info = base.wrapping_add((ph(0, 3) & 0x7FFF_FFFF).wrapping_sub(ph(0, 1))).wrapping_add(ph(0, 2));
+        let mut info = base.wrapping_add((ph(0, 3) & 0x7FFF_FFFF).wrapping_sub(ph(0, 1))).wrapping_add(ph(0, 2));
+        // Section nommée, sinon position donnée par le premier segment.
+        let strs = e.u32(shoff + e.u16(50) as usize * shsize + 16) as usize;
+        for i in 0..shnum {
+            let sh = |f: usize| e.u32(shoff + i * shsize + 4 * f);
+            let n = strs + sh(0) as usize;
+            if data.get(n..n + 21) == Some(&b".rodata.sceModuleInfo"[..]) {
+                info = base.wrapping_add(sh(3));
+            }
+        }
         let m = &self.mem;
         let name = String::from_utf8_lossy(m.slice(info + 4, 28)).trim_end_matches('\0').to_string();
         let gp = m.r32(info + 32);

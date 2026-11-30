@@ -54,7 +54,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "psp"];
 
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
 pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
@@ -65,6 +65,15 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "sms" => Ok(crate::sms::MasterSystem::new(rom, dir)?),
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
+        "psp" => Ok(crate::psp::Psp::open_rom(rom, dir)?),
         _ => Err(format!("système non géré : {system}")),
     }
+}
+
+/// Comme `open`, depuis un fichier ; les jeux trop gros pour la mémoire (PSP) sont lus depuis le disque.
+pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
+    if system == "psp" {
+        return Ok(crate::psp::Psp::open_path(path, dir)?);
+    }
+    open(system, std::fs::read(path).map_err(|e| e.to_string())?, dir, recompile)
 }

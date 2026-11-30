@@ -406,8 +406,8 @@ impl Ge {
         if self.c(0x1D) & 1 != 0 && !st.clear {
             let area = (s[1].x - s[0].x) as i64 * (s[2].y - s[0].y) as i64 - (s[1].y - s[0].y) as i64 * (s[2].x - s[0].x) as i64;
             let cw = (area > 0) != odd;
-            // CULL : 0 garde les faces horaires, 1 les antihoraires.
-            if cw == (self.c(0x9B) & 1 != 0) || area == 0 {
+            // CULL : 1 garde les faces horaires, 0 les antihoraires.
+            if cw != (self.c(0x9B) & 1 != 0) || area == 0 {
                 return;
             }
         }

@@ -255,6 +255,17 @@ pub fn fpu_op(kind: u32, a: u32, b: u32, fcr31: u32) -> u32 {
         }
         .to_bits();
     }
+    let nan = |v: u32| v & 0x7FFF_FFFF > 0x7F80_0000;
+    if nan(a) {
+        return a | 0x40_0000;
+    }
+    if kind != FOP_SQRT && nan(b) {
+        return b | 0x40_0000;
+    }
+    // FS : une somme avec zéro rend l'autre opérande tel quel, même dénormalisé.
+    if fcr31 & 0x0100_0000 != 0 && kind <= 1 && (a << 1 == 0 || b << 1 == 0) && a << 1 != b << 1 {
+        return if b << 1 == 0 { a } else { b ^ kind << 31 };
+    }
     set_fp_mode(fcr31 & 3);
     let (x, y) = (black_box(f32::from_bits(a)), black_box(f32::from_bits(b)));
     let r = black_box(match kind {

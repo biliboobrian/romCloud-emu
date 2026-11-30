@@ -878,7 +878,7 @@ fn lw_try(p: &mut Psp, work: u32, n: i32) -> Result<bool, u32> {
     if level as i64 + n as i64 > i32::MAX as i64 {
         return Err(err::LWMUTEX_OVF);
     }
-    if id == u32::MAX || (p.lwmutex(id).is_none() && level == 0) {
+    if id == u32::MAX {
         return Err(err::LWMUTEX_NOT_FOUND);
     }
     if level == 0 {
@@ -908,6 +908,9 @@ fn lw_lock(p: &mut Psp, cb: bool) {
         Ok(false) => {
             if may_wait(p) {
                 let id = p.mem.r32(work + 16);
+                if p.lwmutex(id).is_none() {
+                    return p.ret(err::LWMUTEX_NOT_FOUND);
+                }
                 p.mem.w32(work + 12, p.mem.r32(work + 12) + 1);
                 p.wait(W::LwMutex, id, [n as u32, 0, 0, 0], t, cb);
             }

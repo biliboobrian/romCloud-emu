@@ -176,6 +176,15 @@ impl Psp {
         Ok(p)
     }
 
+    /// Programme donné en mémoire : posé dans le dossier du jeu, d'où il est lu.
+    pub fn open_rom(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<Psp>, String> {
+        let d = dir.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        let f = d.join("programme.bin");
+        std::fs::write(&f, rom).map_err(|e| e.to_string())?;
+        Psp::open_path(&f, dir)
+    }
+
     // --- Temps ---
 
     pub fn now_us(&self) -> u64 {
