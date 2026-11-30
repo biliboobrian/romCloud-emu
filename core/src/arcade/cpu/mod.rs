@@ -5,6 +5,7 @@ use std::path::Path;
 use crate::jit::{BlockFn, Jit};
 
 pub mod m6502;
+pub mod m6809;
 pub mod m68000;
 pub mod sem;
 pub mod z80;
@@ -85,6 +86,9 @@ pub fn translators_hash() -> u64 {
             include_str!("mod.rs"),
             include_str!("m68000.rs"),
             include_str!("z80.rs"),
+            include_str!("sem.rs"),
+            include_str!("m6502.rs"),
+            include_str!("m6809.rs"),
         )
         .as_bytes(),
     )

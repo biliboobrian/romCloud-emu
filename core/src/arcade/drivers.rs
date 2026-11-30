@@ -1,6 +1,6 @@
 //! Table des pilotes. Un jeu : ses ROM (région, rang, taille, CRC) et la fonction de sa carte.
 use super::neogeo::loader;
-use super::{Driver, Load, Rom};
+use super::{exidy, gridlee, Driver, Load, Rom};
 
 const fn rom(region: &'static str, name: &'static str, offset: usize, size: usize, crc: u32) -> Rom {
     Rom { region, name, offset, size, crc, load: Load::Plain }
@@ -62,5 +62,69 @@ pub static DRIVERS: &[Driver] = &[
             rom("c", "256-c1.c1", 0, 0x80_0000, 0x5a79_c34e),
         ],
         open: loader::refuse_encrypted,
+    },
+    Driver {
+        name: "gridlee",
+        title: "Gridlee",
+        needs: &[],
+        roms: &[
+            rom("main", "gridfnla.bin", 0xa000, 0x1000, 0x1c43539e),
+            rom("main", "gridfnlb.bin", 0xb000, 0x1000, 0xc48b91b8),
+            rom("main", "gridfnlc.bin", 0xc000, 0x1000, 0x6ad436dd),
+            rom("main", "gridfnld.bin", 0xd000, 0x1000, 0xf7188ddb),
+            rom("main", "gridfnle.bin", 0xe000, 0x1000, 0xd5330bee),
+            rom("main", "gridfnlf.bin", 0xf000, 0x1000, 0x695d16a3),
+            rom("gfx", "gridpix0.bin", 0x0, 0x1000, 0xe6ea15ae),
+            rom("gfx", "gridpix1.bin", 0x1000, 0x1000, 0xd722f459),
+            rom("gfx", "gridpix2.bin", 0x2000, 0x1000, 0x1e99143c),
+            rom("gfx", "gridpix3.bin", 0x3000, 0x1000, 0x274342a0),
+            rom("prom", "grdrprom.bin", 0x0, 0x800, 0xf28f87ed),
+            rom("prom", "grdgprom.bin", 0x800, 0x800, 0x921b0328),
+            rom("prom", "grdbprom.bin", 0x1000, 0x800, 0x04350348),
+        ],
+        open: gridlee::open,
+    },
+    Driver {
+        name: "sidetrac",
+        title: "Side Trak",
+        needs: &[],
+        roms: &[
+            rom("main", "stl8a-1", 0x2800, 0x800, 0xe41750ff),
+            rom("main", "stl7a-2", 0x3000, 0x800, 0x57fb28dc),
+            rom("main", "stl6a-2", 0x3800, 0x800, 0x4226d469),
+            rom("main", "stl9c-1", 0x4800, 0x400, 0x08710a84),
+            rom("gfx", "stl11d", 0x0, 0x200, 0x3bd1acc1),
+        ],
+        open: exidy::open,
+    },
+    Driver {
+        name: "targ",
+        title: "Targ",
+        needs: &[],
+        roms: &[
+            rom("main", "hrl_10a1.10a", 0x1800, 0x800, 0x969744e1),
+            rom("main", "hrl_9a1.9a", 0x2000, 0x800, 0xa177a72d),
+            rom("main", "hrl_8a1.8a", 0x2800, 0x800, 0x6e6928a5),
+            rom("main", "hrl_7a4.7a", 0x3000, 0x800, 0xe2f37f93),
+            rom("main", "hrl_6a3.6a", 0x3800, 0x800, 0xa60a1bfc),
+            rom("gfx", "hrl_11d-1.11d", 0x0, 0x400, 0x9f03513e),
+            rom("prom", "hra2b-1", 0x0, 0x20, 0x38e8024b),
+        ],
+        open: exidy::open,
+    },
+    Driver {
+        name: "spectar",
+        title: "Spectar",
+        needs: &[],
+        roms: &[
+            rom("main", "spl11a-3.11a", 0x1000, 0x800, 0x08880aff),
+            rom("main", "spl10a-2.10a", 0x1800, 0x800, 0xfca667c1),
+            rom("main", "spl9a-3.9a", 0x2000, 0x800, 0x9d4ce8ba),
+            rom("main", "spl8a-2.8a", 0x2800, 0x800, 0xcfacbadf),
+            rom("main", "spl7a-2.7a", 0x3000, 0x800, 0x4c4741ff),
+            rom("main", "spl6a-2.6a", 0x3800, 0x800, 0x0cb46b25),
+            rom("gfx", "hrl11d-2.11d", 0x0, 0x800, 0xc55b645d),
+        ],
+        open: exidy::open,
     },
 ];

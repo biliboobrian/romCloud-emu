@@ -6,6 +6,8 @@ use crate::system::Machine;
 
 pub mod cpu;
 mod drivers;
+mod exidy;
+mod gridlee;
 pub mod neogeo;
 pub mod romset;
 pub mod ym2610;
