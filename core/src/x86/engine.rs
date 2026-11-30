@@ -253,7 +253,7 @@ impl Engine {
             cache_new: 0,
             cache_tag,
             no_chain: false,
-            force_slow: std::env::var_os("X86_FORCE_SLOW").is_some(),
+            force_slow: false,
         };
         cpu.fast = e.fast.as_ptr();
         e.load_cache();

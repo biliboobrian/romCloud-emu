@@ -2,7 +2,7 @@
 //! (code traduit), mélange. Les grandes surfaces sont partagées entre fils par bandes horizontales.
 use std::sync::Arc;
 
-use super::ps::{Config, PsState};
+use super::ps::PsState;
 use super::vp::V4;
 
 /// Variables interpolées : diffuse, spéculaire, textures 0-3 (4 voies chacune), brouillard.
@@ -59,7 +59,6 @@ pub struct Draw {
     pub ram: usize,
     pub ram_len: usize,
     pub ps: unsafe extern "C" fn(*mut u8) -> u32,
-    pub cfg: Config,
     pub base: PsState,
     pub stages: [u32; 4],
     pub input: u32,

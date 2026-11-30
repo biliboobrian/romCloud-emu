@@ -865,7 +865,7 @@ impl Nv2a {
         self.draws += 1;
         if let Some(d) = self.draw_state() {
             if self.trace {
-                eprintln!("dessin {} : {} triangles, surface {:x} {}x{}, étages {:?}, premier {:?}", self.draws, t.len(), d.surf.color - 0, d.surf.w, d.surf.h, d.stages, (t[0][0].x, t[0][0].y, t[0][0].z, t[0][0].w, &t[0][0].var[..4]));
+                eprintln!("dessin {} : {} triangles, surface {:x} {}x{}, étages {:?}, premier {:?}", self.draws, t.len(), d.surf.color, d.surf.w, d.surf.h, d.stages, (t[0][0].x, t[0][0].y, t[0][0].z, t[0][0].w, &t[0][0].var[..4]));
             }
             let flat = if d.flat { Some(if self.prim == 6 { 2 } else { 0 }) } else { None };
             self.pixels += raster::draw(&d, &t, flat, self.threads);
@@ -963,7 +963,6 @@ impl Nv2a {
             ram: self.ram,
             ram_len: self.ram_len,
             ps: f,
-            cfg,
             base,
             stages,
             input: m(0x1E78),

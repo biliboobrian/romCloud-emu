@@ -38,6 +38,7 @@ pub struct Config {
     pub fin1: u32,
 }
 
+#[cfg(test)]
 fn map(m: u32, x: f32) -> f32 {
     let p = x.max(0.0);
     match m {
@@ -51,6 +52,7 @@ fn map(m: u32, x: f32) -> f32 {
         _ => -x,
     }
 }
+#[cfg(test)]
 fn scale(op: u32, x: f32) -> f32 {
     let x = if op & 1 != 0 { x - 0.5 } else { x };
     let x = match op >> 1 & 3 {
@@ -62,7 +64,8 @@ fn scale(op: u32, x: f32) -> f32 {
     x.clamp(-1.0, 1.0)
 }
 
-/// Interpréteur de référence.
+/// Interpréteur de référence (essais).
+#[cfg(test)]
 pub fn run(c: &Config, s: &mut PsState) {
     let n = (c.control & 15).min(8) as usize;
     let mut r = s.r;
@@ -494,6 +497,7 @@ mod tests {
                 c.fin1 = 0;
             }
             let f = build(&*jit.isa, &c);
+            assert!(super::super::arm64_compiles(f.clone()));
             let (f, _) = jit.compile_code(t, f).unwrap();
             for _ in 0..4 {
                 let mut a = PsState::default();

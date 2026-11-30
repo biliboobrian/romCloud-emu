@@ -708,9 +708,7 @@ impl Sys<'_> {
         self.k.next_id += 4;
         let id = self.k.next_id;
         // Données locales en haut de la pile.
-        let tls_at = (top - tls) & !15;
         let tls_data = if tls > 0 { top - tls.next_multiple_of(4) } else { top };
-        let _ = tls_at;
         self.init_header(kt, T_THREAD, 0x44, 0);
         self.w32(kt + 0x1C, top);
         self.w32(kt + 0x20, limit);
@@ -795,9 +793,7 @@ impl Sys<'_> {
         th.ctx.clone().load(self.cpu);
         let fs = self.fs();
         self.w32(fs, seh);
-        let tls = self.r32(kt + 0x28);
-        // NtTib.StackBase : sommet de la pile sous les données locales.
-        self.w32(fs + 4, if tls != 0 { base } else { base });
+        self.w32(fs + 4, base);
         self.w32(fs + 8, limit);
         self.w32(fs + 0x28, kt);
         let n = self.r32(kt + 0x4C);
@@ -908,13 +904,13 @@ impl Sys<'_> {
         self.cpu.eip = f;
         self.cpu.eflags &= !x86::DF;
         self.k.nested += 1;
-        let r = self.run_nested(&|_| false);
+        let r = self.run_nested();
         self.k.nested -= 1;
         save.load(self.cpu);
         r
     }
     /// Exécute jusqu'au retour de l'appel imbriqué.
-    fn run_nested(&mut self, _stop: &dyn Fn(&Cpu) -> bool) -> u32 {
+    fn run_nested(&mut self) -> u32 {
         let mut guard = 0u32;
         loop {
             if self.cpu.budget <= 0 {
@@ -1241,7 +1237,6 @@ impl Sys<'_> {
     }
     /// RtlUnwind(cadre, adresse, enregistrement, valeur) : appelle les gestionnaires jusqu'au cadre visé.
     pub fn unwind(&mut self, frame: u32, rec: u32) {
-        let mut own = [0u32; 1];
         let rec = if rec != 0 {
             rec
         } else {
@@ -1251,7 +1246,6 @@ impl Sys<'_> {
             self.w32(a + 8, 0);
             self.w32(a + 12, 0);
             self.w32(a + 16, 0);
-            own[0] = a;
             a
         };
         let f = self.r32(rec + 4);

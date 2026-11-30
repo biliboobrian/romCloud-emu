@@ -26,6 +26,16 @@ pub mod xbe;
 use fs::{Volume, Xiso};
 use kernel::{Kernel, State, Sys, CPU_HZ, HLE_BASE, HLE_END, KDATA, RAM};
 
+/// Jeu d'instructions ARM64, pour vérifier à la compilation que le code traduit y est géré.
+#[cfg(test)]
+fn arm64_compiles(f: cranelift_codegen::ir::Function) -> bool {
+    use cranelift_codegen::settings;
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(settings::Flags::new(settings::builder())).unwrap();
+    let mut ctx = cranelift_codegen::Context::for_function(f);
+    let ok = ctx.compile(&*isa, &mut Default::default()).is_ok_and(|c| c.buffer.relocs().is_empty());
+    ok
+}
+
 pub const WIDTH: usize = 640;
 pub const HEIGHT: usize = 480;
 
@@ -188,11 +198,10 @@ impl Xbox {
         let h: Vec<u8> = x.data[..(x.headers as usize).min(x.data.len())].to_vec();
         s.cpu.mem.put_bytes(x.base, &h);
         for (i, sec) in x.sections.iter().enumerate() {
-            if sec.flags & 2 != 0 || true {
-                s.load_section(i);
-                let n = s.r32(sec.header + 0x18);
-                s.w32(sec.header + 0x18, n + 1);
-            }
+            // Toutes les sections, préchargées ou non (XeLoadSection ne fait plus que compter).
+            s.load_section(i);
+            let n = s.r32(sec.header + 0x18);
+            s.w32(sec.header + 0x18, n + 1);
         }
         // Table des imports.
         let mut a = x.thunks;
@@ -242,8 +251,6 @@ impl Xbox {
             if now / ms != self.last_slice {
                 self.last_slice = now / ms;
                 self.sys().yield_now();
-                let t = self.cpu.mem.ram.as_ptr() as usize;
-                let _ = t;
                 self.usb.borrow_mut().frame();
             }
             if !self.sys().running() {

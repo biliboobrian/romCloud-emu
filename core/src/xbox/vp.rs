@@ -436,7 +436,7 @@ pub fn build(isa: &dyn TargetIsa, code: &[[u32; 4]], start: usize) -> Function {
             7 => e.call(2, c),
             _ => zero,
         };
-        let mut out = |e: &mut E, o: &mut [Option<Value>; 16], k: usize, v: Value, mask: u32| {
+        let out = |e: &mut E, o: &mut [Option<Value>; 16], k: usize, v: Value, mask: u32| {
             let d = match o[k] {
                 Some(d) => d,
                 None if mask == 15 => v,
@@ -521,6 +521,7 @@ mod tests {
                 })
                 .collect();
             let f = build(&*jit.isa, &code, 0);
+            assert!(super::super::arm64_compiles(f.clone()));
             let (f, _) = jit.compile_code(t, f).unwrap();
             for _ in 0..4 {
                 let mut a = VpState::new();

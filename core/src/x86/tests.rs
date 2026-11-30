@@ -412,7 +412,7 @@ pub fn encode(f: &Form, rng: &mut Rng) -> Option<(Vec<u8>, Insn)> {
         b.push(rng.u32() as u8);
     }
     let at = b.len() - 12;
-    let mut probe = |b: &Vec<u8>| decode(0, &mut |a| Ok(b.get(a as usize).copied().unwrap_or(0))).unwrap();
+    let probe = |b: &Vec<u8>| decode(0, &mut |a| Ok(b.get(a as usize).copied().unwrap_or(0))).unwrap();
     let i = probe(&b);
     if let Some(m) = f.modrm {
         b[at] = m;
@@ -685,10 +685,13 @@ struct Count {
 enum Who {
     Interp,
     Jit,
+    /// Variante lente (x87 et SSE par les routines exactes).
+    JitSlow,
 }
 
 fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
     let mut t = Bench::new();
+    t.eng.force_slow = who == Who::JitSlow;
     let mut seed = 0x9E37_79B9_7F4A_7C15;
     if let Ok(s) = std::env::var("X86_SEED") {
         seed ^= s.parse::<u64>().unwrap().wrapping_mul(0xD134_2543_DE82_EF95);
@@ -756,7 +759,7 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
             c.forms.insert((f.op, if i.has_modrm { if i.is_mem() { i.reg() as u8 } else { i.modrm } } else { 0 }, f.o16, i.rep));
             let r = match who {
                 Who::Interp => t.cpu.step(),
-                Who::Jit => t.eng.run_one(&mut t.cpu),
+                _ => t.eng.run_one(&mut t.cpu),
             };
             let got = t.read_state();
             let eip = t.cpu.eip;
@@ -796,7 +799,7 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
                     // transcendantes ; PE après un résultat exact au dernier rang près.
                     let mut sw: u16 = sw_mask(&i, trans, &s, n);
                     // Voie rapide : PE, C1 et les bits d'exception de MXCSR ne sont pas tenus.
-                    let relaxed = who == Who::Jit && !t.eng.force_slow;
+                    let relaxed = who == Who::Jit;
                     if relaxed {
                         sw &= !0x0220;
                     }
@@ -809,7 +812,6 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
                             err = Some(d);
                         }
                     }
-                    if i.op == 0x1D7 || i.op == 0x1C5 {}
                     if err.is_none() {
                         err = diff(&n2, &got2, (ARITH | DF) & !und, sw, if relaxed { 0xFFC0 } else { 0xFFFF }, if trans { 1 } else { 0 });
                     }
@@ -846,9 +848,6 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
                 }
             }
             done += 1;
-        }
-        if done == 0 && f.modrm.is_none() {
-            // Forme qui n'existe pas (ModRM imposé invalide) : rien à essayer.
         }
     }
     let (mut bad, mut runs, mut nforms) = (0, 0, 0);
@@ -981,10 +980,7 @@ fn interp_simd_vs_native() {
 /// Variante lente : x87 et SSE par les routines exactes, tous les drapeaux comparés.
 #[test]
 fn jit_slow_vs_native() {
-    std::env::set_var("X86_FORCE_SLOW", "1");
-    let r = std::panic::catch_unwind(|| campaign(Who::Jit, n_per_form() / 8, |f| !is_int(f)));
-    std::env::remove_var("X86_FORCE_SLOW");
-    r.unwrap();
+    campaign(Who::JitSlow, n_per_form() / 8, |f| !is_int(f));
 }
 #[test]
 fn jit_int_vs_native() {
@@ -1215,8 +1211,6 @@ fn sequences(kinds: &[u32], count: usize) {
     let mut t = Bench::new();
     let mut rng = Rng(0xA076_1D64_78BD_642F ^ std::env::var("X86_SEED").ok().map_or(0, |s| s.parse::<u64>().unwrap().wrapping_mul(0x9E37_79B9_7F4A_7C15)));
     let (mut bad, mut insns, mut runs) = (0, 0u64, 0u64);
-    let mem_form = Form { family: "", op: 0, reg: None, modrm: None, o16: false, rep: 0, kind: 0 };
-    let _ = mem_form;
     for n in 0..count {
         let kind = kinds[n % kinds.len()];
         let mut body: Vec<Vec<u8>> = Vec::new();
@@ -1594,4 +1588,62 @@ fn self_modifying() {
     c.budget = 10_000;
     eng.run(&mut c);
     assert_eq!(c.r[EBX], (1..=20).sum::<u32>());
+}
+
+/// Toutes les formes traduites pour l'ARM64 (compilées, pas exécutées) : aucune opération non gérée, aucune
+/// relocalisation.
+#[test]
+fn compiles_for_arm64() {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    flags.set("opt_level", "none").unwrap();
+    flags.set("enable_probestack", "false").unwrap();
+    flags.set("preserve_frame_pointers", "true").unwrap();
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(settings::Flags::new(flags)).unwrap();
+    let mut t = Bench::new();
+    let mut rng = Rng(0xBF58_476D_1CE4_E5B9);
+    let (mut n, mut bad) = (0, 0);
+    let code_of = |t: &mut Bench, b: &[u8], mode: super::recomp::Mode, what: String, n: &mut u32, bad: &mut u32| {
+        t.put_code(b);
+        let cpu = &mut t.cpu;
+        let end = Native::insn_addr() + b.len() as u32;
+        let sites = std::collections::HashSet::new();
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut fetch = |pc: u32| if pc >= end { Err(Stop::Smc) } else { cpu.fetch(pc) };
+            let f = super::recomp::build(&*isa, &mut fetch, Native::insn_addr(), mode, &sites, false).unwrap().func;
+            let mut ctx = cranelift_codegen::Context::for_function(f);
+            let c = ctx.compile(&*isa, &mut Default::default()).map_err(|e| format!("{:?}", e.inner))?;
+            if !c.buffer.relocs().is_empty() {
+                return Err("relocalisations".to_string());
+            }
+            Ok(())
+        }));
+        *n += 1;
+        let err = match r {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e,
+            Err(p) => p.downcast_ref::<String>().cloned().or(p.downcast_ref::<&str>().map(|s| s.to_string())).unwrap_or_default(),
+        };
+        *bad += 1;
+        if *bad < 12 {
+            println!("{what} {b:02x?} : {}", err.chars().take(160).collect::<String>());
+        }
+    };
+    let modes = [super::recomp::Mode { ctl: 2, ..Default::default() }, super::recomp::Mode { ctl: 0, ..Default::default() }, super::recomp::Mode { ctl: 0xE, single: true, ..Default::default() }, super::recomp::Mode { fslow: true, sslow: true, ..Default::default() }];
+    for f in forms() {
+        for k in 0..6 {
+            if let Some((b, _)) = encode(&f, &mut rng) {
+                code_of(&mut t, &b, modes[k % 4], format!("{} {:x}", f.family, f.op), &mut n, &mut bad);
+            }
+        }
+    }
+    for kind in [0, 1, 2, 3] {
+        for _ in 0..150 {
+            let mut d = 0;
+            let b: Vec<u8> = (0..20).filter_map(|_| seq_insn(kind, &mut d, &mut rng)).flatten().collect();
+            code_of(&mut t, &b, modes[0], format!("suite {kind}"), &mut n, &mut bad);
+        }
+    }
+    println!("ARM64 : {n} régions compilées, {bad} refusées");
+    assert_eq!(bad, 0);
 }
