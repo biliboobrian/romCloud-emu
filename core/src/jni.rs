@@ -162,6 +162,16 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_arcadeTitle(env: Env,
     }
 }
 
+/// detect(fichier) : système d'un disque d'après son contenu, ou null.
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_detect(env: Env, _: JObject, path: JObject) -> JObject {
+    let path = string(env, path);
+    match guard(None, || system::detect(Path::new(&path))) {
+        Some(s) => new_string(env, s),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Jeux en plusieurs disques : nombre, et changement de disque.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_discCount(_: Env, _: JObject, h: i64) -> i32 {

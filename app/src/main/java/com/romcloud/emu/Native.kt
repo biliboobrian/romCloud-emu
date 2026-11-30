@@ -18,6 +18,8 @@ object Native {
     @JvmStatic external fun size(handle: Long): Int
     /** Archive .zip : null si ce n'est pas un jeu d'arcade reconnu, sinon son titre (vide s'il est inconnu). */
     @JvmStatic external fun arcadeTitle(path: String): String?
+    /** Système d'un disque d'après son contenu, ou null. */
+    @JvmStatic external fun detect(path: String): String?
     /** Jeu en plusieurs disques : leur nombre (1 sinon), et changement de disque. */
     @JvmStatic external fun discCount(handle: Long): Int
     @JvmStatic external fun setDisc(handle: Long, disc: Int)

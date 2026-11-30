@@ -457,7 +457,93 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS, PSX, ARCADE)
+    /** PSP (bits de la console, core/src/psp). */
+    val PSP = EmuSystem(
+        id = "psp",
+        name = "PSP",
+        shortName = "PSP",
+        extensions = listOf("iso", "cso", "pbp", "elf", "prx"),
+        buttons = listOf(
+            PadButton("SELECT", "SELECT", 0x1),
+            PadButton("START", "START", 0x8),
+            PadButton("UP", "↑", 0x10),
+            PadButton("RIGHT", "→", 0x20),
+            PadButton("DOWN", "↓", 0x40),
+            PadButton("LEFT", "←", 0x80),
+            PadButton("L1", "L", 0x100),
+            PadButton("R1", "R", 0x200),
+            PadButton("TRIANGLE", "△", 0x1000),
+            PadButton("CIRCLE", "○", 0x2000),
+            PadButton("CROSS", "✕", 0x4000),
+            PadButton("SQUARE", "□", 0x8000),
+        ),
+        pad = PadLayout(face = listOf("SQUARE", "CROSS", "TRIANGLE", "CIRCLE"), center = listOf("SELECT", "START"), shoulders = listOf("L1", "R1")),
+        defaultKeys = sonyKeys,
+        aspect = 480f / 272f,
+        recompiled = true,
+        analog = true,
+    )
+
+    /** Xbox (bits de core/src/xbox) : la croix de la manette virtuelle commande le stick gauche. */
+    val XBOX = EmuSystem(
+        id = "xbox",
+        name = "Xbox",
+        shortName = "XBOX",
+        extensions = listOf("iso", "xiso", "xbe"),
+        buttons = listOf(
+            PadButton("DUP", "D↑", 1 shl 0),
+            PadButton("DDOWN", "D↓", 1 shl 1),
+            PadButton("DLEFT", "D←", 1 shl 2),
+            PadButton("DRIGHT", "D→", 1 shl 3),
+            PadButton("START", "START", 1 shl 4),
+            PadButton("BACK", "BACK", 1 shl 5),
+            PadButton("L3", "L3", 1 shl 6),
+            PadButton("R3", "R3", 1 shl 7),
+            PadButton("A", "A", 1 shl 8),
+            PadButton("B", "B", 1 shl 9),
+            PadButton("X", "X", 1 shl 10),
+            PadButton("Y", "Y", 1 shl 11),
+            PadButton("BLACK", "NOIR", 1 shl 12),
+            PadButton("WHITE", "BLANC", 1 shl 13),
+            PadButton("LT", "LT", 1 shl 14),
+            PadButton("RT", "RT", 1 shl 15),
+            PadButton("UP", "↑", 1 shl 16),
+            PadButton("DOWN", "↓", 1 shl 17),
+            PadButton("LEFT", "←", 1 shl 18),
+            PadButton("RIGHT", "→", 1 shl 19),
+        ),
+        pad = PadLayout(face = listOf("X", "A", "Y", "B"), center = listOf("BACK", "START"), shoulders = listOf("LT", "RT", "WHITE", "BLACK")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_B to "B",
+            KeyEvent.KEYCODE_BUTTON_X to "X",
+            KeyEvent.KEYCODE_BUTTON_Y to "Y",
+            KeyEvent.KEYCODE_BUTTON_L1 to "WHITE",
+            KeyEvent.KEYCODE_BUTTON_R1 to "BLACK",
+            KeyEvent.KEYCODE_BUTTON_L2 to "LT",
+            KeyEvent.KEYCODE_BUTTON_R2 to "RT",
+            KeyEvent.KEYCODE_BUTTON_THUMBL to "L3",
+            KeyEvent.KEYCODE_BUTTON_THUMBR to "R3",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "BACK",
+            KeyEvent.KEYCODE_DPAD_UP to "DUP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DDOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "DLEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "DRIGHT",
+            KeyEvent.KEYCODE_Z to "A",
+            KeyEvent.KEYCODE_X to "B",
+            KeyEvent.KEYCODE_A to "X",
+            KeyEvent.KEYCODE_S to "Y",
+            KeyEvent.KEYCODE_Q to "LT",
+            KeyEvent.KEYCODE_W to "RT",
+            KeyEvent.KEYCODE_ENTER to "START",
+            KeyEvent.KEYCODE_SHIFT_RIGHT to "BACK",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS, PSX, ARCADE, PSP, XBOX)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

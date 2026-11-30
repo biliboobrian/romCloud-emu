@@ -91,7 +91,10 @@ class GameLibrary(private val context: Context) {
         }
         val out = File(tmp, "rom.${ext.ifEmpty { "bin" }}")
         context.contentResolver.openInputStream(uri)?.use { input -> out.outputStream().use { input.copyTo(it) } } ?: return null
-        return PendingImport(out, name.substringBeforeLast('.'), ext, Systems.forExtension(ext))
+        // Extension partagée par plusieurs consoles (iso, bin…) : le contenu décide s'il est reconnu.
+        val all = Systems.forExtension(ext)
+        val found = if (all.size > 1) all.filter { it.id == Native.detect(out.absolutePath) } else all
+        return PendingImport(out, name.substringBeforeLast('.'), ext, found.ifEmpty { all })
     }
 
     /**

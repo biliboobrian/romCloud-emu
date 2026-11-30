@@ -491,6 +491,8 @@ impl App {
     }
 
     fn try_open(&mut self, path: &str, forced: Option<&'static System>) -> Result<(), String> {
+        // Extension partagée par plusieurs consoles (iso, bin…) : le contenu décide s'il est reconnu.
+        let forced = forced.or_else(|| romcloud_emu::system::detect(path.as_ref()).and_then(systems::by_id));
         let disc = forced.or_else(|| systems::for_extension(&archive::extension(path))).is_some_and(|s| s.disc);
         let data = if disc { file_head(path) } else { std::fs::read(path) }.map_err(|e| e.to_string())?;
         // Jeu d'arcade : l'archive entière est le jeu.

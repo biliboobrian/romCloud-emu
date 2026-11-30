@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -67,6 +67,42 @@ static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex
 pub fn set_bios_dir(dir: &Path) {
     crate::nds::set_bios_dir(Some(dir));
     *BIOS_DIR.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+/// Système d'un disque d'après son contenu (extensions partagées par plusieurs consoles : iso, bin…).
+pub fn detect(path: &Path) -> Option<&'static str> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut at = |o: u64, n: usize| -> Option<Vec<u8>> {
+        let mut b = vec![0; n];
+        f.seek(SeekFrom::Start(o)).ok()?;
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    };
+    match at(0, 4)?.as_slice() {
+        b"CISO" => return Some("psp"),
+        b"XBEH" => return Some("xbox"),
+        _ => {}
+    }
+    for o in [0x1_0000, 0x1830_0000] {
+        if at(o, 20).is_some_and(|b| b == b"MICROSOFT*XBOX*MEDIA") {
+            return Some("xbox");
+        }
+    }
+    // Descripteur du volume (ISO 9660), secteurs de 2048 octets ou bruts (2352, données à 24 ou 16).
+    for o in [0x8000, 16 * 2352 + 24, 16 * 2352 + 16] {
+        if let Some(b) = at(o, 40) {
+            if &b[1..6] == b"CD001" {
+                if b[8..].starts_with(b"PSP GAME") {
+                    return Some("psp");
+                }
+                if b[8..].starts_with(b"PLAYSTATION") {
+                    return Some("psx");
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Dossier donné par `set_bios_dir`.
@@ -84,6 +120,8 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "nds" => Ok(crate::nds::Nds::new(rom, dir)?),
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
         "arcade" => crate::arcade::open(rom, dir),
+        "psp" => Ok(crate::psp::Psp::open_rom(rom, dir)?),
+        "xbox" => Ok(crate::xbox::Xbox::new(rom, dir)?),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
     }
@@ -94,6 +132,8 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
     match system {
         "psx" => Ok(crate::psx::Psx::open(path, bios_dir().as_deref(), dir)?),
         "arcade" => crate::arcade::open_path(path, dir),
+        "psp" => Ok(crate::psp::Psp::open_path(path, dir)?),
+        "xbox" => crate::xbox::Xbox::open_path(path, dir),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }
