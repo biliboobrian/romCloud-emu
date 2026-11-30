@@ -539,9 +539,7 @@ IRQ {:X} masque {:X}, DPCR {:X}, DICR {:X}, DMA {}, {}", self.istat, self.imask,
                     if v & (1 << 24) == 0 {
                         self.dma[c].done = NEVER;
                     } else {
-                        if c != 0 && c != 1 {
-                            self.dma[c].done = NEVER;
-                        }
+                        self.dma[c].done = NEVER;
                         self.dma_start(cpu, c, now);
                     }
                 }
