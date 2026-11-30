@@ -25,6 +25,8 @@ pub struct Gpu {
     bg: Vec<[u32; W]>,
     pub fifo: Vec<u16>,
     capture: bool,
+    /// Palettes converties (512 couleurs par moteur, bit d'opacité posé).
+    colors: Vec<u32>,
     mosaic_y: [[u32; 2]; 2],
 }
 
@@ -34,6 +36,10 @@ struct ObjLine {
     /// Opacité des objets bitmap (0 : objet ordinaire).
     alpha: [u8; W],
     window: [bool; W],
+    /// Étendue touchée de la ligne, et présence d'objets translucides.
+    from: usize,
+    to: usize,
+    blends: bool,
 }
 
 fn rgb6(c: u16) -> u32 {
@@ -53,10 +59,11 @@ impl Gpu {
             affine: [[0; 4]; 2],
             frame: vec![0xFF00_0000; W * H * 2],
             lines: [[0; W]; 2],
-            obj: Box::new(ObjLine { color: [0; W], prio: [4; W], alpha: [0; W], window: [false; W] }),
+            obj: Box::new(ObjLine { color: [0; W], prio: [4; W], alpha: [0; W], window: [false; W], from: 0, to: 0, blends: false }),
             bg: vec![[0; W]; 4],
             fifo: Vec::new(),
             capture: false,
+            colors: vec![OPAQUE; 1024],
             mosaic_y: [[0; 2]; 2],
         }
     }
@@ -117,7 +124,13 @@ impl Gpu {
     }
 
     /// Une ligne des deux écrans ; `gx` : ligne de 3D (6 bits par composante, opacité 0-31 en 24-28).
-    pub fn line(&mut self, y: usize, m: &mut Mem, pal: &[u8], oam: &[u8], gx: &[u32]) {
+    pub fn line(&mut self, y: usize, m: &mut Mem, pal: &[u8], pal_dirty: bool, oam: &[u8], gx: &[u32]) {
+        if pal_dirty {
+            for (c, b) in self.colors.iter_mut().zip(pal.chunks_exact(2)) {
+                *c = rgb6(u16::from_le_bytes([b[0], b[1]])) | OPAQUE;
+            }
+        }
+        let colors = std::mem::take(&mut self.colors);
         for e in 0..2 {
             self.mosaic_y[e][0] = y as u32;
             let on = self.powcnt & if e == 0 { 2 } else { 0x200 } != 0 && self.powcnt & 1 != 0;
@@ -125,7 +138,7 @@ impl Gpu {
             let mode = if e == 0 { dispcnt >> 16 & 3 } else { dispcnt >> 16 & 1 };
             let capture = e == 0 && self.capture;
             if on && (mode == 1 || capture) {
-                self.graphics(e, y, m, &pal[e * 0x400..e * 0x400 + 0x400], &oam[e * 0x400..e * 0x400 + 0x400], gx);
+                self.graphics(e, y, m, &colors[e * 512..e * 512 + 512], &oam[e * 0x400..e * 0x400 + 0x400], gx);
             }
             let mut out = [0x3F3F3Fu32; W];
             if on {
@@ -175,6 +188,7 @@ impl Gpu {
                 }
             }
         }
+        self.colors = colors;
         if self.reg32(0, 0) >> 16 & 3 == 3 {
             self.fifo.clear();
         }
@@ -235,7 +249,7 @@ impl Gpu {
 
     // --- Composition ---
 
-    fn graphics(&mut self, e: usize, y: usize, m: &Mem, pal: &[u8], oam: &[u8], gx: &[u32]) {
+    fn graphics(&mut self, e: usize, y: usize, m: &Mem, pal: &[u32], oam: &[u8], gx: &[u32]) {
         let dispcnt = self.reg32(e, 0);
         let bgmode = dispcnt & 7;
         let use3d = e == 0 && dispcnt & 8 != 0;
@@ -276,7 +290,7 @@ impl Gpu {
         }
         self.bg = bg;
         let win = self.windows(e, y, dispcnt, has_obj);
-        let backdrop = rgb6(u16::from_le_bytes([pal[0], pal[1]])) | 5 << LAYER;
+        let backdrop = pal[0] & 0x3F3F3F | 5 << LAYER;
         let mut top = [backdrop; W];
         let mut second = [backdrop; W];
         for p in (0..4u8).rev() {
@@ -286,16 +300,16 @@ impl Gpu {
                 }
                 let bit = 1u8 << n;
                 let tag = (n as u32) << LAYER;
+                let src = &self.bg[n];
                 for x in 0..W {
-                    let c = self.bg[n][x];
-                    if c & OPAQUE != 0 && win[x] & bit != 0 {
-                        second[x] = top[x];
-                        top[x] = c & 0x3F3F3F | tag;
-                    }
+                    let c = src[x];
+                    let take = (c >> 31).wrapping_neg() & ((win[x] & bit != 0) as u32).wrapping_neg();
+                    second[x] = top[x] & take | second[x] & !take;
+                    top[x] = (c & 0x3F3F3F | tag) & take | top[x] & !take;
                 }
             }
             if has_obj {
-                for x in 0..W {
+                for x in self.obj.from..self.obj.to {
                     if self.obj.prio[x] == p && win[x] & 16 != 0 {
                         second[x] = top[x];
                         top[x] = self.obj.color[x] | 4 << LAYER;
@@ -311,8 +325,19 @@ impl Gpu {
         let mode = cnt >> 6 & 3;
         let h3 = self.reg16(0, 0x10) as usize & 0x1FF;
         let out = &mut self.lines[e];
+        if mode == 0 && !use3d && !(has_obj && self.obj.blends) {
+            for x in 0..W {
+                out[x] = top[x] & 0x3F3F3F;
+            }
+            return;
+        }
         for x in 0..W {
             let (a, b) = (top[x], second[x]);
+            // Pixel ordinaire : ni objet translucide, ni 3D, ni première cible.
+            if cnt >> (a >> LAYER & 7) & 1 == 0 && a & (4 << LAYER) != 0 && (a & SEMI == 0 && self.obj.alpha[x] == 0) {
+                out[x] = a & 0x3F3F3F;
+                continue;
+            }
             let (la, lb) = (a >> LAYER & 7, b >> LAYER & 7);
             let target2 = cnt >> (8 + lb) & 1 != 0;
             out[x] = if la == 4 && (a & SEMI != 0 || self.obj.alpha[x] != 0) && target2 {
@@ -391,7 +416,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text(&self, e: usize, n: usize, y: usize, m: &Mem, pal: &[u8], out: &mut [u32; W], dispcnt: u32) {
+    fn text(&self, e: usize, n: usize, y: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
         let (z, ext) = self.zones(e, m);
         let cnt = self.reg16(e, 8 + 2 * n) as u32;
         let (hofs, vofs) = (self.reg16(e, 0x10 + 4 * n) as u32 & 0x1FF, self.reg16(e, 0x12 + 4 * n) as u32 & 0x1FF);
@@ -409,43 +434,53 @@ impl Gpu {
         let deep = cnt & 0x80 != 0;
         let extpal = deep && dispcnt & 1 << 30 != 0;
         let slot = if n < 2 && cnt & 0x2000 != 0 { n + 2 } else { n };
-        let mut x = 0usize;
-        while x < W {
-            let tx = (x as u32 + hofs) & if wide { 511 } else { 255 };
+        // Tuiles entières de huit pixels, décalées du reste du défilement.
+        let mut buf = [0u32; W + 8];
+        let fine = (hofs & 7) as usize;
+        for (k, span) in buf.chunks_exact_mut(8).enumerate() {
+            let tx = (hofs & !7).wrapping_add(k as u32 * 8) & if wide { 511 } else { 255 };
             let entry = m.r16(z.off(row + (tx >> 3 & 31) * 2 + if tx >= 256 { 0x800 } else { 0 })) as u32;
-            let fine = tx & 7;
-            let count = (8 - fine as usize).min(W - x);
             let line = if entry & 0x800 != 0 { 7 - (ty & 7) } else { ty & 7 };
             let hflip = entry & 0x400 != 0;
-            let span = &mut out[x..x + count];
             if deep {
                 let at = z.off(chars + (entry & 0x3FF) * 64 + line * 8);
-                for (k, o) in span.iter_mut().enumerate() {
-                    let px = fine + k as u32;
-                    let c = m.r8(at + if hflip { 7 - px } else { px } as usize) as u32;
-                    *o = if c == 0 {
-                        0
-                    } else if extpal {
-                        rgb6(m.r16(ext.off(slot as u32 * 0x2000 + (entry >> 12) * 512 + c * 2))) | OPAQUE
-                    } else {
-                        rgb6(get(pal, c as usize * 2, 2) as u16) | OPAQUE
-                    };
+                let mut d = m.r32(at) as u64 | (m.r32(at + 4) as u64) << 32;
+                if d == 0 {
+                    continue;
                 }
-            } else {
-                let data = m.r32(z.off(chars + (entry & 0x3FF) * 32 + line * 4));
-                if data == 0 {
-                    span.fill(0);
+                if hflip {
+                    d = d.swap_bytes();
+                }
+                if extpal {
+                    let base = ext.off(slot as u32 * 0x2000 + (entry >> 12) * 512);
+                    for (i, o) in span.iter_mut().enumerate() {
+                        let c = (d >> (8 * i)) as u8 as usize;
+                        *o = (rgb6(m.r16(base + c * 2)) | OPAQUE) & ((c != 0) as u32).wrapping_neg();
+                    }
                 } else {
-                    let bank = (entry >> 12) * 16;
-                    for (k, o) in span.iter_mut().enumerate() {
-                        let px = fine + k as u32;
-                        let c = data >> (if hflip { 7 - px } else { px } * 4) & 15;
-                        *o = if c == 0 { 0 } else { rgb6(get(pal, ((bank + c) * 2) as usize, 2) as u16) | OPAQUE };
+                    for (i, o) in span.iter_mut().enumerate() {
+                        let c = (d >> (8 * i)) as u8 as usize;
+                        *o = pal[c] & ((c != 0) as u32).wrapping_neg();
                     }
                 }
+            } else {
+                let mut d = m.r32(z.off(chars + (entry & 0x3FF) * 32 + line * 4));
+                if d == 0 {
+                    continue;
+                }
+                if hflip {
+                    d = d.swap_bytes();
+                    d = d >> 4 & 0x0F0F_0F0F | d << 4 & 0xF0F0_F0F0;
+                }
+                let bank = (entry >> 12) as usize * 16;
+                let colors = &pal[bank..bank + 16];
+                for (i, o) in span.iter_mut().enumerate() {
+                    let c = (d >> (4 * i)) as usize & 15;
+                    *o = colors[c] & ((c != 0) as u32).wrapping_neg();
+                }
             }
-            x += count;
         }
+        out.copy_from_slice(&buf[fine..fine + W]);
         if mw > 1 {
             for x in 0..W {
                 out[x] = out[x - x % mw];
@@ -472,7 +507,7 @@ impl Gpu {
         }
     }
 
-    fn affine_bg(&self, e: usize, n: usize, m: &Mem, pal: &[u8], out: &mut [u32; W], dispcnt: u32) {
+    fn affine_bg(&self, e: usize, n: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
         let (z, _) = self.zones(e, m);
         let cnt = self.reg16(e, 8 + 2 * n) as u32;
         let (cb, sb) = if e == 0 { ((dispcnt >> 24 & 7) << 16, (dispcnt >> 27 & 7) << 16) } else { (0, 0) };
@@ -490,12 +525,12 @@ impl Gpu {
             if c == 0 {
                 0
             } else {
-                rgb6(get(pal, c * 2, 2) as u16) | OPAQUE
+                pal[c & 255]
             }
         });
     }
 
-    fn extended(&self, e: usize, n: usize, m: &Mem, pal: &[u8], out: &mut [u32; W], dispcnt: u32) {
+    fn extended(&self, e: usize, n: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
         let (z, ext) = self.zones(e, m);
         let cnt = self.reg16(e, 8 + 2 * n) as u32;
         let wrap = cnt & 0x2000 != 0;
@@ -519,7 +554,7 @@ impl Gpu {
                 } else if extpal {
                     rgb6(m.r16(ext.off(n as u32 * 0x2000 + (t >> 12) * 512 + c * 2))) | OPAQUE
                 } else {
-                    rgb6(get(pal, c as usize * 2, 2) as u16) | OPAQUE
+                    pal[c as usize & 255]
                 }
             });
             return;
@@ -544,13 +579,13 @@ impl Gpu {
                 if c == 0 {
                     0
                 } else {
-                    rgb6(get(pal, c * 2, 2) as u16) | OPAQUE
+                    pal[c & 255]
                 }
             }
         });
     }
 
-    fn large(&self, e: usize, m: &Mem, pal: &[u8], out: &mut [u32; W]) {
+    fn large(&self, e: usize, m: &Mem, pal: &[u32], out: &mut [u32; W]) {
         let cnt = self.reg16(e, 12) as u32;
         let (w, h) = if cnt & 0x4000 != 0 { (1024i32, 512i32) } else { (512, 1024) };
         let wrap = cnt & 0x2000 != 0;
@@ -563,14 +598,14 @@ impl Gpu {
             if c == 0 {
                 0
             } else {
-                rgb6(get(pal, c * 2, 2) as u16) | OPAQUE
+                pal[c & 255]
             }
         });
     }
 
     // --- Objets ---
 
-    fn objects(&mut self, e: usize, y: usize, m: &Mem, pal: &[u8], oam: &[u8], dispcnt: u32) {
+    fn objects(&mut self, e: usize, y: usize, m: &Mem, pal: &[u32], oam: &[u8], dispcnt: u32) {
         let (z, ext) = if e == 0 { (&m.aobj, &m.aobjext) } else { (&m.bobj, &m.bobjext) };
         self.mosaic_y[e][0] = y as u32;
         let (mw, mh) = self.mosaic(e, true);
@@ -578,10 +613,17 @@ impl Gpu {
         o.prio.fill(4);
         o.alpha.fill(0);
         o.window.fill(false);
+        o.from = W;
+        o.to = 0;
+        o.blends = false;
         const SIZES: [[(u32, u32); 4]; 3] = [[(8, 8), (16, 16), (32, 32), (64, 64)], [(16, 8), (32, 8), (32, 16), (64, 32)], [(8, 16), (8, 32), (16, 32), (32, 64)]];
-        let opal = &pal[0x200..0x400];
+        let opal = &pal[256..512];
         for i in 0..128 {
-            let a0 = get(oam, i * 8, 2);
+            let a0 = u16::from_le_bytes([oam[i * 8], oam[i * 8 + 1]]) as u32;
+            // Aucun objet ne dépasse 128 lignes.
+            if (y as u32).wrapping_sub(a0) & 0xFF >= 128 || a0 & 0x300 == 0x200 {
+                continue;
+            }
             let affine = a0 & 0x100 != 0;
             if !affine && a0 & 0x200 != 0 {
                 continue;
@@ -603,7 +645,10 @@ impl Gpu {
                 continue;
             }
             let a2 = get(oam, i * 8 + 4, 2);
-            let mode = a0 >> 10 & 3;
+            let mode = a0 >> 10 & 3; // 1 translucide, 2 fenêtre, 3 bitmap
+            o.from = o.from.min(x0.clamp(0, W as i32) as usize);
+            o.to = o.to.max((x0 + bw as i32).clamp(0, W as i32) as usize);
+            o.blends |= mode == 1 || mode == 3;
             let mosaic = a0 & 0x1000 != 0;
             let line = if mosaic && mh > 1 { line.saturating_sub(y as u32 % mh as u32) } else { line };
             let deep = a0 & 0x2000 != 0;
@@ -668,7 +713,7 @@ impl Gpu {
                             } else if dispcnt & 0x8000_0000 != 0 {
                                 rgb6(m.r16(ext.off(palette * 512 + c * 2))) | OPAQUE
                             } else {
-                                rgb6(get(opal, c as usize * 2, 2) as u16) | OPAQUE
+                                opal[c as usize & 255]
                             }
                         } else {
                             let b = m.r8(z.off(base + (py >> 3) * pitch + (px >> 3) * 32 + (py & 7) * 4 + (px & 7) / 2)) as u32;
@@ -676,7 +721,7 @@ impl Gpu {
                             if c == 0 {
                                 0
                             } else {
-                                rgb6(get(opal, ((palette * 16 + c) * 2) as usize, 2) as u16) | OPAQUE
+                                opal[(palette * 16 + c) as usize & 255]
                             }
                         };
                         if color != 0 {

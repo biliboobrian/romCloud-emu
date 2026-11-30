@@ -55,7 +55,8 @@ impl Zone {
     }
     #[inline]
     pub fn off(&self, a: u32) -> usize {
-        (self.at[(a >> PAGE_BITS) as usize & (self.at.len() - 1)] + (a & (PAGE - 1))) as usize
+        // SAFETY : le nombre de pages est une puissance de deux, l.indice est masqué.
+        unsafe { (*self.at.get_unchecked((a >> PAGE_BITS) as usize & (self.at.len() - 1)) + (a & (PAGE - 1))) as usize }
     }
 }
 /// Position, dans l'arène, de la page `page` d'une zone prise dans la banque.

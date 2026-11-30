@@ -15,10 +15,10 @@ const PAL: usize = 8 << 14;
 const CHUNK: usize = 8;
 
 struct Job {
-    polys: Vec<Poly>,
+    polys: Arc<Vec<Poly>>,
     regs: RenderRegs,
     /// Textures puis palettes.
-    vram: Vec<u8>,
+    vram: Arc<Vec<u8>>,
     next: AtomicUsize,
     out: Shared,
 }
@@ -44,8 +44,9 @@ pub struct Raster {
     done_tx: Sender<()>,
     done: Receiver<()>,
     running: Option<(Arc<Job>, usize)>,
-    vram: Vec<u8>,
-    polys: Vec<Poly>,
+    vram: Arc<Vec<u8>>,
+    polys: Arc<Vec<Poly>>,
+    lines: Option<Vec<Line>>,
     regs: Option<RenderRegs>,
     pub rendered: u64,
     threads: usize,
@@ -58,7 +59,7 @@ impl Raster {
             let n = std::thread::available_parallelism().map_or(2, |n| n.get());
             (n / 2).clamp(1, 4)
         });
-        Raster { frame: vec![0; W * H], workers: Vec::new(), done_tx, done, running: None, vram: vec![0; TEX + PAL], polys: Vec::new(), regs: None, rendered: 0, threads }
+        Raster { frame: vec![0; W * H], workers: Vec::new(), done_tx, done, running: None, vram: Arc::new(vec![0; TEX + PAL]), polys: Arc::new(Vec::new()), lines: None, regs: None, rendered: 0, threads }
     }
 
     /// Lance le rendu de la liste courante (rien à faire si rien n'a changé).
@@ -70,14 +71,15 @@ impl Raster {
         if changed {
             self.regs = Some(regs.clone());
         }
-        if self.polys != g.ready {
-            self.polys.clone_from(&g.ready);
+        if *self.polys != g.ready {
+            Arc::make_mut(&mut self.polys).clone_from(&g.ready);
             changed = true;
         }
+        let vram = Arc::make_mut(&mut self.vram);
         for (z, base) in [(&m.tex, 0), (&m.texpal, TEX)] {
             for (p, &at) in z.at.iter().enumerate() {
                 let src = &m.bytes()[at as usize..at as usize + 0x4000];
-                let dst = &mut self.vram[base + (p << 14)..base + ((p + 1) << 14)];
+                let dst = &mut vram[base + (p << 14)..base + ((p + 1) << 14)];
                 if src != dst {
                     dst.copy_from_slice(src);
                     changed = true;
@@ -93,7 +95,7 @@ impl Raster {
             regs,
             vram: self.vram.clone(),
             next: AtomicUsize::new(0),
-            out: Shared(std::cell::UnsafeCell::new(vec![Line { color: [0; W], depth: [0; W], attr: [0; W], stencil: [0; W] }; H])),
+            out: Shared(std::cell::UnsafeCell::new(self.lines.take().unwrap_or_else(|| vec![Line { color: [0; W], depth: [0; W], attr: [0; W], stencil: [0; W] }; H]))),
         });
         if self.workers.is_empty() {
             for _ in 0..self.threads {
@@ -135,6 +137,7 @@ impl Raster {
         for (y, l) in lines.iter().enumerate() {
             self.frame[y * W..(y + 1) * W].copy_from_slice(&l.color);
         }
+        self.lines = Some(std::mem::take(lines));
     }
 }
 
@@ -183,7 +186,7 @@ fn clear(j: &Job, y: usize, l: &mut Line) {
 fn render_line(j: &Job, y: usize, l: &mut Line) {
     clear(j, y, l);
     let mut masking = false;
-    for p in &j.polys {
+    for p in j.polys.iter() {
         let shadow = p.attr >> 4 & 3 == 3;
         let mask = shadow && p.attr >> 24 & 63 == 0;
         if mask && !masking {

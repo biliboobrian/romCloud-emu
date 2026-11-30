@@ -50,6 +50,7 @@ pub struct Dma {
 pub struct Sys {
     pub mem: Mem,
     pub pal: Vec<u8>,
+    pub pal_dirty: bool,
     pub oam: Vec<u8>,
     pub gpu: Gpu,
     pub gx: Geometry,
@@ -105,6 +106,7 @@ impl Sys {
         Sys {
             mem: Mem::new(),
             pal: vec![0; 0x800],
+            pal_dirty: true,
             oam: vec![0; 0x800],
             gpu: Gpu::new(),
             gx: Geometry::new(),
@@ -268,7 +270,10 @@ impl Sys {
                 }
             }
             4 => self.io_write(cpu, a, size, v),
-            5 if cpu == 0 && size > 1 => put(&mut self.pal, (a & 0x7FF) as usize, size, v),
+            5 if cpu == 0 && size > 1 => {
+                self.pal_dirty = true;
+                put(&mut self.pal, (a & 0x7FF) as usize, size, v);
+            }
             6 => {
                 if cpu == 0 && size == 1 {
                     return;

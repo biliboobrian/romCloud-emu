@@ -112,6 +112,8 @@ pub struct Nds {
     dead: [bool; 2],
     title: String,
     trace: bool,
+    /// Temps passé (ns) : images 2D, attente de la 3D, son, lancement de la 3D ; NDS_PROFILE.
+    prof: Option<[u64; 4]>,
     /// Attente d.interruption du BIOS remplacé en cours (adresse de retour).
     waiting: [u32; 2],
 }
@@ -293,6 +295,7 @@ impl Nds {
             dead: [false; 2],
             title,
             trace: std::env::var("NDS_TRACE").is_ok(),
+            prof: std::env::var("NDS_PROFILE").is_ok().then_some([0; 4]),
             waiting: [0; 2],
         });
         let owner = &*m as *const Nds as usize;
@@ -755,10 +758,12 @@ impl Nds {
     }
 
     fn start_line(&mut self) {
+        self.sys.vcount = (self.sys.vcount + 1) % LINES;
+        let t = self.prof.map(|_| std::time::Instant::now());
+        self.sys.sync_sound();
+        self.profile(2, t);
         let s = &mut self.sys;
-        s.vcount = (s.vcount + 1) % LINES;
         let v = s.vcount;
-        s.sync_sound();
         for c in 0..2 {
             s.dispstat[c] &= !2;
             let target = s.dispstat[c] >> 8 | (s.dispstat[c] & 0x80) << 1;
@@ -773,7 +778,9 @@ impl Nds {
         }
         match v {
             0 => {
+                let t = self.prof.map(|_| std::time::Instant::now());
                 self.raster.wait();
+                self.profile(1, t);
                 self.sys.gpu.frame_start();
             }
             192 => {
@@ -792,7 +799,9 @@ impl Nds {
                 self.frame_done = true;
             }
             215 => {
+                let t = self.prof.map(|_| std::time::Instant::now());
                 self.raster.start(&self.sys.gx, &self.sys.mem);
+                self.profile(3, t);
             }
             262 => {
                 for c in 0..2 {
@@ -812,8 +821,10 @@ impl Nds {
             if self.sys.gpu.regs[0][2] & 3 == 3 {
                 self.sys.dma_trigger(0, 4);
             }
+            let t = self.prof.map(|_| std::time::Instant::now());
             let s = &mut self.sys;
-            s.gpu.line(v, &mut s.mem, &s.pal, &s.oam, &self.raster.frame[v * 256..v * 256 + 256]);
+            s.gpu.line(v, &mut s.mem, &s.pal, std::mem::take(&mut s.pal_dirty), &s.oam, &self.raster.frame[v * 256..v * 256 + 256]);
+            self.profile(0, t);
         }
         for c in 0..2 {
             self.sys.dispstat[c] |= 2;
@@ -826,6 +837,11 @@ impl Nds {
         }
     }
 
+    fn profile(&mut self, k: usize, t: Option<std::time::Instant>) {
+        if let (Some(p), Some(t)) = (&mut self.prof, t) {
+            p[k] += t.elapsed().as_nanos() as u64;
+        }
+    }
     fn save_path(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join("cartouche.sav"))
     }
@@ -884,7 +900,7 @@ impl Machine for Nds {
     fn stats(&self) -> String {
         let a = &self.cpu;
         format!(
-            "DS « {} » : {} images, BIOS {} ; blocs exécutés ARM9 {} ARM7 {}, {} traduits, {} relus ; cycles ARM9 {:.1} M, ARM7 {:.1} M ; PC {:08X} / {:08X} ; 3D : {} échanges, {} images, {} polygones ; DISPCNT {:02X?} {:02X?}{}",
+            "DS « {} » : {} images, BIOS {} ; blocs exécutés ARM9 {} ARM7 {}, {} traduits, {} relus ; cycles ARM9 {:.1} M, ARM7 {:.1} M ; PC {:08X} / {:08X} ; 3D : {} échanges, {} images, {} polygones ; DISPCNT {:02X?} {:02X?}{}{}",
             self.title,
             self.frames,
             if self.hle[0] || self.hle[1] { "remplacé" } else { "de la console" },
@@ -902,6 +918,7 @@ impl Machine for Nds {
             &self.sys.gpu.regs[0][..4],
             &self.sys.gpu.regs[1][..4],
             if self.sys.cart_ready != NEVER { " (carte occupée)" } else { "" },
+            self.prof.map_or(String::new(), |p| format!(" ; 2D {} ms, attente 3D {} ms, son {} ms, préparation 3D {} ms", p[0] / 1_000_000, p[1] / 1_000_000, p[2] / 1_000_000, p[3] / 1_000_000)),
         )
     }
     fn set_verify(&mut self, on: bool) {
