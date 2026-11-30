@@ -401,3 +401,86 @@ fn early_commit() {
         assert!(a.cpu.gpr == early.gpr && a.cpu.pc == early.pc && a.cpu.ld_reg == early.ld_reg && a.cpu.next_pc == early.next_pc, "{op:08X} {reg}");
     }
 }
+
+/// Disques réels (PSX_DISCS : dossier de CHD) : somme EDC de chaque secteur de données lu, un bloc sur sept ;
+/// pistes de son : sommes des trames FLAC (vérifiées par le décodeur).
+#[test]
+fn disc_edc() {
+    let Ok(dir) = std::env::var("PSX_DISCS") else { return };
+    let mut table = [0u32; 256];
+    for (i, t) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = c >> 1 ^ if c & 1 != 0 { 0xD801_8001 } else { 0 };
+        }
+        *t = c;
+    }
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.path().extension().is_none_or(|x| x != "chd") {
+            continue;
+        }
+        let mut d = super::disc::Disc::open(&e.path()).unwrap();
+        let (mut ok, mut bad, mut form2, mut audio) = (0, 0, 0, 0);
+        let mut lba = 0;
+        while lba < d.lead_out {
+            let t = d.tracks[d.track_at(lba)].clone();
+            let s = *d.read(lba);
+            lba += if lba % 8 == 7 { 49 } else { 1 };
+            if t.audio {
+                audio += 1;
+                continue;
+            }
+            if s[15] != 2 || s[18] & 0x20 != 0 {
+                form2 += 1;
+                continue;
+            }
+            let mut c = 0u32;
+            for &b in &s[16..2072] {
+                c = c >> 8 ^ table[((c ^ b as u32) & 255) as usize];
+            }
+            if c.to_le_bytes() == s[2072..2076] {
+                ok += 1;
+            } else {
+                bad += 1;
+            }
+        }
+        println!("{} : {} pistes, région {}, EDC justes {ok}, fausses {bad}, forme 2 {form2}, son {audio}", e.path().display(), d.tracks.len(), d.region());
+        assert_eq!(bad, 0);
+    }
+}
+
+/// Carte mémoire : un secteur écrit puis relu par le protocole.
+#[test]
+fn memory_card() {
+    use super::pad::Sio;
+    let mut s = Sio::new();
+    let mut now = 0u64;
+    let mut talk = |s: &mut Sio, bytes: &[u8]| -> Vec<u8> {
+        s.write(0xA, 0x1003, now);
+        let mut out = Vec::new();
+        for &b in bytes {
+            s.write(0, b as u32, now);
+            while s.next_event() != u64::MAX {
+                now = s.next_event();
+                s.run(now);
+            }
+            out.push(s.read(0, now) as u8);
+        }
+        s.write(0xA, 0, now);
+        out
+    };
+    let data: Vec<u8> = (0..128u32).map(|i| (i * 7 + 3) as u8).collect();
+    let chk = data.iter().fold(0x01 ^ 0x23, |a, b| a ^ b);
+    let mut w = vec![0x81, 0x57, 0, 0, 0x01, 0x23];
+    w.extend(&data);
+    w.extend([chk, 0, 0, 0]);
+    let r = talk(&mut s, &w);
+    assert_eq!(r[r.len() - 3..], [0x5C, 0x5D, 0x47]);
+    let mut q = vec![0x81, 0x52, 0, 0, 0x01, 0x23];
+    q.resize(6 + 4 + 128 + 2, 0);
+    let r = talk(&mut s, &q);
+    assert_eq!(r[6..10], [0x5C, 0x5D, 0x01, 0x23]);
+    assert_eq!(r[10..138], data[..]);
+    assert_eq!(r[138..], [chk, 0x47]);
+    assert!(s.cards[0].changed);
+}

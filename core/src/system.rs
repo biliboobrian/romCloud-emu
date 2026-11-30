@@ -47,6 +47,11 @@ pub trait Machine {
     fn render_layers(&mut self, _n: usize, _out: &mut Vec<u32>) -> Option<(usize, usize)> {
         None
     }
+    /// Jeux en plusieurs disques : leur nombre, et changement (couvercle ouvert puis refermé).
+    fn disc_count(&self) -> usize {
+        1
+    }
+    fn set_disc(&mut self, _i: usize) {}
     /// Différences trouvées en mode `set_verify`.
     fn verify_report(&self) -> Vec<String> {
         Vec::new()

@@ -531,6 +531,7 @@ pub fn flac_be(src: &[u8], out: &mut [u8]) -> Option<usize> {
     let mut b = BitsMsb::new(src);
     let mut ch = [Vec::new(), Vec::new()];
     while done < total {
+        let at = b.bytes_used();
         if b.read(14) != 0x3FFE {
             return None;
         }
@@ -574,7 +575,19 @@ pub fn flac_be(src: &[u8], out: &mut [u8]) -> Option<usize> {
             subframe(&mut b, v, bps + extra)?;
         }
         b.align();
-        b.read(16);
+        let end = b.bytes_used();
+        let crc = b.read(16);
+        if cfg!(test) {
+            // Essais : somme de contrôle de la trame.
+            let mut c = 0u32;
+            for &x in &src[at..end] {
+                c ^= (x as u32) << 8;
+                for _ in 0..8 {
+                    c = if c & 0x8000 != 0 { (c << 1 ^ 0x8005) & 0xFFFF } else { c << 1 };
+                }
+            }
+            assert_eq!(c, crc, "trame FLAC");
+        }
         if b.overrun() {
             return None;
         }

@@ -40,6 +40,8 @@ pub struct Psx {
     frame: Vec<u32>,
     size: (usize, usize),
     discs: Vec<PathBuf>,
+    /// Changement de disque en cours : disque, images avant la fermeture du couvercle.
+    swap: Option<(usize, u32)>,
     /// Programme à lancer quand le BIOS a fini de démarrer.
     exe: Option<Vec<u8>>,
     tty: bool,
@@ -128,7 +130,7 @@ impl Psx {
         run.cpu.banks = run.mem.code.banks(false);
         run.mem.events_reset(&mut run.cpu);
         tr.blocks = 0;
-        let mut m = Box::new(Psx { run, tr, dir: dir.map(Path::to_path_buf), frame: vec![0xFF00_0000; 320 * 240], size: (320, 240), discs, exe, tty, verify: false, checked: 0, skipped: 0, mismatches: 0, log: Vec::new(), frames: 0, title, samples: std::env::var_os("PSX_PROF").map(|_| Default::default()), last_vram: Vec::new(), want_vram: std::env::var_os("PSX_VRAM").is_some(), trace: false, trace_step: 1 });
+        let mut m = Box::new(Psx { run, tr, dir: dir.map(Path::to_path_buf), frame: vec![0xFF00_0000; 320 * 240], size: (320, 240), discs, exe, tty, verify: false, checked: 0, skipped: 0, mismatches: 0, log: Vec::new(), frames: 0, title, swap: None, samples: std::env::var_os("PSX_PROF").map(|_| Default::default()), last_vram: Vec::new(), want_vram: std::env::var_os("PSX_VRAM").is_some(), trace: false, trace_step: 1 });
         if let Some(n) = std::env::var("PSX_TRACE").ok().and_then(|v| v.parse().ok()) {
             m.trace = true;
             m.trace_step = n;
@@ -154,19 +156,6 @@ impl Psx {
     pub fn vram(&mut self) -> Vec<u16> {
         self.run.mem.gpu.raster.sync().vram.clone()
     }
-    pub fn disc_count(&self) -> usize {
-        self.discs.len()
-    }
-    /// Change de disque (jeu en plusieurs disques) : lecteur ouvert, puis `insert_disc` une seconde après.
-    pub fn eject(&mut self) {
-        self.run.mem.cd.set_disc(None);
-    }
-    pub fn insert_disc(&mut self, i: usize) -> Result<(), String> {
-        let d = Disc::open(self.discs.get(i).ok_or("pas de tel disque")?)?;
-        self.run.mem.cd.set_disc(Some(d));
-        Ok(())
-    }
-
     fn start_exe(&mut self) {
         let Some(d) = self.exe.take() else { return };
         if d.len() < 0x800 || &d[..8] != b"PS-X EXE" {
@@ -426,6 +415,13 @@ impl Machine for Psx {
     /// R2, L1, R1, triangle, rond, croix, carré) ; bits 16-23 et 24-31 : stick gauche x et y (signés).
     fn run_frame(&mut self, buttons: u32) {
         self.run.mem.sio.buttons = buttons;
+        if let Some((i, n)) = self.swap {
+            self.swap = if n > 0 { Some((i, n - 1)) } else { None };
+            if n == 0 {
+                let d = self.discs.get(i).and_then(|p| Disc::open(p).ok());
+                self.run.mem.cd.set_disc(d);
+            }
+        }
         self.run.mem.frame_done = false;
         self.exec();
         self.frames += 1;
@@ -500,6 +496,15 @@ impl Machine for Psx {
             let _ = std::fs::write(p, d);
         }
         s
+    }
+    fn disc_count(&self) -> usize {
+        self.discs.len().max(1)
+    }
+    fn set_disc(&mut self, i: usize) {
+        if i < self.discs.len() {
+            self.run.mem.cd.set_disc(None);
+            self.swap = Some((i, 100));
+        }
     }
     fn set_verify(&mut self, on: bool) {
         self.verify = on;
