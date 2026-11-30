@@ -853,6 +853,11 @@ impl Machine for Nds {
             self.step();
         }
         self.frames += 1;
+        if std::env::var("NDS_LOG_GPU").is_ok() {
+            let g = &self.sys.gpu;
+            let r = |e: usize, o: usize| g.reg16(e, o) as u32 | (g.reg16(e, o + 2) as u32) << 16;
+            eprintln!("{} A {:08X} BG {:08X} {:08X} BLD {:08X} {:04X} CAP {:08X} MB {:04X} 3D {:04X} pow {:04X} vram {:02X?} B {:08X} BG {:08X} {:08X} BLD {:08X} {:04X} ; {} polys clear {:08X} swaps {}", self.frames, r(0, 0), r(0, 8), r(0, 12), r(0, 0x50), g.reg16(0, 0x54), r(0, 0x64), g.reg16(0, 0x6C), self.sys.gx.disp3dcnt, g.powcnt, self.sys.mem.vramcnt, r(1, 0), r(1, 8), r(1, 12), r(1, 0x50), g.reg16(1, 0x54), self.sys.gx.ready.len(), self.sys.gx.regs.clear_color, self.sys.gx.swaps);
+        }
         if self.frames % 120 == 0 && self.sys.cart.backup.dirty {
             self.write_save();
         }

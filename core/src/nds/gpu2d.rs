@@ -322,7 +322,8 @@ impl Gpu {
                 } else {
                     blend(a, b, eva, evb)
                 }
-            } else if la == 0 && use3d && target2 && gx[(x + h3) & 0xFF] >> 24 & 31 < 31 {
+            } else if la == 0 && use3d && target2 {
+                // La 3D se mélange selon son opacité, jamais selon EVA et EVB.
                 let al = (gx[(x + h3) & 0xFF] >> 24 & 31) + 1;
                 blend5(a, b, al, 32 - al)
             } else if cnt >> la & 1 != 0 && win[x] & 32 != 0 {
