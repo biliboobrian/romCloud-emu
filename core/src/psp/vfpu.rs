@@ -194,7 +194,7 @@ pub fn dot(s: &[u32; 4], t: &[u32; 4]) -> u32 {
 fn dot_n(a: &[u32], b: &[u32], n: usize) -> u32 {
     let mut exp = [0i32; 4];
     let mut man = [0i64; 4];
-    let mut max = 0;
+    let mut max = i32::MIN;
     let mut inf = 0u32;
     for i in 0..n {
         let (x, y) = (a[i], b[i]);
@@ -1531,9 +1531,9 @@ pub fn dot_fast(a: &[u32; 4], b: &[u32; 4], n: usize) -> u32 {
         let (x, y) = (a[i], b[i]);
         let (ex, ey) = (x >> 23 & 255, y >> 23 & 255);
         special |= (ex == 255) as u32 | (ey == 255) as u32;
-        // Produit exact sur 48 bits, tronqué à 24.
+        // Produit exact sur 48 bits ; l'alignement sur le plus grand, plus bas, le tronque à 24 bits au plus.
         let (fx, fy) = (if ex == 0 { 0.0 } else { f32::from_bits(x) }, if ey == 0 { 0.0 } else { f32::from_bits(y) });
-        let m = (fx as f64 * fy as f64).to_bits() & !((1 << 29) - 1);
+        let m = (fx as f64 * fy as f64).to_bits();
         max = max.max(m >> 52 & 0x7FF);
         p[i] = f64::from_bits(m);
     }

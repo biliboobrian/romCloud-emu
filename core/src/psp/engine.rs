@@ -560,7 +560,9 @@ mod tests {
             // Un branchement conditionnel en avant par bloc, une fois sur deux.
             let br = r.below(2 * n);
             let branch = |r: &mut Rng, skip: u32| {
-                skip | match r.below(8) {
+                skip | match r.below(10) {
+                    8 => return 3 << 26 | (RAM_BASE + 0x100) >> 2,
+                    9 => return 28 << 21 | 8 | r.pick(&[0, 31 << 11 | 1]),
                     0 => 4 << 26 | r.below(32) << 21 | r.below(32) << 16,
                     1 => 5 << 26 | r.below(32) << 21 | r.below(32) << 16,
                     2 => (20 + r.below(4)) << 26 | r.below(32) << 21,
@@ -697,6 +699,120 @@ mod tests {
         }
     }
 
+    /// Valeurs limites : chaque opération flottante sur toutes les paires, traduite et interprétée.
+    #[test]
+    fn valeurs_limites() {
+        let mut ram = vec![0u8; 0x20_0000 + 64];
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: std::ptr::null_mut(), scratch: std::ptr::null_mut(), ram_size: 0x20_0000, pad: 0 };
+        let mut e = Engine::new(mem, None).unwrap();
+        set_fp_mode(FP_JIT);
+        let mut vals: Vec<u32> = Vec::new();
+        for v in [0u32, 1, 0x7F_FFFF, 0x40_0000, 0x80_0000, 0x80_0001, 0xFF_FFFF, 0x3F80_0000, 0x3F80_0001, 0x3F7F_FFFF, 0x3F00_0000, 0x3F00_0001, 0x4B80_0001, 0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FBF_FFFF, 0x7FC0_0000, 0x7FFF_FFFF] {
+            vals.extend([v, v | 0x8000_0000]);
+        }
+        let mut pairs: Vec<(u32, u32)> = vals.iter().flat_map(|&a| vals.iter().map(move |&b| (a, b))).collect();
+        let mut r = Rng(42);
+        // Produits et quotients autour du plus petit normalisé, et tous les exposants.
+        for _ in 0..4000 {
+            let x = 0x0080_0000 | r.next() & 0x7F_FFFF | r.below(60) << 23;
+            let y = (2f64.powi(-126) / f32::from_bits(x) as f64) as f32;
+            let k = r.below(3);
+            pairs.push((x, y.to_bits() + k - 1));
+            pairs.push((x, ((f32::from_bits(x) as f64 / 2f64.powi(-126)) as f32).to_bits() + k - 1));
+        }
+        for ex in 0..256u32 {
+            for m in [0, 1, 0x7F_FFFF, 0x2A_AAAA, r.next() & 0x7F_FFFF] {
+                for sg in [0, 0x8000_0000] {
+                    pairs.push((sg | ex << 23 | m, r.next()));
+                    pairs.push((r.next(), sg | ex << 23 | m));
+                }
+            }
+        }
+        // Opérandes : f1 et f2, S000/S010 en .s, C000 et C010 en .q ; résultats f3 et colonne 2.
+        let mut ops: Vec<u32> = Vec::new();
+        for k in [0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 36] {
+            ops.push(17 << 26 | 16 << 21 | 2 << 16 | 1 << 11 | 3 << 6 | k);
+        }
+        for c in 48..64 {
+            ops.push(17 << 26 | 16 << 21 | 2 << 16 | 1 << 11 | c);
+        }
+        for q in [0u32, 0x8080] {
+            for hi in [0x6000_0000u32, 0x6080_0000, 0x6380_0000, 0x6400_0000, 0x6480_0000, 0x6500_0000, 0x6D00_0000, 0x6D80_0000, 0x6E80_0000, 0x6F00_0000, 0x6F80_0000] {
+                ops.push(hi | q | 1 << 16 | 2);
+            }
+            for c in 0..16 {
+                ops.push(0x6C00_0000 | q | 1 << 16 | c);
+            }
+            for k in [0u32, 1, 2, 4, 5, 16, 17, 18, 19, 20, 21, 22, 23, 24, 26, 28] {
+                ops.push(0xD000_0000 | k << 16 | q | 2);
+            }
+            for k in [0xD204_0000u32, 0xD224_0000, 0xD244_0000, 0xD264_0000, 0xD285_0000, 0xD046_0000, 0xD047_0000, 0xD04A_0000, 0xD044_0000] {
+                ops.push(k | q | 2);
+            }
+        }
+        for (n, &op) in ops.iter().enumerate() {
+            let at = RAM_BASE + 0x1000 + n as u32 * 64;
+            mem.w32(at, op);
+            mem.w32(at + 4, 0x03E0_0008);
+            mem.w32(at + 8, 0);
+            for &(a, b) in &pairs {
+                let mut s = Regs::new();
+                s.fcr31 = 0;
+                s.f[1] = a;
+                s.f[2] = b;
+                for i in 0..4 {
+                    s.v[i] = a;
+                    s.v[4 + i] = b;
+                    s.v[8 + i] = 0x4242_0000;
+                }
+                s.r[31] = RAM_BASE + 0x100;
+                s.pc = at;
+                mem.w32(RAM_BASE + 0x100, 0xC);
+                e.cpu.s = s.clone();
+                e.cpu.event = 0;
+                e.cpu.left = 100;
+                e.run().unwrap();
+                let after = e.cpu.s.clone();
+                e.cpu.s = s;
+                e.cpu.event = 0;
+                for _ in 0..3 {
+                    e.cpu.step();
+                }
+                if let Some(d) = diff(&after, &e.cpu.s, false) {
+                    panic!("{op:08x} de {a:08x}, {b:08x} : {d}");
+                }
+            }
+        }
+    }
+
+    /// Le code ARM64 se compile aussi, sans relocalisation (non exécuté ici).
+    #[test]
+    fn compile_aarch64() {
+        use cranelift_codegen::settings::{self, Configurable};
+        let mut f = settings::builder();
+        f.set("opt_level", "speed").unwrap();
+        f.set("preserve_frame_pointers", "true").unwrap();
+        let isa = cranelift_codegen::isa::lookup_by_name("aarch64-unknown-linux-gnu").unwrap().finish(settings::Flags::new(f)).unwrap();
+        let mut ram = vec![0u8; 0x20_0000 + 64];
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: std::ptr::null_mut(), scratch: std::ptr::null_mut(), ram_size: 0x20_0000, pad: 0 };
+        let mut r = Rng(99);
+        for i in 0..6000 {
+            let at = RAM_BASE + 0x1000;
+            for k in 0..24 {
+                let kind = r.below(12);
+                mem.w32(at + 4 * k, random_op(&mut r, kind));
+            }
+            mem.w32(at + 96, 0x03E0_0008);
+            mem.w32(at + 100, 0);
+            let mode = Mode { fpu_soft: i % 4 == 0, verify: i % 5 == 0, ram_size: 0x20_0000 };
+            let region = recomp::discover(&mem, at, mode);
+            let func = recomp::build(&*isa, &mem, &region, mode);
+            let mut c = cranelift_codegen::Context::for_function(func);
+            let code = c.compile(&*isa, &mut Default::default()).unwrap_or_else(|e| panic!("{:?}", e.inner));
+            assert!(code.buffer.relocs().is_empty());
+        }
+    }
+
     /// Produits scalaires : la version rapide contre la définition entière.
     #[test]
     fn produits_scalaires() {
@@ -707,6 +823,7 @@ mod tests {
                 0 => r.next(),
                 1 => r.pick(&[0, 0x8000_0000, 0x7F80_0000, 0x7FC0_0000, 0x0000_1234, 0x0080_0000, 0x7F7F_FFFF, 0x3F80_0000]),
                 2 => r.next() & 0x807F_FFFF | (110 + r.below(34)) << 23,
+                3 => r.next() & 0x807F_FFFF | (1 + r.below(75)) << 23,
                 _ => ((r.below(4000) as f32 - 2000.0) / 64.0).to_bits(),
             };
             let a = [g(), g(), g(), g()];
