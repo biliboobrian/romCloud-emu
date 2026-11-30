@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -67,6 +67,11 @@ static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex
 pub fn set_bios_dir(dir: &Path) {
     crate::nds::set_bios_dir(Some(dir));
     *BIOS_DIR.lock().unwrap() = Some(dir.to_path_buf());
+}
+
+/// Dossier donné par `set_bios_dir`.
+pub fn bios_dir() -> Option<std::path::PathBuf> {
+    BIOS_DIR.lock().unwrap().clone()
 }
 
 /// Machine du système `system` pour le jeu `rom` ; `dir` : dossier du jeu (sauvegardes, code traduit).
@@ -78,6 +83,7 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "sms" => Ok(crate::sms::MasterSystem::new(rom, dir)?),
         "nds" => Ok(crate::nds::Nds::new(rom, dir)?),
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),
+        "arcade" => crate::arcade::open(rom, dir),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
     }
@@ -86,7 +92,8 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
 /// Comme `open`, d'après le chemin du jeu : systèmes dont les jeux sont lus au fur et à mesure (disques).
 pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool) -> Result<Box<dyn Machine>, String> {
     match system {
-        "psx" => Ok(crate::psx::Psx::open(path, BIOS_DIR.lock().unwrap().as_deref(), dir)?),
+        "psx" => Ok(crate::psx::Psx::open(path, bios_dir().as_deref(), dir)?),
+        "arcade" => crate::arcade::open_path(path, dir),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }

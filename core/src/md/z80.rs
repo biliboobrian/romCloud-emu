@@ -47,6 +47,18 @@ pub struct Z80 {
     pub ei_delay: bool,
     /// Fonctions du runtime appelées par le code recompilé.
     pub helpers: [usize; 8],
+    /// Registre interne WZ (MEMPTR) et F de l'instruction précédente si elle l'a modifié (0 sinon) : bits
+    /// 3 et 5 non documentés.
+    pub wz: u16,
+    pub q: u8,
+    /// Bornes d'arcade : durées et R exacts (Mega Drive et Master System : approchés).
+    pub exact: bool,
+    /// Cycles écoulés dans le bloc, notés avant les accès lents.
+    pub cycles: u32,
+    /// Accès directs du code recompilé : tables de 256 pages de 256 octets (0 : runtime).
+    pub read_map: usize,
+    pub write_map: usize,
+    flags_set: bool,
 }
 
 pub mod offsets {
@@ -73,6 +85,11 @@ pub mod offsets {
     pub const HALTED: i32 = offset_of!(Z80, halted) as i32;
     pub const EI_DELAY: i32 = offset_of!(Z80, ei_delay) as i32;
     pub const HELPERS: i32 = offset_of!(Z80, helpers) as i32;
+    pub const WZ: i32 = offset_of!(Z80, wz) as i32;
+    pub const Q: i32 = offset_of!(Z80, q) as i32;
+    pub const CYCLES: i32 = offset_of!(Z80, cycles) as i32;
+    pub const READ_MAP: i32 = offset_of!(Z80, read_map) as i32;
+    pub const WRITE_MAP: i32 = offset_of!(Z80, write_map) as i32;
 }
 
 /// DAA : (A, F) corrigés.
@@ -98,6 +115,30 @@ fn szp(v: u8) -> u8 {
     (v & (SF | YF | XF)) | if v == 0 { ZF } else { 0 } | if parity(v) { PF } else { 0 }
 }
 
+/// Drapeaux d'INI, OUTI et variantes : octet transféré, somme interne, B décrémenté.
+pub fn block_io_flags(v: u8, t: u16, b: u8) -> u8 {
+    (b & (SF | YF | XF)) | if b == 0 { ZF } else { 0 } | if v & 0x80 != 0 { NF } else { 0 } | if t > 0xFF { HF | CF } else { 0 } | if parity((t as u8 & 7) ^ b) { PF } else { 0 }
+}
+
+/// Les mêmes quand l'instruction se répète : bits 3 et 5 de PC, parité et H retouchés.
+pub fn block_io_again(f: u8, v: u8, b: u8, pc: u16) -> u8 {
+    let mut f = (f & !(YF | XF)) | ((pc >> 8) as u8 & (YF | XF));
+    let odd = |x: u8| if parity(x & 7) { 0 } else { PF };
+    if f & CF != 0 {
+        f &= !HF;
+        if v & 0x80 != 0 {
+            f ^= odd(b.wrapping_sub(1));
+            f |= if b & 0xF == 0 { HF } else { 0 };
+        } else {
+            f ^= odd(b.wrapping_add(1));
+            f |= if b & 0xF == 0xF { HF } else { 0 };
+        }
+    } else {
+        f ^= odd(b);
+    }
+    f
+}
+
 /// Registre d'index courant (HL, IX ou IY) des instructions préfixées.
 #[derive(Clone, Copy, PartialEq)]
 enum Idx {
@@ -108,8 +149,8 @@ enum Idx {
 
 impl Z80 {
     pub fn reset(&mut self) {
-        let helpers = self.helpers;
-        *self = Z80 { sp: 0xFFFF, a: 0xFF, f: 0xFF, helpers, ..Default::default() };
+        let (helpers, exact, read_map, write_map) = (self.helpers, self.exact, self.read_map, self.write_map);
+        *self = Z80 { sp: 0xFFFF, a: 0xFF, f: 0xFF, helpers, exact, read_map, write_map, ..Default::default() };
     }
 
     fn bc(&self) -> u16 {
@@ -258,6 +299,7 @@ impl Z80 {
                     | if (a & 0xF) + (v & 0xF) + c as u8 > 0xF { HF } else { 0 }
                     | if (!(a ^ v) & (a ^ r8)) & 0x80 != 0 { PF } else { 0 }
                     | if r > 0xFF { CF } else { 0 };
+                self.flags_set = true;
                 self.a = r8;
             }
             2 | 3 | 7 => {
@@ -272,6 +314,7 @@ impl Z80 {
                     | if ((a ^ v) & (a ^ r8)) & 0x80 != 0 { PF } else { 0 }
                     | NF
                     | if r > 0xFF { CF } else { 0 };
+                self.flags_set = true;
                 if op != 7 {
                     self.a = r8;
                 }
@@ -279,30 +322,36 @@ impl Z80 {
             4 => {
                 self.a &= v;
                 self.f = szp(self.a) | HF;
+                self.flags_set = true;
             }
             5 => {
                 self.a ^= v;
                 self.f = szp(self.a);
+                self.flags_set = true;
             }
             _ => {
                 self.a |= v;
                 self.f = szp(self.a);
+                self.flags_set = true;
             }
         }
     }
     fn inc8(&mut self, v: u8) -> u8 {
         let r = v.wrapping_add(1);
         self.f = (self.f & CF) | (r & (SF | YF | XF)) | if r == 0 { ZF } else { 0 } | if v & 0xF == 0xF { HF } else { 0 } | if v == 0x7F { PF } else { 0 };
+                self.flags_set = true;
         r
     }
     fn dec8(&mut self, v: u8) -> u8 {
         let r = v.wrapping_sub(1);
         self.f = (self.f & CF) | (r & (SF | YF | XF)) | if r == 0 { ZF } else { 0 } | if v & 0xF == 0 { HF } else { 0 } | if v == 0x80 { PF } else { 0 } | NF;
+                self.flags_set = true;
         r
     }
     fn add16(&mut self, a: u16, b: u16) -> u16 {
         let r = a as u32 + b as u32;
         self.f = (self.f & (SF | ZF | PF)) | ((r >> 8) as u8 & (YF | XF)) | if (a & 0xFFF) + (b & 0xFFF) > 0xFFF { HF } else { 0 } | if r > 0xFFFF { CF } else { 0 };
+                self.flags_set = true;
         r as u16
     }
     fn adc16(&mut self, a: u16, b: u16) -> u16 {
@@ -314,6 +363,7 @@ impl Z80 {
             | if (a & 0xFFF) as u32 + (b & 0xFFF) as u32 + c > 0xFFF { HF } else { 0 }
             | if (!(a ^ b) & (a ^ r16)) & 0x8000 != 0 { PF } else { 0 }
             | if r > 0xFFFF { CF } else { 0 };
+                self.flags_set = true;
         r16
     }
     fn sbc16(&mut self, a: u16, b: u16) -> u16 {
@@ -326,6 +376,7 @@ impl Z80 {
             | if ((a ^ b) & (a ^ r16)) & 0x8000 != 0 { PF } else { 0 }
             | NF
             | if r > 0xFFFF { CF } else { 0 };
+                self.flags_set = true;
         r16
     }
     /// Rotations et décalages du préfixe CB.
@@ -342,7 +393,39 @@ impl Z80 {
             _ => (v >> 1, v & 1),
         };
         self.f = szp(r) | co;
+                self.flags_set = true;
         r
+    }
+
+    fn set_f(&mut self, f: u8) {
+        self.f = f;
+        self.flags_set = true;
+    }
+    /// LDIR, CPIR… recommencés : PC revient sur l'instruction, bits 3 et 5 pris dans PC.
+    fn again(&mut self) -> u32 {
+        self.pc = self.pc.wrapping_sub(2);
+        self.wz = self.pc.wrapping_add(1);
+        self.set_f((self.f & !(YF | XF)) | ((self.pc >> 8) as u8 & (YF | XF)));
+        21
+    }
+    fn again_io(&mut self, v: u8) -> u32 {
+        self.pc = self.pc.wrapping_sub(2);
+        self.wz = self.pc.wrapping_add(1);
+        self.set_f(block_io_again(self.f, v, self.b, self.pc));
+        21
+    }
+
+    /// Interruption non masquable.
+    pub fn nmi<B: BusZ80>(&mut self, bus: &mut B) -> u32 {
+        self.halted = false;
+        self.iff1 = false;
+        self.q = 0;
+        self.prefix();
+        let pc = self.pc;
+        self.push(bus, pc);
+        self.pc = 0x66;
+        self.wz = 0x66;
+        11
     }
 
     /// Interruption masquable (mode 1 : RST 38h ; mode 2 : vecteur I:FF).
@@ -353,6 +436,8 @@ impl Z80 {
         self.halted = false;
         self.iff1 = false;
         self.iff2 = false;
+        self.q = 0;
+        self.prefix();
         let pc = self.pc;
         self.push(bus, pc);
         match self.im {
@@ -374,8 +459,29 @@ impl Z80 {
         if self.halted {
             return 4;
         }
+        self.flags_set = false;
+        let c = self.instr(bus);
+        self.q = if self.flags_set { self.f } else { 0 };
+        c
+    }
+
+    fn inc_r(&mut self) {
         self.r = (self.r & 0x80) | (self.r.wrapping_add(1) & 0x7F);
+    }
+
+    /// Lecture du second octet d'opération (R avance encore, en mode exact).
+    fn prefix(&mut self) {
+        if self.exact {
+            self.inc_r();
+        }
+    }
+
+    fn instr<B: BusZ80>(&mut self, bus: &mut B) -> u32 {
+        self.inc_r();
         let op = self.fetch(bus);
+        if matches!(op, 0xCB | 0xDD | 0xFD | 0xED) {
+            self.prefix();
+        }
         match op {
             0xCB => self.cb(bus, Idx::Hl, 0),
             0xDD => self.indexed(bus, Idx::Ix),
@@ -386,17 +492,37 @@ impl Z80 {
     }
 
     fn indexed<B: BusZ80>(&mut self, bus: &mut B, x: Idx) -> u32 {
+        // Le préfixe compte comme une instruction sans drapeaux.
+        self.q = 0;
         let op = self.fetch(bus);
         match op {
             0xCB => {
                 let d = self.fetch(bus) as i8 as u16;
                 let base = self.idx(x).wrapping_add(d);
+                self.wz = base;
                 self.cb(bus, x, base) + 8
             }
-            0xDD => self.indexed(bus, Idx::Ix),
-            0xFD => self.indexed(bus, Idx::Iy),
-            0xED => self.ed(bus),
-            _ => self.main(bus, op, x) + 4,
+            0xDD | 0xFD | 0xED => {
+                self.prefix();
+                let c = match op {
+                    0xDD => self.indexed(bus, Idx::Ix),
+                    0xFD => self.indexed(bus, Idx::Iy),
+                    _ => self.ed(bus),
+                };
+                c + if self.exact { 4 } else { 0 }
+            }
+            _ => {
+                let c = self.main(bus, op, x) + 4;
+                // Opérande (IX+d) : lecture du déplacement et calcul de l'adresse.
+                c + match op {
+                    _ if !self.exact => 0,
+                    0x36 => 5,
+                    0x34 | 0x35 => 8,
+                    0x76 => 0,
+                    0x40..=0xBF if op & 7 == 6 || op & 0xF8 == 0x70 => 8,
+                    _ => 0,
+                }
+            }
         }
     }
 
@@ -406,7 +532,8 @@ impl Z80 {
             Idx::Hl => self.hl(),
             _ => {
                 let d = self.fetch(bus) as i8 as u16;
-                self.idx(x).wrapping_add(d)
+                self.wz = self.idx(x).wrapping_add(d);
+                self.wz
             }
         }
     }
@@ -459,6 +586,7 @@ impl Z80 {
                 self.b = self.b.wrapping_sub(1);
                 if self.b != 0 {
                     self.pc = self.pc.wrapping_add(d);
+                    self.wz = self.pc;
                     13
                 } else {
                     8
@@ -467,12 +595,14 @@ impl Z80 {
             0x18 => {
                 let d = self.fetch(bus) as i8 as u16;
                 self.pc = self.pc.wrapping_add(d);
+                self.wz = self.pc;
                 12
             }
             0x20 | 0x28 | 0x30 | 0x38 => {
                 let d = self.fetch(bus) as i8 as u16;
                 if self.cond(y - 4) {
                     self.pc = self.pc.wrapping_add(d);
+                    self.wz = self.pc;
                     12
                 } else {
                     7
@@ -486,45 +616,54 @@ impl Z80 {
             _ if z == 1 && q == 1 && op < 0x40 => {
                 let a = self.idx(x);
                 let b = self.get_rp(p, x);
+                self.wz = a.wrapping_add(1);
                 let r = self.add16(a, b);
                 self.set_idx(x, r);
                 11
             }
             0x02 => {
                 bus.write(self.bc(), self.a);
+                self.wz = u16::from_be_bytes([self.a, self.c.wrapping_add(1)]);
                 7
             }
             0x12 => {
                 bus.write(self.de(), self.a);
+                self.wz = u16::from_be_bytes([self.a, self.e.wrapping_add(1)]);
                 7
             }
             0x0A => {
                 self.a = bus.read(self.bc());
+                self.wz = self.bc().wrapping_add(1);
                 7
             }
             0x1A => {
                 self.a = bus.read(self.de());
+                self.wz = self.de().wrapping_add(1);
                 7
             }
             0x22 => {
                 let a = self.fetch16(bus);
                 Self::write16(bus, a, self.idx(x));
+                self.wz = a.wrapping_add(1);
                 16
             }
             0x2A => {
                 let a = self.fetch16(bus);
                 let v = Self::read16(bus, a);
                 self.set_idx(x, v);
+                self.wz = a.wrapping_add(1);
                 16
             }
             0x32 => {
                 let a = self.fetch16(bus);
                 bus.write(a, self.a);
+                self.wz = u16::from_be_bytes([self.a, (a as u8).wrapping_add(1)]);
                 13
             }
             0x3A => {
                 let a = self.fetch16(bus);
                 self.a = bus.read(a);
+                self.wz = a.wrapping_add(1);
                 13
             }
             _ if z == 3 && op < 0x40 => {
@@ -560,30 +699,36 @@ impl Z80 {
                 let r = self.rot(y, a);
                 self.a = r;
                 self.f = flags | (self.f & CF) | (r & (YF | XF));
+                self.flags_set = true;
                 4
             }
             0x27 => {
                 (self.a, self.f) = daa(self.a, self.f);
+                self.flags_set = true;
                 4
             }
             0x2F => {
                 self.a = !self.a;
                 self.f = (self.f & (SF | ZF | PF | CF)) | HF | NF | (self.a & (YF | XF));
+                self.flags_set = true;
                 4
             }
             0x37 => {
-                self.f = (self.f & (SF | ZF | PF)) | CF | (self.a & (YF | XF));
+                self.f = (self.f & (SF | ZF | PF)) | CF | (((self.q ^ self.f) | self.a) & (YF | XF));
+                self.flags_set = true;
                 4
             }
             0x3F => {
                 let c = self.f & CF;
-                self.f = (self.f & (SF | ZF | PF)) | (self.a & (YF | XF)) | if c != 0 { HF } else { CF };
+                self.f = (self.f & (SF | ZF | PF)) | (((self.q ^ self.f) | self.a) & (YF | XF)) | if c != 0 { HF } else { CF };
+                self.flags_set = true;
                 4
             }
             // --- Groupe 3 ---
             _ if op >> 6 == 3 && z == 0 => {
                 if self.cond(y) {
                     self.pc = self.pop(bus);
+                    self.wz = self.pc;
                     11
                 } else {
                     5
@@ -604,6 +749,7 @@ impl Z80 {
             }
             0xC9 => {
                 self.pc = self.pop(bus);
+                self.wz = self.pc;
                 10
             }
             0xD9 => {
@@ -627,6 +773,7 @@ impl Z80 {
             }
             _ if op >> 6 == 3 && z == 2 => {
                 let a = self.fetch16(bus);
+                self.wz = a;
                 if self.cond(y) {
                     self.pc = a;
                 }
@@ -634,22 +781,26 @@ impl Z80 {
             }
             0xC3 => {
                 self.pc = self.fetch16(bus);
+                self.wz = self.pc;
                 10
             }
             0xD3 => {
                 let n = self.fetch(bus) as u16 | ((self.a as u16) << 8);
                 bus.port_out(n, self.a);
+                self.wz = u16::from_be_bytes([self.a, (n as u8).wrapping_add(1)]);
                 11
             }
             0xDB => {
                 let n = self.fetch(bus) as u16 | ((self.a as u16) << 8);
                 self.a = bus.port_in(n);
+                self.wz = n.wrapping_add(1);
                 11
             }
             0xE3 => {
                 let v = Self::read16(bus, self.sp);
                 Self::write16(bus, self.sp, self.idx(x));
                 self.set_idx(x, v);
+                self.wz = v;
                 19
             }
             0xEB => {
@@ -671,6 +822,7 @@ impl Z80 {
             }
             _ if op >> 6 == 3 && z == 4 => {
                 let a = self.fetch16(bus);
+                self.wz = a;
                 if self.cond(y) {
                     let pc = self.pc;
                     self.push(bus, pc);
@@ -695,6 +847,7 @@ impl Z80 {
                 let pc = self.pc;
                 self.push(bus, pc);
                 self.pc = a;
+                self.wz = a;
                 17
             }
             _ if op >> 6 == 3 && z == 6 => {
@@ -706,6 +859,7 @@ impl Z80 {
                 let pc = self.pc;
                 self.push(bus, pc);
                 self.pc = (y as u16) * 8;
+                self.wz = self.pc;
                 11
             }
             _ => 4,
@@ -723,7 +877,10 @@ impl Z80 {
             0 => self.rot(y, v),
             1 => {
                 let zero = v & (1 << y) == 0;
-                self.f = (self.f & CF) | HF | if zero { ZF | PF } else { 0 } | if y == 7 && !zero { SF } else { 0 } | (v & (YF | XF));
+                // Bits 3 et 5 : ceux de WZ pour un opérande en mémoire.
+                let xy = if z == 6 || indexed { (self.wz >> 8) as u8 } else { v };
+                self.f = (self.f & CF) | HF | if zero { ZF | PF } else { 0 } | if y == 7 && !zero { SF } else { 0 } | (xy & (YF | XF));
+                self.flags_set = true;
                 return if z == 6 || indexed { 12 } else { 8 };
             }
             2 => v & !(1 << y),
@@ -754,19 +911,23 @@ impl Z80 {
             0x40..=0x7F => match z {
                 0 => {
                     let v = bus.port_in(self.bc());
+                    self.wz = self.bc().wrapping_add(1);
                     if y != 6 {
                         self.set_r(bus, y, Idx::Hl, 0, v);
                     }
                     self.f = (self.f & CF) | szp(v);
+                self.flags_set = true;
                     12
                 }
                 1 => {
                     let v = if y == 6 { 0 } else { self.get_r(bus, y, Idx::Hl, 0) };
                     bus.port_out(self.bc(), v);
+                    self.wz = self.bc().wrapping_add(1);
                     12
                 }
                 2 => {
                     let a = self.hl();
+                    self.wz = a.wrapping_add(1);
                     let b = self.get_rp(p, Idx::Hl);
                     let r = if q == 0 { self.sbc16(a, b) } else { self.adc16(a, b) };
                     self.set_hl(r);
@@ -780,6 +941,7 @@ impl Z80 {
                         let v = Self::read16(bus, a);
                         self.set_rp(p, Idx::Hl, v);
                     }
+                    self.wz = a.wrapping_add(1);
                     20
                 }
                 4 => {
@@ -790,6 +952,7 @@ impl Z80 {
                 }
                 5 => {
                     self.pc = self.pop(bus);
+                    self.wz = self.pc;
                     self.iff1 = self.iff2;
                     14
                 }
@@ -808,10 +971,12 @@ impl Z80 {
                         2 => {
                             self.a = self.i;
                             self.f = (self.f & CF) | (szp(self.a) & !PF) | if self.iff2 { PF } else { 0 };
+                self.flags_set = true;
                         }
                         3 => {
                             self.a = self.r;
                             self.f = (self.f & CF) | (szp(self.a) & !PF) | if self.iff2 { PF } else { 0 };
+                self.flags_set = true;
                         }
                         4 | 5 => {
                             // RRD, RLD
@@ -819,10 +984,15 @@ impl Z80 {
                             let m = bus.read(hl);
                             let (na, nm) = if y == 4 { ((self.a & 0xF0) | (m & 0x0F), (self.a << 4) | (m >> 4)) } else { ((self.a & 0xF0) | (m >> 4), (m << 4) | (self.a & 0x0F)) };
                             self.a = na;
+                            self.wz = hl.wrapping_add(1);
                             bus.write(hl, nm);
                             self.f = (self.f & CF) | szp(na);
+                self.flags_set = true;
                         }
                         _ => {}
+                    }
+                    if self.exact && y >= 4 {
+                        return if y < 6 { 18 } else { 8 };
                     }
                     9
                 }
@@ -841,10 +1011,10 @@ impl Z80 {
                         self.set_de(de);
                         let bc = self.bc().wrapping_sub(1);
                         self.set_bc(bc);
-                        self.f = (self.f & (SF | ZF | CF)) | if bc != 0 { PF } else { 0 };
+                        let n = self.a.wrapping_add(v);
+                        self.set_f((self.f & (SF | ZF | CF)) | (n << 4 & YF) | (n & XF) | if bc != 0 { PF } else { 0 });
                         if repeat && bc != 0 {
-                            self.pc = self.pc.wrapping_sub(2);
-                            return 21;
+                            return self.again();
                         }
                         16
                     }
@@ -855,36 +1025,39 @@ impl Z80 {
                         self.set_hl(hl);
                         let bc = self.bc().wrapping_sub(1);
                         self.set_bc(bc);
-                        self.f = (self.f & CF) | NF | (r & SF) | if r == 0 { ZF } else { 0 } | if (self.a & 0xF) < (v & 0xF) { HF } else { 0 } | if bc != 0 { PF } else { 0 };
+                        let h = (self.a & 0xF) < (v & 0xF);
+                        let n = r.wrapping_sub(h as u8);
+                        self.wz = step(self.wz);
+                        self.set_f((self.f & CF) | NF | (r & SF) | (n << 4 & YF) | (n & XF) | if r == 0 { ZF } else { 0 } | if h { HF } else { 0 } | if bc != 0 { PF } else { 0 });
                         if repeat && bc != 0 && r != 0 {
-                            self.pc = self.pc.wrapping_sub(2);
-                            return 21;
+                            return self.again();
                         }
                         16
                     }
                     2 => {
                         let v = bus.port_in(self.bc());
+                        self.wz = step(self.bc());
                         bus.write(self.hl(), v);
                         let hl = step(self.hl());
                         self.set_hl(hl);
                         self.b = self.b.wrapping_sub(1);
-                        self.f = NF | if self.b == 0 { ZF } else { 0 };
+                        let t = v as u16 + if inc { self.c.wrapping_add(1) } else { self.c.wrapping_sub(1) } as u16;
+                        self.set_f(block_io_flags(v, t, self.b));
                         if repeat && self.b != 0 {
-                            self.pc = self.pc.wrapping_sub(2);
-                            return 21;
+                            return self.again_io(v);
                         }
                         16
                     }
                     _ => {
                         let v = bus.read(self.hl());
                         self.b = self.b.wrapping_sub(1);
+                        self.wz = step(self.bc());
                         bus.port_out(self.bc(), v);
                         let hl = step(self.hl());
                         self.set_hl(hl);
-                        self.f = NF | if self.b == 0 { ZF } else { 0 };
+                        self.set_f(block_io_flags(v, v as u16 + self.l as u16, self.b));
                         if repeat && self.b != 0 {
-                            self.pc = self.pc.wrapping_sub(2);
-                            return 21;
+                            return self.again_io(v);
                         }
                         16
                     }

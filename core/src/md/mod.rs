@@ -1,6 +1,11 @@
 //! Mega Drive (Genesis) : processeur 68000 recompilé (recomp.rs), vidéo (VDP), manettes, son (Z80,
 //! YM2612, PSG). L'interpréteur du 68000 (m68k.rs) ne sert qu'aux essais (`verify`).
 pub mod m68k;
+pub mod m68k_info;
+#[cfg(test)]
+mod m68k_tests;
+#[cfg(test)]
+mod z80_tests;
 pub mod psg;
 pub mod recomp;
 pub mod vdp;
@@ -454,7 +459,9 @@ impl MegaDrive {
             zcode_map: vec![0; 0x2000],
             zcode_dirty: false,
         };
-        let jit = Jit::new(dir, crate::jit::hash(&bus.rom))?;
+        // Empreinte : le jeu et les sources du traducteur (un cache d'un autre traducteur est ignoré).
+        let version = crate::jit::hash(concat!(include_str!("recomp.rs"), include_str!("m68k.rs")).as_bytes());
+        let jit = Jit::new(dir, crate::jit::hash(&bus.rom) ^ version)?;
         let mut md = Box::new(MegaDrive {
             cpu: M68k::default(),
             bus,

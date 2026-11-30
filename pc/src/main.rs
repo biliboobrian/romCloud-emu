@@ -493,7 +493,11 @@ impl App {
     fn try_open(&mut self, path: &str, forced: Option<&'static System>) -> Result<(), String> {
         let disc = forced.or_else(|| systems::for_extension(&archive::extension(path))).is_some_and(|s| s.disc);
         let data = if disc { file_head(path) } else { std::fs::read(path) }.map_err(|e| e.to_string())?;
-        let (name, rom) = if archive::extension(path) == "zip" {
+        // Jeu d'arcade : l'archive entière est le jeu.
+        let zip = archive::extension(path) == "zip";
+        let arcade = zip && forced.is_none_or(|s| s.id == "arcade") && (forced.is_some() || romcloud_emu::arcade::recognize(data.clone()).is_some());
+        let forced = if arcade { systems::by_id("arcade") } else { forced };
+        let (name, rom) = if zip && !arcade {
             archive::zip_find(&data, |n| forced.is_some() || systems::for_extension(&archive::extension(n)).is_some())?
         } else {
             (std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), data)
@@ -507,7 +511,7 @@ impl App {
         let first = !dir.exists();
         std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
         self.set_center(&format!("{stem}\n\nPréparation du jeu…"));
-        let mut machine = catch_unwind(AssertUnwindSafe(|| if disc { romcloud_emu::system::open_path(sys.id, path.as_ref(), Some(&dir), true) } else { romcloud_emu::open(sys.id, rom, Some(&dir), true) }))
+        let mut machine = catch_unwind(AssertUnwindSafe(|| if disc || arcade { romcloud_emu::system::open_path(sys.id, path.as_ref(), Some(&dir), true) } else { romcloud_emu::open(sys.id, rom, Some(&dir), true) }))
             .map_err(|_| "erreur interne du moteur".to_string())??;
         if first {
             // Comme à l'import sur Android : le code que l'on peut atteindre est traduit d'avance.
@@ -829,7 +833,7 @@ impl App {
         };
         part("Jeux");
         part(&exts.join(";"));
-        for s in systems::ALL {
+        for s in systems::ALL.iter().filter(|s| !s.extensions.is_empty()) {
             part(s.name);
             part(&s.extensions.iter().map(|e| format!("*.{e}")).collect::<Vec<_>>().join(";"));
         }

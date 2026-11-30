@@ -316,6 +316,36 @@ pub const ALL: &[System] = &[
         analog: true,
         disc: true,
     },
+    System {
+        id: "arcade",
+        name: "Arcade (Neo Geo…)",
+        short: "Arcade",
+        // Archives .zip reconnues à leur contenu.
+        extensions: &[],
+        buttons: &[
+            b("UP", "Haut", 1 << 0),
+            b("DOWN", "Bas", 1 << 1),
+            b("LEFT", "Gauche", 1 << 2),
+            b("RIGHT", "Droite", 1 << 3),
+            b("A", "A", 1 << 4),
+            b("B", "B", 1 << 5),
+            b("C", "C", 1 << 6),
+            b("D", "D", 1 << 7),
+            b("START", "Start", 1 << 8),
+            b("COIN", "Pièce", 1 << 9),
+            b("SERVICE", "Service", 1 << 10),
+            b("TEST", "Test", 1 << 11),
+        ],
+        keys: keys! {
+            PAD_A => "A", PAD_B => "B", PAD_X => "C", PAD_Y => "D", PAD_START => "START", PAD_BACK => "COIN",
+            K_Z => "A", K_X => "B", K_A => "C", K_S => "D", K_ENTER => "START", K_RSHIFT => "COIN",
+        },
+        aspect: 4.0 / 3.0,
+        layers: false,
+        touch: false,
+        analog: false,
+        disc: false,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).
@@ -324,6 +354,10 @@ pub fn touch_mask(x: f32, y: f32) -> u32 {
     1 << 12 | p(x, 256.0) << 13 | p(y, 192.0) << 21
 }
 
+
+pub fn by_id(id: &str) -> Option<&'static System> {
+    ALL.iter().find(|s| s.id == id)
+}
 
 /// Système reconnu d'après l'extension (minuscules, sans le point).
 pub fn for_extension(ext: &str) -> Option<&'static System> {

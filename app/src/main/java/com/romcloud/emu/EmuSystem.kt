@@ -414,7 +414,50 @@ object Systems {
         analog = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS, PSX)
+    /** Arcade (bits de core/src/arcade) : un jeu est une archive .zip, reconnue à son contenu. */
+    val ARCADE = EmuSystem(
+        id = "arcade",
+        name = "Arcade (Neo Geo…)",
+        shortName = "ARC",
+        extensions = emptyList(),
+        buttons = listOf(
+            PadButton("UP", "↑", 1 shl 0),
+            PadButton("DOWN", "↓", 1 shl 1),
+            PadButton("LEFT", "←", 1 shl 2),
+            PadButton("RIGHT", "→", 1 shl 3),
+            PadButton("A", "A", 1 shl 4),
+            PadButton("B", "B", 1 shl 5),
+            PadButton("C", "C", 1 shl 6),
+            PadButton("D", "D", 1 shl 7),
+            PadButton("START", "START", 1 shl 8),
+            PadButton("COIN", "PIÈCE", 1 shl 9),
+            PadButton("SERVICE", "SERVICE", 1 shl 10),
+            PadButton("TEST", "TEST", 1 shl 11),
+        ),
+        pad = PadLayout(face = listOf("A", "B", "C", "D"), center = listOf("COIN", "START")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_B to "B",
+            KeyEvent.KEYCODE_BUTTON_X to "C",
+            KeyEvent.KEYCODE_BUTTON_Y to "D",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "COIN",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_Z to "A",
+            KeyEvent.KEYCODE_X to "B",
+            KeyEvent.KEYCODE_A to "C",
+            KeyEvent.KEYCODE_S to "D",
+            KeyEvent.KEYCODE_ENTER to "START",
+            KeyEvent.KEYCODE_SHIFT_RIGHT to "COIN",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS, PSX, ARCADE)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

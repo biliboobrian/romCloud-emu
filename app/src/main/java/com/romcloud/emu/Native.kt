@@ -16,6 +16,8 @@ object Native {
     @JvmStatic external fun lastError(): String
     /** Largeur << 16 | hauteur de l'image. */
     @JvmStatic external fun size(handle: Long): Int
+    /** Archive .zip : null si ce n'est pas un jeu d'arcade reconnu, sinon son titre (vide s'il est inconnu). */
+    @JvmStatic external fun arcadeTitle(path: String): String?
     /** Jeu en plusieurs disques : leur nombre (1 sinon), et changement de disque. */
     @JvmStatic external fun discCount(handle: Long): Int
     @JvmStatic external fun setDisc(handle: Long, disc: Int)

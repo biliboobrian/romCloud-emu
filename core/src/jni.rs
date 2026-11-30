@@ -152,6 +152,16 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setTextureRelief(_: E
     }
 }
 
+/// arcadeTitle(archive) : null si ce n'est pas un jeu d'arcade reconnu, sinon son titre ("" s'il est inconnu).
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_arcadeTitle(env: Env, _: JObject, path: JObject) -> JObject {
+    let path = string(env, path);
+    match guard(None, || crate::arcade::recognize(std::fs::read(&path).ok()?)) {
+        Some(t) => new_string(env, t.unwrap_or("")),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Jeux en plusieurs disques : nombre, et changement de disque.
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_discCount(_: Env, _: JObject, h: i64) -> i32 {
