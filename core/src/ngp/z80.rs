@@ -133,7 +133,10 @@ impl SoundCpu {
 
     fn exec_checked(&mut self, f: BlockFn) -> u32 {
         let bus = self.bus();
+        // Le son produit n'est pas copié.
+        let sound = std::mem::take(&mut bus.psg.out);
         let (mut z, mut other) = (self.cpu.clone(), bus.clone());
+        bus.psg.out = sound;
         let pc = self.cpu.pc;
         let cycles = unsafe { f(self as *mut Self as *mut u8) };
         let mut done = 0;

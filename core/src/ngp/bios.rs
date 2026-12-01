@@ -129,11 +129,7 @@ pub fn system(bus: &mut Bus, st: &mut State, n: u32) {
         // VECT_RTCGET : sept octets BCD en XHL3.
         0x02 => {
             let t: [u8; 7] = std::array::from_fn(|i| match i {
-                6 => {
-                    let y = bus.io[0x91];
-                    let year = (y >> 4) * 10 + (y & 15);
-                    (year % 4) << 4 | bus.io[0x97] & 15
-                }
+                6 => bus.byte(0x97),
                 i => bus.io[0x91 + i],
             });
             if hl & 0xFF_FFFF < 0xC000 {
@@ -266,12 +262,13 @@ pub fn hand_off(bus: &mut Bus, st: &mut State, entry: u32, color: bool) {
     }
     bus.ram[0x6C58] = bus.chips[0].size_code();
     bus.ram[0x6C59] = bus.chips[1].size_code();
-    // Identification du jeu lancé (numéro, version).
-    let id: [u8; 3] = bus.chips[0].data[0x20..0x23].try_into().unwrap();
-    bus.ram[0x6C04..0x6C06].copy_from_slice(&id[..2]);
-    bus.ram[0x6E82..0x6E84].copy_from_slice(&id[..2]);
-    bus.ram[0x6C69] = bus.chips[0].data[0x22];
+    // Jeu lancé : adresse de départ, numéro, version, titre ; console déjà réglée.
+    let head: [u8; 0x14] = bus.chips[0].data[0x1C..0x30].try_into().unwrap();
+    bus.ram[0x6C00..0x6C07].copy_from_slice(&head[..7]);
+    bus.ram[0x6C08..0x6C14].copy_from_slice(&head[8..]);
+    bus.ram[0x6E82..0x6E84].copy_from_slice(&head[4..6]);
     bus.ram[0x6C55] = 1;
+    bus.ram[0x6C7A..0x6C7E].copy_from_slice(&[0xA5, 0xA5, 0xA5, 0x5A]);
     bus.ram[0x6F80..0x6F82].copy_from_slice(&0x3FFu16.to_le_bytes());
     bus.ram[0x6F83] = 0x40;
     // User_Boot : démarrage normal ; User_Shutdown, User_Answer ; langue : anglais ; console couleur.
@@ -281,16 +278,24 @@ pub fn hand_off(bus: &mut Bus, st: &mut State, entry: u32, color: bool) {
     bus.ram[0x6F87] = 1;
     bus.ram[0x6F91] = if bus.video.mono { 0 } else { 0x10 };
 
-    // Trame au niveau 4, autres sources coupées ; convertisseur arrêté.
-    bus.io[0x70] = 0x02;
-    bus.io[0x71] = 0x54;
-    bus.io[0x6E] = 0x80;
-    bus.io[0xB8] = 0xAA;
-    bus.io[0xB9] = 0xAA;
+    // Registres tels que le BIOS les laisse : ports, temporisateurs, liaison série, zones mémoire, trame au
+    // niveau 4, chien de garde armé.
+    for (a, v) in [
+        (0x09, 0xFF), (0x0D, 0x08), (0x10, 0x34), (0x11, 0x3C), (0x15, 0x3F), (0x18, 0x3F), (0x1A, 0x2D), (0x1B, 0x01),
+        (0x1E, 0x03), (0x1F, 0xB2), (0x22, 0x01), (0x23, 0x90), (0x24, 0x03), (0x25, 0xFC), (0x26, 0x90), (0x27, 0x62),
+        (0x28, 0x05), (0x2C, 0x0C), (0x2D, 0x0C), (0x2E, 0x4C), (0x2F, 0x4C), (0x38, 0x30), (0x3C, 0x20), (0x3D, 0xFF),
+        (0x3E, 0x80), (0x3F, 0x7F), (0x48, 0x30), (0x51, 0x20), (0x52, 0x69), (0x53, 0x15), (0x5C, 0xFF), (0x5D, 0xFF),
+        (0x5E, 0xFF), (0x5F, 0xFF), (0x68, 0x17), (0x69, 0x17), (0x6A, 0x03), (0x6B, 0x03), (0x6C, 0x02), (0x6E, 0xF0),
+        (0x70, 0x02), (0x71, 0x54), (0x7B, 0x04), (0xB2, 0x01), (0xB3, 0x04), (0xB4, 0x0A), (0xB8, 0xAA), (0xB9, 0xAA),
+    ] {
+        bus.io[a] = v;
+    }
     ge_mode(bus, color && !bus.video.mono);
+    bus.ram[0x6F95] = 0;
     let mem = &mut bus.video.mem;
     mem[0] = 0xC0;
-    (mem[2], mem[3], mem[4], mem[5]) = (0, 0, 0xFF, 0xFF);
+    // Fenêtre réduite à rien : le jeu l'ouvre quand son image est prête.
+    (mem[2], mem[3], mem[4], mem[5]) = (0, 0, 0, 0);
     mem[0x118] = 0x80;
     // Mode compatible : rampe de gris, répétée pour chaque plan et chaque code de palette.
     let ramp = [0xFFFu16, 0xDDD, 0xBBB, 0x999, 0x777, 0x444, 0x333, 0x000];

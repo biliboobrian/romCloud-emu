@@ -448,6 +448,11 @@ impl Bus {
             // Bit 0 : bouton POWER relâché ; bit 1 : pile de sauvegarde ; bit 2 : pas de câble.
             0xB1 => 0x06 | !self.power as u8,
             0xBC => self.sound.comm,
+            // Années depuis une bissextile, jour de la semaine.
+            0x97 => {
+                let y = self.io[0x91];
+                ((y >> 4) * 10 + (y & 15)) % 4 << 4 | self.io[0x97] & 15
+            }
             _ => self.io[a],
         }
     }

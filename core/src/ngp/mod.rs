@@ -37,6 +37,8 @@ pub struct Ngp {
     boot: bool,
     frames: u64,
     idle: u64,
+    /// Images pendant lesquelles POWER reste pressé au démarrage.
+    hold: u32,
     resets: u32,
 }
 
@@ -111,7 +113,7 @@ impl Ngp {
         let core = Core::new(&mut *bus, dir, hash)?;
         bus.set_clock(clock_now());
         let boot = boot && !hle;
-        let mut m = Box::new(Ngp { core, bus, dir: dir.map(Path::to_path_buf), entry, color, boot, frames: 0, idle: 0, resets: 0 });
+        let mut m = Box::new(Ngp { core, bus, dir: dir.map(Path::to_path_buf), entry, color, boot, frames: 0, idle: 0, hold: 0, resets: 0 });
         if let Some(d) = m.save_path().and_then(|p| std::fs::read(p).ok()) {
             m.load_ram(&d);
         }
@@ -242,8 +244,12 @@ impl Machine for Ngp {
     /// Bits 0-6 : haut, bas, gauche, droite, A, B, OPTION ; bit 7 : POWER.
     fn run_frame(&mut self, buttons: u32) {
         let mut power = buttons & 0x80 != 0;
-        // Démarrage par le vrai BIOS : pile mise, puis POWER pressé à sa place.
-        if self.boot && (30..36).contains(&self.frames) {
+        // Démarrage par le vrai BIOS : il s'arrête une fois la pile mise ; POWER est pressé à sa place.
+        if self.boot && self.core.st.halted != 0 && self.core.st.pc >= 0xFF_0000 && self.frames < 600 && self.hold == 0 {
+            self.hold = 60;
+        }
+        if self.hold > 0 {
+            self.hold -= 1;
             power = true;
         }
         if power && !self.bus.power && self.bus.io[0xB3] & 4 != 0 {
