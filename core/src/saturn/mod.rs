@@ -65,6 +65,7 @@ pub struct Sys {
     pub verify: bool,
     /// Vérification : blocs, non comparés, différents, journal.
     pub check: (u64, u64, u64, Vec<String>),
+    seen: std::collections::HashMap<u32, u32>,
     unknown: std::collections::HashMap<u32, u32>,
     trace: bool,
 }
@@ -116,6 +117,7 @@ impl Sys {
             reset_asked: false,
             verify: false,
             check: (0, 0, 0, Vec::new()),
+            seen: Default::default(),
             unknown: Default::default(),
             trace: std::env::var_os("SATURN_BUS").is_some(),
         });

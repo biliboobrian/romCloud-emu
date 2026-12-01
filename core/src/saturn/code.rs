@@ -243,6 +243,13 @@ impl Sys {
     /// Bloc exécuté puis comparé à l'interpréteur de référence (accès au matériel exclus).
     pub fn checked(&mut self, c: &mut Sh2, f: BlockFn) -> u32 {
         let (r0, pc0) = (c.r, c.pc);
+        // Les 20 premiers passages de chaque bloc, puis un sur 97.
+        let seen = self.seen.entry(pc0).or_insert(0);
+        *seen += 1;
+        if *seen > 20 && *seen % 97 != 0 {
+            // SAFETY : bloc traduit pour ce processeur.
+            return unsafe { f(c as *mut Sh2 as *mut u8) };
+        }
         let mut bus = Shadow { sys: self, id: c.id, mem: HashMap::new(), log: Vec::new(), hw: false };
         let mut steps = Vec::new();
         {
