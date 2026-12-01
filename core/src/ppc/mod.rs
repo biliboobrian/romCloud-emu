@@ -607,6 +607,17 @@ impl Cpu {
         self.sprs[SPR_DAR] = ea;
         self.sprs[SPR_DSISR] = bits | if write { 0x0200_0000 } else { 0 };
         if self.bad.len() < 100 {
+            if std::env::var("PPC_BAD").is_ok() {
+                let mut sp = self.s.r[1];
+                let mut chain = String::new();
+                for _ in 0..10 {
+                    let Some(p) = self.phys(sp & 0x01FF_FFFC) else { break };
+                    let (next, lr) = unsafe { (rd_be(p, 4) as u32, rd_be(p.add(4), 4)) };
+                    chain += &format!(" {lr:08x}");
+                    sp = next;
+                }
+                eprintln!("accès invalide {ea:08x} en {:08x} lr {:08x} à {} M, r1{chain}", self.s.pc, self.s.lr, self.now() / 1_000_000);
+            }
             self.bad.push((self.s.pc, ea));
         }
         self.exception(0x300, self.s.pc, 0);

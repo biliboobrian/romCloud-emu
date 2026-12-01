@@ -101,6 +101,7 @@ pub struct Hw {
     pub field: bool,
     pub unknown: std::collections::BTreeMap<u32, u32>,
     pub trace: bool,
+    trace_di: bool,
     /// Lettres du port série de débogage (IPL).
     pub uart: Vec<u8>,
     pub out: Vec<i16>,
@@ -148,6 +149,7 @@ impl Hw {
             stream: super::dtk::Stream::default(),
             field: false,
             unknown: Default::default(),
+            trace_di: std::env::var("GC_DI").is_ok(),
             trace: std::env::var("GC_TRACE").is_ok(),
             uart: Vec::new(),
             out: Vec::new(),
@@ -422,9 +424,9 @@ impl Hw {
         self.vi.r[1] & 4 == 0 && self.vi.r[0x6C / 2] & 1 == 0
     }
     fn vi_half_cycles(&self) -> u64 {
-        // Demi-ligne : HLW échantillons à 27 MHz (54 MHz en balayage progressif).
+        // Demi-ligne : HLW échantillons à 13,5 MHz (27 MHz en balayage progressif).
         let hlw = (self.vi.r[3] & 0x1FF).max(1) as u64;
-        hlw * if self.vi.r[0x6C / 2] & 1 != 0 { 9 } else { 18 }
+        hlw * if self.vi.r[0x6C / 2] & 1 != 0 { 18 } else { 36 }
     }
     pub fn fps(&self) -> f64 {
         CLOCK as f64 / (self.vi_field_halves() as u64 * self.vi_half_cycles()) as f64
@@ -578,8 +580,8 @@ impl Hw {
         let mar = self.di[5] & 0x03FF_FFE0;
         self.di_done = 0x10;
         let mut t = 100_000u64;
-        if self.trace {
-            eprintln!("DI {c:08x} {off:x} {len:x} -> {mar:x}");
+        if self.trace || self.trace_di {
+            eprintln!("[{}] DI {c:08x} {off:x} {len:x} -> {mar:x}", self.vi.fields);
         }
         match c >> 24 {
             0x12 => {

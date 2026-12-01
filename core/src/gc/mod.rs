@@ -146,6 +146,9 @@ impl Machine for GameCube {
     }
     fn run_frame(&mut self, buttons: u32) {
         self.hw.si.buttons = buttons;
+        if std::env::var("GC_VERIFY_FROM").ok().and_then(|v| v.parse().ok()) == Some(self.frames) {
+            self.engine.set_verify(true);
+        }
         self.run_field();
         self.frames += 1;
         self.scan_out();
@@ -198,6 +201,13 @@ impl Machine for GameCube {
         }
         if let dsp::Ucode::Ax(a) = &h.dsp.ucode {
             o += &format!("\nAX : {} ms de voix, commandes inconnues {:?}", a.voices, a.unknown);
+        }
+        if e.checked > 0 {
+            o += &format!(" vérifiés {} différences {} {:?}", e.checked, e.mismatches, e.report);
+        }
+        if let Ok(p) = std::env::var("GC_RAM") {
+            let _ = std::fs::write(p, &h.ram);
+            o += &format!(" regs {:x?}", e.cpu.s.r);
         }
         if std::env::var("GC_VI").is_ok() {
             o += &format!(" VI {:04x?} xfb {:x?}", &h.vi.r[..0x40], h.gx.xfb);

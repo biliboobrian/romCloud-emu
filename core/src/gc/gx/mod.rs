@@ -214,7 +214,7 @@ impl Gx {
                 _ => {
                     self.stats.unknown += 1;
                     if self.log.len() < 20 {
-                        self.log.push(format!("commande {op:02x} inconnue"));
+                        self.log.push(format!("commande {op:02x} inconnue (copie {}, octet {p} de {}) {:02x?}", self.stats.copies, d.len(), &d[p.saturating_sub(24)..(p + 8).min(d.len())]));
                     }
                     p += 1;
                 }
@@ -350,6 +350,8 @@ impl Gx {
                     t[1] = f(v >> 12);
                 }
             }
+            // Textures redonnées : leur contenu a pu changer.
+            0x88..=0x8B | 0x94..=0x97 | 0xA8..=0xAB | 0xB4..=0xB7 => {}
             _ => {
                 if same {
                     return;
@@ -416,6 +418,9 @@ impl Gx {
         self.flush();
         let t = std::time::Instant::now();
         self.stats.copies += 1;
+        if self.bp[0x52] >> 14 & 1 != 0 {
+            self.textures.frame += 1;
+        }
         if self.dump.is_some_and(|d| d + 1 >= self.stats.copies && d <= self.stats.copies) {
             eprintln!("copie {:x} src {:x} {:x} dst {:x} pas {:x} pe {:x} effacement {:x} {:x} {:x} échelle {:x}", self.bp[0x52], self.bp[0x49], self.bp[0x4A], self.bp[0x4B], self.bp[0x4D], self.bp[0x43], self.bp[0x4F], self.bp[0x50], self.bp[0x51], self.bp[0x4E]);
         }

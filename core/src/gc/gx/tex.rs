@@ -149,6 +149,7 @@ pub fn decode(src: &[u8], odd: Option<&[u8]>, w: usize, h: usize, fmt: u32, tlut
 struct Entry {
     hash: u64,
     gen: u64,
+    frame: u64,
     used: u64,
     tex: Arc<Texture>,
 }
@@ -158,6 +159,8 @@ struct Entry {
 pub struct Cache {
     map: HashMap<(u32, u32, u32, u64), Entry>,
     gen: u64,
+    /// Copies vers l'image affichée : une texture redemandée est revérifiée une fois par image.
+    pub frame: u64,
     used: u64,
     pub decoded: u64,
     pub hashed: u64,
@@ -177,7 +180,7 @@ impl Cache {
         let used = self.used;
         if let Some(e) = self.map.get_mut(&key) {
             e.used = used;
-            if e.gen == self.gen {
+            if e.gen == self.gen && e.frame == self.frame {
                 return e.tex.clone();
             }
         }
@@ -188,6 +191,7 @@ impl Cache {
         if let Some(e) = self.map.get_mut(&key) {
             if e.hash == hash {
                 e.gen = self.gen;
+                e.frame = self.frame;
                 return e.tex.clone();
             }
         }
@@ -206,7 +210,7 @@ impl Cache {
             let cut = used.saturating_sub(800);
             self.map.retain(|_, e| e.used > cut);
         }
-        self.map.insert(key, Entry { hash, gen: self.gen, used, tex: tex.clone() });
+        self.map.insert(key, Entry { hash, gen: self.gen, frame: self.frame, used, tex: tex.clone() });
         tex
     }
 }
