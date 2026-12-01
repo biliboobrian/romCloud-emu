@@ -736,6 +736,7 @@ impl Os {
                 continue;
             }
             let mut end = next.min(self.time + if busy == 1 { 10 * SLICE } else { SLICE });
+            let mut last = self.time;
             for k in 0..3 {
                 let from = self.core_time[k].max(self.time);
                 if from >= end {
@@ -750,7 +751,6 @@ impl Os {
                     Some(t) => self.restore(t),
                     None => {
                         if self.best(k).is_none() {
-                            self.core_time[k] = end;
                             continue;
                         }
                     }
@@ -771,16 +771,11 @@ impl Os {
                     }
                 }
                 self.save();
-                if self.current[k].is_none() {
-                    self.core_time[k] = end;
-                } else {
-                    self.core_time[k] = c.now();
-                }
-                if c.stop || c.now() > end {
-                    // Tranche abrégée (réveil ailleurs, échéance proche) : les cœurs suivants s'arrêtent là aussi.
-                    if c.stop && self.current[k].is_some() {
-                        end = end.min(c.now().max(self.time + 1));
-                    }
+                self.core_time[k] = c.now();
+                last = last.max(c.now());
+                // Tranche abrégée (réveil ailleurs, échéance proche) : les cœurs suivants s'arrêtent là aussi.
+                if c.stop && self.current[k].is_some() {
+                    end = end.min(c.now().max(self.time + 1));
                 }
                 let n = self.events.peek().map_or(u64::MAX, |e| e.0 .0);
                 end = end.min(n.max(self.time + 1));
@@ -788,7 +783,9 @@ impl Os {
                     break;
                 }
             }
-            self.time = end;
+            // Plus aucun travail : le temps reprend où le dernier cœur s'est arrêté.
+            let busy = (0..3).any(|k| self.current[k].is_some() || self.best(k).is_some());
+            self.time = if busy { end } else { end.min(last) };
         }
         Ok(())
     }
