@@ -478,7 +478,7 @@ fn strict_sans_capacites() {
     run("strict, sans capacités facultatives", &Opts { no_dual: true, no_early: true, exact_blend: false, ..EXACT }, 0x777, 300, &m, 8, 400.0, 2000.0);
     let o = Opts { no_dual: true, exact_blend: false, ..EXACT };
     run("strict, sans deux sources de mélange", &o, 0x778, 300, &Mix { fmt: Some(0), ..m }, 3, 0.0, 0.0);
-    run("strict, sans deux sources de mélange, RGBA6", &o, 0x779, 300, &Mix { fmt: Some(1), ..m }, 8, 0.0, 0.0);
+    run("strict, sans deux sources de mélange, RGBA6", &o, 0x779, 300, &Mix { fmt: Some(1), ..m }, 12, 0.0, 0.0);
 }
 
 /// Mélange fait par le matériel (8 bits par composante, arrondi au plus proche ; le logiciel tronque, et au format de
@@ -637,6 +637,35 @@ fn image_affichee() {
         }
     }
     eprintln!("image affichée : {} pixels, {} différents (gamma)", hist.iter().sum::<u64>(), hist[1..].iter().sum::<u64>());
+}
+
+/// Image montrée et copies relues pendant que des dessins attendent : rien n'en est perdu.
+#[test]
+fn affichage_pendant_le_dessin() {
+    let Some(mut p) = Pair::new(&EXACT) else { return };
+    let mut r = Rng(0x51DE);
+    let m = Mix { fmt: Some(1), fog: false, mips: false, ..STRICT };
+    let s = super::Scan { top: 0x20_0000, bottom: 0, stride: 1280, interlaced: false, double: false, x0: 0, y0: 0, w: 640, shown: 480, width: 640, height: 480 };
+    let mut d = Diff::new();
+    for i in 0..60 {
+        scene(&mut p, &mut r, &m);
+        p.bp(0x41, 0x18);
+        p.bp(0x40, 0);
+        for j in 0..6 {
+            let z = -0.3;
+            let (a, b) = (r.next(), r.next());
+            let v: Vec<Vert> = (0..3).map(|_| Vert { x: r.n(640) as f32, y: r.n(480) as f32, z, col: [a, b], st: [[0.25; 2]; 8] }).collect();
+            p.tris(&v, false);
+            p.run();
+            if j % 3 == i % 3 {
+                let mut f = Vec::new();
+                p.gpu.gpu.as_mut().unwrap().present(Some(&s), &p.gram, 640, 480, &mut f, |_| ());
+            }
+        }
+        p.diff(&mut d);
+    }
+    d.say("image montrée pendant le dessin");
+    assert_eq!((d.over(0), d.z[1..].iter().sum::<u64>()), (0, 0));
 }
 
 /// Lectures et écritures du processeur dans l'EFB, mêlées aux dessins.

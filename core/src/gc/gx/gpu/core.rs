@@ -181,6 +181,8 @@ pub struct Core {
     cur: Option<(Arc<GState>, Option<Ready>)>,
     last_z: [Scr; 3],
     enc: Option<wgpu::CommandEncoder>,
+    /// Sommets, indices et constantes déjà envoyés.
+    sent: (usize, usize, usize),
     util: Util,
     bbox: Option<wgpu::Buffer>,
     /// Boîte englobante : suivie par le processeur graphique, ou rectangle des triangles.
@@ -389,6 +391,7 @@ impl Core {
             cur: None,
             last_z: [zero; 3],
             enc: None,
+            sent: (0, 0, 0),
             util,
             bbox,
             track,
@@ -900,18 +903,26 @@ impl Core {
         self.end_pass(false);
         self.send();
     }
+    /// Envoie les passes enregistrées. Des dessins peuvent attendre encore la leur (image montrée pendant que le jeu
+    /// dessine la suivante) : leurs données restent alors en place, déjà envoyées.
     fn send(&mut self) {
         let Some(enc) = self.enc.take() else { return };
         let q = &self.g.queue;
-        if !self.v.is_empty() {
-            q.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&self.v));
+        let (v, i, u) = self.sent;
+        if self.v.len() > v {
+            q.write_buffer(&self.vbuf, v as u64 * 4, bytemuck::cast_slice(&self.v[v..]));
         }
-        if !self.i.is_empty() {
-            q.write_buffer(&self.ibuf, 0, bytemuck::cast_slice(&self.i));
+        if self.i.len() > i {
+            q.write_buffer(&self.ibuf, i as u64 * 4, bytemuck::cast_slice(&self.i[i..]));
         }
-        q.write_buffer(&self.ubuf, 0, &self.ub);
+        q.write_buffer(&self.ubuf, u as u64, &self.ub[u..]);
         q.submit([enc.finish()]);
         self.t.submits += 1;
+        if !self.runs.is_empty() {
+            self.sent = (self.v.len(), self.i.len(), self.ub.len());
+            return;
+        }
+        self.sent = (0, 0, 0);
         self.v.clear();
         self.i.clear();
         self.ub.truncate(2 * ALIGN);
