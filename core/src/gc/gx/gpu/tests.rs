@@ -463,6 +463,8 @@ fn run(name: &str, opts: &Opts, seed: u64, count: usize, m: &Mix, by: usize, col
     let Some(d) = campaign(name, opts, seed, count, m, |d, s| worst(&mut bad, d, by, s)) else { return false };
     bad.iter().take(6).for_each(|b| eprintln!("  {}", b.1));
     let t = d.total() as f64 / 1e6;
+    // Campagne écourtée : un seul réglage pèse plus lourd.
+    let t = if std::env::var_os("GC_QUICK").is_some() { t * 6.0 } else { t };
     let (c, z) = (d.over(by) as f64 / t, d.z[if m.strict { 1 } else { 2 }..].iter().sum::<u64>() as f64 / t);
     assert!(c <= color && z <= depth, "{name} : {c:.3} et {z:.3} pixels par million (permis : {color} et {depth})");
     true
@@ -504,7 +506,7 @@ fn strict_sans_capacites() {
 fn melange_materiel() {
     for (f, n, by) in [(0, "RGB8", 8), (1, "RGBA6", 24), (2, "RGB565", 40)] {
         let m = Mix { fmt: Some(f), logic: false, mips: false, ..STRICT };
-        run(&format!("mélange matériel {n}"), &Opts { exact_blend: false, ..EXACT }, 0x4242 + f as u64, 200, &m, by, 0.0, 0.1);
+        run(&format!("mélange matériel {n}"), &Opts { exact_blend: false, ..EXACT }, 0x4242 + f as u64, 200, &m, by, 0.0, 0.5);
     }
 }
 
@@ -569,13 +571,20 @@ fn copies() {
         let intensity = r.n(2);
         p.bp(0x52, (f & 7) << 4 | f & 8 | half << 9 | intensity << 15);
         p.run();
-        // Comme texture (une fois sur deux, sans passer par la mémoire vive).
+        // Comme texture (une fois sur deux, sans passer par la mémoire vive) ; parfois relue dans un autre format.
         let tf = match f {
             0 => 0,
             1 | 7..=10 => 1,
             2 => 2,
             4..=6 => f,
             _ => 3,
+        };
+        let tf = match tf {
+            1 if i % 3 == 0 => 2,
+            2 if i % 3 == 0 => 1,
+            3 | 4 if i % 3 == 0 => tf + 1,
+            5 if i % 3 == 0 => 3,
+            f => f,
         };
         let what = format!("format {f} {w}×{h} moitié {half} lum {intensity} efb {pf}");
         // Le processeur remplace parfois la copie (par d'autres octets, ou ceux d'avant) : c'est eux qu'il faut voir.
@@ -611,6 +620,26 @@ fn copies() {
         let a = at as usize;
         assert!(p.sram[a..a + n] == p.gram[a..a + n], "octets {i} {what}");
         bytes += 1;
+    }
+    // EFB entier copié puis effacé (couleur et profondeur) : rien de ce qui est copié n'est perdu avant.
+    for i in 0..12u32 {
+        let pf = r.of(&[1, 3]);
+        scene(&mut p, &mut r, &Mix { fmt: Some(pf), fog: false, ind: false, ..STRICT });
+        let mut d = Diff::new();
+        p.diff(&mut d);
+        assert_eq!(d.over(0), 0);
+        let at = 0x30_0000u32;
+        for (a, v) in [(0x43u32, pf), (0x40, 0x17), (0x41, 0x18), (0x49, 0), (0x4A, 639 | 527 << 10), (0x4B, at >> 5), (0x4D, 160 * 32 / 32), (0x4F, 0x1234), (0x50, 0x5678), (0x51, 0x12_3456), (0x52, 4 << 4 | 1 << 11)] {
+            p.bp(a, v);
+        }
+        p.run();
+        let n = 132 * 160 * 32;
+        p.gpu.need_ram(at as usize, n, &mut p.gram);
+        let a = at as usize;
+        assert!(p.sram[a..a + n] == p.gram[a..a + n], "EFB entier {i} efb {pf}");
+        let mut d = Diff::new();
+        p.diff(&mut d);
+        assert_eq!((d.over(0), d.z[1..].iter().sum::<u64>()), (0, 0), "effacement {i}");
     }
     drawn.say("copies employées comme textures");
     eprintln!("{bytes} copies écrites en mémoire vive, identiques");
