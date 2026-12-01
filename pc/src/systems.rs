@@ -511,6 +511,37 @@ pub const ALL: &[System] = &[
         analog: true,
         disc: true,
     },
+    System {
+        id: "saturn",
+        name: "Saturn",
+        short: "Saturn",
+        extensions: &["chd", "cue", "m3u", "iso"],
+        buttons: &[
+            b("UP", "Haut", 1 << 0),
+            b("DOWN", "Bas", 1 << 1),
+            b("LEFT", "Gauche", 1 << 2),
+            b("RIGHT", "Droite", 1 << 3),
+            b("START", "Start", 1 << 4),
+            b("A", "A", 1 << 5),
+            b("B", "B", 1 << 6),
+            b("C", "C", 1 << 7),
+            b("X", "X", 1 << 8),
+            b("Y", "Y", 1 << 9),
+            b("Z", "Z", 1 << 10),
+            b("L", "L", 1 << 11),
+            b("R", "R", 1 << 12),
+        ],
+        keys: keys! {
+            PAD_X => "A", PAD_A => "B", PAD_B => "C", PAD_Y => "Y", PAD_LB => "X", PAD_RB => "Z", PAD_LT => "L", PAD_RT => "R",
+            PAD_START => "START",
+            K_Z => "A", K_X => "B", K_C => "C", K_A => "X", K_S => "Y", K_D => "Z", K_Q => "L", K_W => "R", K_ENTER => "START",
+        },
+        aspect: 4.0 / 3.0,
+        layers: false,
+        touch: false,
+        analog: false,
+        disc: true,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).

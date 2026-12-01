@@ -622,7 +622,58 @@ object Systems {
         analog = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC)
+    /** Saturn (bits de core/src/saturn) : A, B, C en bas, X, Y, Z en gâchettes du milieu. */
+    val SATURN = EmuSystem(
+        id = "saturn",
+        name = "Saturn",
+        shortName = "SAT",
+        extensions = listOf("chd", "cue", "m3u", "iso"),
+        buttons = listOf(
+            PadButton("UP", "↑", 1 shl 0),
+            PadButton("DOWN", "↓", 1 shl 1),
+            PadButton("LEFT", "←", 1 shl 2),
+            PadButton("RIGHT", "→", 1 shl 3),
+            PadButton("START", "START", 1 shl 4),
+            PadButton("A", "A", 1 shl 5),
+            PadButton("B", "B", 1 shl 6),
+            PadButton("C", "C", 1 shl 7),
+            PadButton("X", "X", 1 shl 8),
+            PadButton("Y", "Y", 1 shl 9),
+            PadButton("Z", "Z", 1 shl 10),
+            PadButton("L", "L", 1 shl 11),
+            PadButton("R", "R", 1 shl 12),
+        ),
+        pad = PadLayout(face = listOf("A", "B", "C"), center = listOf("START"), shoulders = listOf("L", "R", "X", "Z", "Y")),
+        // Par position : X, A, B de la manette pour A, B, C ; Y, L1, R1 pour Y, X, Z ; gâchettes pour L et R.
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_X to "A",
+            KeyEvent.KEYCODE_BUTTON_A to "B",
+            KeyEvent.KEYCODE_BUTTON_B to "C",
+            KeyEvent.KEYCODE_BUTTON_Y to "Y",
+            KeyEvent.KEYCODE_BUTTON_L1 to "X",
+            KeyEvent.KEYCODE_BUTTON_R1 to "Z",
+            KeyEvent.KEYCODE_BUTTON_L2 to "L",
+            KeyEvent.KEYCODE_BUTTON_R2 to "R",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_Z to "A",
+            KeyEvent.KEYCODE_X to "B",
+            KeyEvent.KEYCODE_C to "C",
+            KeyEvent.KEYCODE_A to "X",
+            KeyEvent.KEYCODE_S to "Y",
+            KeyEvent.KEYCODE_D to "Z",
+            KeyEvent.KEYCODE_Q to "L",
+            KeyEvent.KEYCODE_W to "R",
+            KeyEvent.KEYCODE_ENTER to "START",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

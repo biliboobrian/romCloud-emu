@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -71,6 +71,9 @@ pub fn set_bios_dir(dir: &Path) {
 
 /// Système d'un disque d'après son contenu (extensions partagées par plusieurs consoles : iso, bin…).
 pub fn detect(path: &Path) -> Option<&'static str> {
+    if crate::saturn::is_saturn(path) {
+        return Some("saturn");
+    }
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let mut at = |o: u64, n: usize| -> Option<Vec<u8>> {
@@ -150,6 +153,7 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
         "psp" => Ok(crate::psp::Psp::open_path(path, dir)?),
         "xbox" => crate::xbox::Xbox::open_path(path, dir),
         "dc" => crate::dc::Dc::open_path(path, dir),
+        "saturn" => crate::saturn::Saturn::open_path(path, dir),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }
