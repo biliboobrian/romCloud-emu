@@ -864,6 +864,10 @@ fn app_param_int(v: &mut Vita) -> u32 {
     v.mem.w32(p, 0);
     0
 }
+/// Réservé aux applications système.
+fn no_budget(_: &mut Vita) -> u32 {
+    0x8080_2002
+}
 /// Lancement d'un autre programme : fin de celui-ci.
 fn load_exec(v: &mut Vita) -> u32 {
     let p = v.mem.cstr(v.a(0));
@@ -1092,6 +1096,7 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceAppMgrReceiveSystemEvent", no_event),
     ("sceAppMgrAppParamGetString", app_param_string),
     ("sceAppMgrAppParamGetInt", app_param_int),
+    ("sceAppMgrGetBudgetInfo", no_budget),
     ("sceAppMgrLoadExec", load_exec),
     ("_sceAppMgrLoadExec", load_exec),
     ("sceAppMgrLaunchAppByUri", zero),

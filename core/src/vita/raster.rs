@@ -499,7 +499,7 @@ unsafe fn triangle(t: &Target, zp: *mut f32, sp: *mut u8, dw: i32, d: &Draw, f: 
                 x += 2;
                 continue;
             }
-            let mut z: [f32; 4] = std::array::from_fn(|l| (b[0][l] * verts[0].pos[2] + b[1][l] * verts[1].pos[2] + b[2][l] * verts[2].pos[2] + d.bias).clamp(0.0, 1.0));
+            let mut z: [f32; 4] = std::array::from_fn(|l| (verts[0].pos[2] + b[1][l] * (verts[1].pos[2] - verts[0].pos[2]) + b[2][l] * (verts[2].pos[2] - verts[0].pos[2]) + d.bias).clamp(0.0, 1.0));
             let idx = |l: usize| ((y + OY[l]) * dw + x + OX[l]) as usize;
             let test = |l: usize, z: f32, sp: *mut u8, zp: *mut f32| -> bool {
                 let i = idx(l);
