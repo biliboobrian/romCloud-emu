@@ -23,7 +23,12 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
     /** Doigt du stylet (écran tactile) : ne commande pas de bouton. Reçoit aussi chaque geste. */
     var pen: ((MotionEvent) -> Int)? = null
 
-    private class Zone(val id: String, val label: String, val bit: Int, val rect: RectF, val round: Boolean)
+    private class Zone(val id: String, val label: String, val bit: Int, val rect: RectF, val round: Boolean, val ink: Ink)
+
+    /** Couleurs de la manette de la console. */
+    private val theme = PadThemes.of(system)
+
+    private fun ink(id: String, group: Ink) = theme.buttons[id] ?: group
 
     private val zones = mutableListOf<Zone>()
     private var dpadCenter = 0f to 0f
@@ -37,15 +42,18 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
             invalidate()
         }
 
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(70, 255, 255, 255) }
-    private val pressed = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 255, 255, 255) }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val symbol = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 3f
-        color = Color.argb(140, 255, 255, 255)
+        color = Color.argb(150, 255, 255, 255)
     }
     private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 255, 255, 255)
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
@@ -62,7 +70,9 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
         // Zone de la manette : sous l'image en portrait, tout l'écran en paysage.
         val top = if (portrait) gameBottom else 0f
         val areaH = h - top
-        val unit = min(w.toFloat(), if (portrait) areaH * 1.3f else h.toFloat()) / 9f
+        // En paysage, boutons un peu réduits si cela évite de recouvrir l'image.
+        val side = (w - h * system.aspect) / 2
+        val unit = if (portrait) min(w.toFloat(), areaH * 1.3f) / 9f else min(h / 9f, side / if (system.pad.face.size == 3) 4.9f else 4.2f).coerceAtLeast(h / if (system.pad.face.size == 3) 11f else 10f)
         text.textSize = unit * 0.42f
         // Croix.
         if (system.pad.dpad) {
@@ -83,7 +93,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
         }
         face.forEachIndexed { i, id ->
             val (x, y) = spots[i]
-            zones += Zone(id, label(id), bit(id), RectF(x - r, y - r, x + r, y + r), true)
+            zones += Zone(id, label(id), bit(id), RectF(x - r, y - r, x + r, y + r), true, ink(id, theme.face))
         }
         // Boutons du milieu, en bas au centre.
         val cw = unit * 1.5f
@@ -91,7 +101,7 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
         val cy = top + areaH - unit * (if (portrait) 0.9f else 0.7f)
         system.pad.center.forEachIndexed { i, id ->
             val cx = w / 2f + (i - (system.pad.center.size - 1) / 2f) * (cw + unit * 0.4f)
-            zones += Zone(id, label(id), bit(id), RectF(cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2), false)
+            zones += Zone(id, label(id), bit(id), RectF(cx - cw / 2, cy - ch / 2, cx + cw / 2, cy + ch / 2), false, ink(id, theme.center))
         }
         // Gâchettes, en haut de la zone de la manette.
         val sw = unit * 2.2f
@@ -100,25 +110,50 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
             val left = i % 2 == 0
             val x = if (left) unit * 0.4f else w - unit * 0.4f - sw
             val y = top + unit * 0.3f + (i / 2) * (sh + unit * 0.2f)
-            zones += Zone(id, label(id), bit(id), RectF(x, y, x + sw, y + sh), false)
+            zones += Zone(id, label(id), bit(id), RectF(x, y, x + sw, y + sh), false, ink(id, theme.shoulder))
         }
+    }
+
+    /** L'image du jeu passe-t-elle sous ce rectangle (paysage) ? */
+    private fun overGame(r: RectF): Boolean {
+        val side = (width - height * system.aspect) / 2
+        return width > height && r.right > side && r.left < width - side
+    }
+
+    /** Fond d'un bouton : opaque à côté de l'image, translucide dessus ; enfoncé : éclairci. */
+    private fun paint(color: Int, down: Boolean, over: Boolean): Paint {
+        val lift = { v: Int -> if (down) v + (255 - v) * 45 / 100 else v }
+        val alpha = if (over) (if (down) 230 else 150) else (if (down) 255 else 235)
+        fill.color = Color.argb(alpha, lift(Color.red(color)), lift(Color.green(color)), lift(Color.blue(color)))
+        return fill
     }
 
     override fun onDraw(canvas: Canvas) {
         if (system.pad.dpad) {
             val (cx, cy) = dpadCenter
             val arm = dpadRadius * 0.36f
+            // Croix d'un seul tenant : deux barres arrondies, puis la direction enfoncée.
+            val cross = android.graphics.Path().apply {
+                addRoundRect(cx - dpadRadius, cy - arm, cx + dpadRadius, cy + arm, arm * 0.4f, arm * 0.4f, android.graphics.Path.Direction.CW)
+                val v = android.graphics.Path()
+                v.addRoundRect(cx - arm, cy - dpadRadius, cx + arm, cy + dpadRadius, arm * 0.4f, arm * 0.4f, android.graphics.Path.Direction.CW)
+                op(v, android.graphics.Path.Op.UNION)
+            }
+            val over = overGame(RectF(cx - dpadRadius, cy - dpadRadius, cx + dpadRadius, cy + dpadRadius))
+            canvas.drawPath(cross, paint(theme.dpad, false, over))
+            canvas.drawPath(cross, stroke)
             for ((dir, dx, dy) in listOf(Triple("UP", 0, -1), Triple("DOWN", 0, 1), Triple("LEFT", -1, 0), Triple("RIGHT", 1, 0))) {
                 val ex = cx + dx * dpadRadius
                 val ey = cy + dy * dpadRadius
                 val rect = RectF(min(cx, ex) - if (dx == 0) arm else 0f, min(cy, ey) - if (dy == 0) arm else 0f,
                     maxOf(cx, ex) + if (dx == 0) arm else 0f, maxOf(cy, ey) + if (dy == 0) arm else 0f)
-                canvas.drawRoundRect(rect, arm * 0.4f, arm * 0.4f, if (mask and bit(dir) != 0) pressed else fill)
-                canvas.drawRoundRect(rect, arm * 0.4f, arm * 0.4f, stroke)
+                val b = bit(dir)
+                if (b != 0 && mask and b == b) canvas.drawRoundRect(rect, arm * 0.4f, arm * 0.4f, paint(theme.dpad, true, over))
             }
         }
         for (z in zones) {
-            val p = if (mask and z.bit != 0) pressed else fill
+            val p = paint(z.ink.fill, mask and z.bit != 0, overGame(z.rect))
+            text.color = z.ink.text
             if (z.round) {
                 canvas.drawOval(z.rect, p)
                 canvas.drawOval(z.rect, stroke)
@@ -127,11 +162,36 @@ class VirtualPad(context: Context, private val system: EmuSystem, private val on
                 canvas.drawRoundRect(z.rect, rr, rr, p)
                 canvas.drawRoundRect(z.rect, rr, rr, stroke)
             }
+            if (z.round && drawSymbol(canvas, z)) continue
             val size = text.textSize
             if (!z.round) text.textSize = size * 0.75f
             canvas.drawText(z.label, z.rect.centerX(), z.rect.centerY() + text.textSize * 0.35f, text)
             text.textSize = size
         }
+    }
+
+    /** Symboles de Sony, tracés (faux : bouton à inscription). */
+    private fun drawSymbol(canvas: Canvas, z: Zone): Boolean {
+        val (cx, cy) = z.rect.centerX() to z.rect.centerY()
+        val r = z.rect.width() * 0.25f
+        symbol.color = z.ink.text
+        symbol.strokeWidth = z.rect.width() * 0.055f
+        when (z.id) {
+            "CIRCLE" -> canvas.drawCircle(cx, cy, r, symbol)
+            "SQUARE" -> canvas.drawRect(cx - r * 0.85f, cy - r * 0.85f, cx + r * 0.85f, cy + r * 0.85f, symbol)
+            "CROSS" -> {
+                canvas.drawLine(cx - r * 0.85f, cy - r * 0.85f, cx + r * 0.85f, cy + r * 0.85f, symbol)
+                canvas.drawLine(cx - r * 0.85f, cy + r * 0.85f, cx + r * 0.85f, cy - r * 0.85f, symbol)
+            }
+            "TRIANGLE" -> canvas.drawPath(android.graphics.Path().apply {
+                moveTo(cx, cy - r * 1.1f)
+                lineTo(cx + r, cy + r * 0.65f)
+                lineTo(cx - r, cy + r * 0.65f)
+                close()
+            }, symbol)
+            else -> return false
+        }
+        return true
     }
 
     /** Boutons sous le point (x, y). */
