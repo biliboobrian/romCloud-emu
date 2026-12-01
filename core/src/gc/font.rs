@@ -87,14 +87,14 @@ fn font() -> Vec<u8> {
         for (x, col) in g.iter().enumerate() {
             for y in 0..7 {
                 if col >> y & 1 != 0 {
-                    for a in 0..9 {
-                        px(cx + 1 + 3 * x + a % 3, cy + 1 + 3 * y + a / 3);
+                    for a in 0..6 {
+                        px(cx + 1 + 2 * x + a % 2, cy + 1 + 3 * y + a / 2);
                     }
                 }
             }
         }
     }
-    o[widths..widths + n].fill(18);
+    o[widths..widths + n].fill(13);
     o
 }
 
