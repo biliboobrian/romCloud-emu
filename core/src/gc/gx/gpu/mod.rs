@@ -97,7 +97,7 @@ enum Cmd {
     ReadImage(u64, Sender<(u32, u32, Vec<u32>)>),
     ResetBounds,
     Bounds(Sender<[u16; 4]>),
-    Kick,
+
     Frame,
     Save,
     Wait(Sender<usize>),
@@ -728,7 +728,7 @@ impl Worker {
                 Cmd::ReadImage(id, tx) => drop(tx.send(self.core.read_image(id))),
                 Cmd::ResetBounds => self.core.reset_bounds(),
                 Cmd::Bounds(tx) => drop(tx.send(self.core.bounds())),
-                Cmd::Kick => self.core.submit(),
+
                 Cmd::Frame => {
                     *self.done.0.lock().unwrap() += 1;
                     self.done.1.notify_all();

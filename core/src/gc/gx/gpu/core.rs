@@ -175,7 +175,7 @@ pub struct Core {
     dummy: wgpu::TextureView,
     snap: Option<(wgpu::Texture, wgpu::TextureView)>,
     tex: HashMap<u64, (wgpu::TextureView, u64)>,
-    pub images: HashMap<u64, Image>,
+    images: HashMap<u64, Image>,
     serial: u64,
     frame: u64,
     cur: Option<(Arc<GState>, Option<Ready>)>,
@@ -1314,7 +1314,7 @@ impl Emit<'_> {
     }
     fn emit(&self, out: &mut Vec<u32>, v: &OutVertex, s: &Scr, z: Option<f32>) -> u32 {
         let i = out.len() / self.stride;
-        let (x, y) = if self.k == 1 { (s.p[0] as f32 / 16.0, s.p[1] as f32 / 16.0) } else { (s.x, s.y) };
+        let (x, y) = (s.x, s.y);
         let z = z.unwrap_or(s.z).clamp(0.0, 16777215.0) / 16777216.0;
         out.extend_from_slice(&[x.to_bits(), y.to_bits(), z.to_bits()]);
         for c in 0..nchan(&self.st.key) {

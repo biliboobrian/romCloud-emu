@@ -214,7 +214,7 @@ fn finish(s: &mut String, k: &Key) {
     }
     if blend {
         // Le mélange se fait dans les 8 bits de l'image ; seule une source sans mélange est arrondie au format.
-        if fmt != 1 {
+        if fmt != 1 && w & O_WA != 0 {
             s.push_str("    p.a = 255;\n");
         } else if w & O_CONSTA != 0 {
             s.push_str("    p.a = (p.a & 252) | (p.a >> 6u);\n");
