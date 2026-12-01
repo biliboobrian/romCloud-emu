@@ -190,7 +190,18 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
         os.ret(0)
     }),
     ("nsysnet", "getsockname", FAILS),
-    ("nsysnet", "getpeername", FAILS),
+    ("nsysnet", "getpeername", |os| {
+        let (h, a) = (os.a(0), os.a(1));
+        let r = match os.net.sockets.get(&h) {
+            Some(s) if s.peer != 0 => OK,
+            _ => os.net.fail(17),
+        };
+        if r == OK && a != 0 {
+            os.mem.w32(a, 2 << 16);
+            os.mem.w32(a + 4, 0x7F00_0001);
+        }
+        os.ret(r)
+    }),
     ("nsysnet", "getaddrinfo", |os| os.ret(0xFE)),
     ("nsysnet", "freeaddrinfo", |_| {}),
 ];
