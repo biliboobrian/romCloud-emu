@@ -39,11 +39,15 @@ pub struct Vertex {
 pub struct Tri {
     pub poly: u32,
     pub v: [u32; 3],
+    /// Quatrième sommet (u32::MAX : triangle).
+    pub fourth: u32,
+    /// Rang dans l'ordre de la console (place en mémoire), croissant dans la liste de chaque tuile.
+    pub key: u32,
     /// Arêtes : a·x + b·y + c >= 0 à l'intérieur (coordonnées en seizièmes de pixel).
     edges: [(i64, i64, i64); 4],
     n_edges: u8,
     /// Profondeur : w0 + dx·x + dy·y.
-    w: [f32; 3],
+    pub w: [f32; 3],
     x0: i32,
     x1: i32,
     y0: i32,
@@ -185,13 +189,13 @@ pub fn setup(poly: u32, v: [u32; 3], verts: &[Vertex], fourth: Option<u32>, cull
     for &(x, y) in &pts {
         (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
     }
-    Some(Tri { poly, v, edges, n_edges: n as u8, w, x0: (x0 >> 4) as i32, x1: (x1 >> 4) as i32, y0: (y0 >> 4) as i32, y1: (y1 >> 4) as i32 })
+    Some(Tri { poly, v, fourth: fourth.unwrap_or(u32::MAX), key: 0, edges, n_edges: n as u8, w, x0: (x0 >> 4) as i32, x1: (x1 >> 4) as i32, y0: (y0 >> 4) as i32, y1: (y1 >> 4) as i32 })
 }
 
 impl Tri {
     /// Triangle qui ne couvre rien.
     pub fn empty(poly: u32) -> Tri {
-        Tri { poly, v: [0; 3], edges: [(0, 0, 0); 4], n_edges: 0, w: [0.0; 3], x0: 2, x1: -1 << 20, y0: 2, y1: -1 << 20 }
+        Tri { poly, v: [0; 3], fourth: u32::MAX, key: 0, edges: [(0, 0, 0); 4], n_edges: 0, w: [0.0; 3], x0: 2, x1: -1 << 20, y0: 2, y1: -1 << 20 }
     }
     /// Boîte englobante en pixels.
     pub fn bounds(&self) -> (i32, i32, i32, i32) {
@@ -639,7 +643,8 @@ impl Ctx<'_> {
             let inside = poly.shadow && self.w.stencil[i] & 2 != 0;
             let z = self.w.depth[i];
             let tsp = poly.tsp[(inside && poly.two) as usize];
-            let w = if k == self.s.background {
+            // Profondeur du plan quand le tampon ne l'a pas reçue (fond, objets qui ne l'écrivent pas).
+            let w = if k == self.s.background || poly.isp >> 26 & 1 != 0 {
                 let t = &self.s.tris[k as usize];
                 t.w[0] + t.w[1] * (self.tx as f32 + (i % TILE) as f32 + self.s.half) + t.w[2] * (self.ty as f32 + (i / TILE) as f32 + self.s.half)
             } else {

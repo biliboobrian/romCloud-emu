@@ -1,0 +1,764 @@
+//! D'une scène (listes par tuile) à des dessins pour le processeur graphique : ordre commun à toutes les
+//! tuiles, sommets, regroupement par état, choix du chemin de chaque passage.
+//!
+//! Chemins d'un passage :
+//! - court : opaques et perforés par le rasteriseur et son tampon de profondeur, transparents (et perforés
+//!   mélangés) en listes par pixel dans la même passe ;
+//! - court à volumes : profondeur d'abord, volumes dans le stencil, couleur ensuite à profondeur égale ;
+//! - long : tout en listes par pixel, rejouées par `resolve.wgsl` comme par le dessinateur logiciel (opaques
+//!   mélangés ou vers la seconde image, modes de profondeur rares avec des volumes, pas de stencil).
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::super::render::{List, Poly, Scene, Vertex};
+use super::super::tex::Tex;
+
+/// Mots d'un sommet.
+pub const VW: usize = 15;
+
+pub const F_TEX0: u32 = 1;
+pub const F_TEX1: u32 = 2;
+pub const F_OFF: u32 = 4;
+pub const F_BUMP0: u32 = 8;
+pub const F_BUMP1: u32 = 16;
+pub const F_TWO: u32 = 32;
+pub const F_PAIR: u32 = 64;
+pub const F_PT: u32 = 128;
+pub const F_ZERO: u32 = 256;
+pub const F_SHADOW: u32 = 512;
+
+/// Programmes du rasteriseur.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Pipe {
+    /// Opaques : mode de profondeur, écriture de la profondeur.
+    Opaque(u8, bool),
+    Background,
+    Punch(bool),
+    /// Listes par pixel : profondeur déjà dessinée respectée ou non ; fond.
+    List(bool),
+    ListBackground,
+    /// Triangles et fins de volumes en listes.
+    MarkAll,
+    /// Profondeur seule : mode (4 ou 6 ; 7 pour le fond).
+    Depth(u8),
+    PunchDepth,
+    /// Volumes dans le stencil : parité, fin (inclusion, exclusion), remise à zéro.
+    VolXor,
+    VolClose(u8),
+    VolClear,
+    /// Couleur à profondeur égale : « plus grand » ou « plus grand ou égal », et 0 insensible aux volumes,
+    /// 1 dehors, 2 dedans.
+    Equal(u8, u8),
+    EqualBackground(u8),
+    EqualPunch(u8),
+    /// Passage suivant : couleur et profondeur reprises.
+    Back,
+}
+
+impl Pipe {
+    pub fn all(stencil: bool) -> Vec<Pipe> {
+        let mut v = Vec::new();
+        for m in 1..=7 {
+            v.extend([Pipe::Opaque(m, true), Pipe::Opaque(m, false)]);
+        }
+        v.extend([Pipe::Background, Pipe::Punch(true), Pipe::Punch(false), Pipe::List(true), Pipe::List(false), Pipe::ListBackground, Pipe::MarkAll, Pipe::Back]);
+        if stencil {
+            v.extend([Pipe::Depth(4), Pipe::Depth(6), Pipe::Depth(7), Pipe::PunchDepth, Pipe::VolXor, Pipe::VolClose(1), Pipe::VolClose(2), Pipe::VolClear]);
+            for k in 0..3 {
+                v.extend([Pipe::Equal(4, k), Pipe::Equal(6, k), Pipe::EqualBackground(k), Pipe::EqualPunch(k)]);
+            }
+        }
+        v
+    }
+    /// Lit-il les textures ?
+    pub fn textured(self) -> bool {
+        !matches!(self, Pipe::MarkAll | Pipe::Depth(_) | Pipe::VolXor | Pipe::VolClose(_) | Pipe::VolClear | Pipe::Back)
+    }
+    /// Fait-il partie des listes par pixel (dessiné à chaque bande) ?
+    pub fn list(self) -> bool {
+        matches!(self, Pipe::List(_) | Pipe::ListBackground | Pipe::MarkAll)
+    }
+    /// Valeur de référence du stencil.
+    pub fn stencil_ref(self) -> u32 {
+        match self {
+            Pipe::VolClose(1) => 2,
+            Pipe::VolClose(_) => 3,
+            Pipe::Equal(4, 0) => 0,
+            Pipe::Equal(4, k) => (k as u32 - 1) * 2,
+            Pipe::Equal(_, k) | Pipe::EqualBackground(k) | Pipe::EqualPunch(k) => 0x80 | (k == 2) as u32 * 2,
+            _ => 0,
+        }
+    }
+}
+
+const NONE: u32 = u32::MAX;
+
+/// Rectangle de tuiles : x0, y0, x1, y1 (bornes comprises).
+pub type Tiles = [u8; 4];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Bind {
+    pub tex: [u32; 2],
+    pub samp: [u8; 2],
+}
+pub const NO_BIND: Bind = Bind { tex: [NONE; 2], samp: [0; 2] };
+
+#[derive(Clone, Debug)]
+pub struct Draw {
+    pub pipe: Pipe,
+    pub bind: Bind,
+    pub first: u32,
+    pub count: u32,
+    /// Tuiles où dessiner ; None : toute l'image.
+    pub clip: Option<Tiles>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Band {
+    /// En pixels de la console.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+#[derive(Default)]
+pub struct PassOut {
+    pub draws: Vec<Draw>,
+    pub bands: Vec<Band>,
+    pub lists: bool,
+    /// Passage entier en listes (chemin long).
+    pub slow: bool,
+    pub vols: bool,
+    /// Éléments de listes au plus, dans la bande la plus chargée.
+    pub nodes: u64,
+    /// Tuiles : bit 0 « transparents déjà triés ».
+    pub tiles: Vec<u32>,
+}
+
+#[derive(Default)]
+pub struct Prep {
+    pub verts: Vec<u32>,
+    /// Deux mots par primitive (dehors, dedans) : mélange, mode de profondeur, phase.
+    pub info: Vec<u32>,
+    pub texs: Vec<Arc<Tex>>,
+    pub passes: Vec<PassOut>,
+    pub zscale: f32,
+    pub bg: [[f32; 4]; 17],
+    tex_ids: HashMap<usize, u32>,
+    mark: Vec<(u32, u32)>,
+    stamp: u32,
+    /// Sommets déjà écrits d'un triangle pour les drapeaux donnés.
+    cost: Vec<u64>,
+}
+
+struct Slot {
+    tri: u32,
+    key: u32,
+    n: u32,
+    b: Tiles,
+}
+
+/// Réglages du dessin.
+#[derive(Clone, Copy)]
+pub struct Opts {
+    pub k: u32,
+    pub stencil: bool,
+    /// Éléments de listes que le tampon peut contenir.
+    pub cap: u64,
+    /// Essais : chemin long partout.
+    pub force_slow: bool,
+    pub w: u32,
+    pub h: u32,
+}
+
+fn samp(tsp: u32) -> u8 {
+    ((tsp >> 13 & 3 != 0) as u32 | (tsp >> 15 & 15) << 1) as u8
+}
+
+fn fix(v: f32) -> f32 {
+    ((v.clamp(-32768.0, 32767.0) as f64 * 16.0).round_ties_even() / 16.0) as f32
+}
+
+/// Mélange du seul texel « source × 1, image × 0 », première image pour les deux.
+fn simple(tsp: u32) -> bool {
+    tsp >> 24 == 0x20
+}
+fn no_second(tsp: u32) -> bool {
+    tsp >> 24 & 3 == 0
+}
+fn tsps(p: &Poly) -> &[u32] {
+    &p.tsp[..1 + p.two as usize]
+}
+
+impl Prep {
+    /// Prépare la scène.
+    pub fn run(&mut self, s: &Scene, o: &Opts) {
+        self.verts.clear();
+        self.info.clear();
+        self.texs.clear();
+        self.tex_ids.clear();
+        self.passes.clear();
+        let max = s.verts.iter().map(|v| v.z).filter(|z| z.is_finite()).fold(s.background_d.max(1.0e-30), f32::max);
+        // Puissance de deux : la mise à l'échelle est exacte. Le plus grand reste sous 1.
+        self.zscale = (2.0f32).powi(-((max.to_bits() >> 23) as i32 - 126).min(126));
+        self.background_planes(s);
+        if self.mark.len() < s.tris.len() {
+            self.mark.resize(s.tris.len(), (0, 0));
+        }
+        let n = s.tiles.iter().map(|t| t.passes.len()).max().unwrap_or(0);
+        for p in 0..n {
+            let out = self.pass(s, o, p);
+            self.passes.push(out);
+        }
+    }
+
+    fn background_planes(&mut self, s: &Scene) {
+        let t = &s.tris[s.background as usize];
+        let poly = &s.polys[t.poly as usize];
+        let p: [&Vertex; 3] = std::array::from_fn(|i| &s.verts[t.v[i] as usize]);
+        let (ax, ay, bx, by) = ((p[1].x - p[0].x) as f64, (p[1].y - p[0].y) as f64, (p[2].x - p[0].x) as f64, (p[2].y - p[0].y) as f64);
+        let inv = 1.0 / (ax * by - ay * bx);
+        let shift = 0.5 - s.half as f64;
+        let plane = |f: &dyn Fn(usize) -> f64| -> [f32; 3] {
+            let a: [f64; 3] = std::array::from_fn(f);
+            let dx = ((a[1] - a[0]) * by - (a[2] - a[0]) * ay) * inv;
+            let dy = ((a[2] - a[0]) * ax - (a[1] - a[0]) * bx) * inv;
+            [(a[0] - dx * (p[0].x as f64 + shift) - dy * (p[0].y as f64 + shift)) as f32, dx as f32, dy as f32]
+        };
+        let flat = poly.isp >> 23 & 1 == 0;
+        self.bg = [[0.0; 4]; 17];
+        let w = plane(&|i| p[i].z as f64);
+        self.bg[0][..3].copy_from_slice(&w);
+        for k in 0..2 {
+            let b = 1 + 8 * k;
+            for j in 0..2 {
+                let v = plane(&|i| p[i].uv[k][j] as f64 * p[i].z as f64);
+                self.bg[b + j][..3].copy_from_slice(&v);
+            }
+            for c in 0..4 {
+                // Rouge, vert, bleu, alpha.
+                let sh = [16, 8, 0, 24][c];
+                let of = |v: &Vertex, o: bool| ((if o { v.off[k] } else { v.col[k] }) >> sh & 255) as f64;
+                for (o, at) in [(false, 2), (true, 5)] {
+                    let v = plane(&|i| of(if flat { p[2] } else { p[i] }, o) * p[i].z as f64);
+                    (0..3).for_each(|q| self.bg[b + at + q][c] = v[q]);
+                }
+            }
+        }
+    }
+
+    fn tex(&mut self, t: &Option<Arc<Tex>>) -> u32 {
+        let Some(t) = t else { return NONE };
+        let texs = &mut self.texs;
+        *self.tex_ids.entry(Arc::as_ptr(t) as usize).or_insert_with(|| {
+            texs.push(t.clone());
+            texs.len() as u32 - 1
+        })
+    }
+    fn bind(&mut self, p: &Poly) -> Bind {
+        let tex = [self.tex(&p.tex[0]), self.tex(&p.tex[1])];
+        Bind { tex, samp: [if tex[0] == NONE { 0 } else { samp(p.tsp[0]) }, if tex[1] == NONE { 0 } else { samp(p.tsp[1]) }] }
+    }
+
+    /// Triangles d'une liste (toutes tuiles), dans un ordre qui respecte celui de chacune, avec les tuiles où
+    /// les dessiner quand ce n'est pas partout où ils vont.
+    fn order(&mut self, s: &Scene, o: &Opts, pass: usize, list: usize) -> Vec<(u32, Option<Tiles>)> {
+        self.stamp += 1;
+        let mut slots: Vec<Slot> = Vec::new();
+        let mut mono = true;
+        let mut sorted = true;
+        let mut last = 0;
+        for t in &s.tiles {
+            let Some(p) = t.passes.get(pass) else { continue };
+            let List { start, end } = p.lists[list];
+            let mut prev = None;
+            for &r in &s.refs[start as usize..end as usize] {
+                let key = s.tris[r as usize].key;
+                mono &= prev.is_none_or(|p| key > p);
+                prev = Some(key);
+                let (x, y) = (t.x as u8, t.y as u8);
+                let m = &mut self.mark[r as usize];
+                if m.0 != self.stamp {
+                    *m = (self.stamp, slots.len() as u32);
+                    sorted &= slots.is_empty() || key >= last;
+                    last = key;
+                    slots.push(Slot { tri: r, key, n: 1, b: [x, y, x, y] });
+                } else {
+                    let l = &mut slots[m.1 as usize];
+                    l.n += 1;
+                    l.b = [l.b[0].min(x), l.b[1].min(y), l.b[2].max(x), l.b[3].max(y)];
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(slots.len());
+        if !mono {
+            // Ordres incompatibles : tuile par tuile.
+            for t in &s.tiles {
+                let Some(p) = t.passes.get(pass) else { continue };
+                let List { start, end } = p.lists[list];
+                let b = [t.x as u8, t.y as u8, t.x as u8, t.y as u8];
+                out.extend(s.refs[start as usize..end as usize].iter().map(|&r| (r, Some(b))));
+            }
+            return out;
+        }
+        if !sorted {
+            slots.sort_by_key(|s| s.key);
+        }
+        let (tw, th) = ((o.w / 32) as i32, (o.h / 32) as i32);
+        for l in &slots {
+            let t = &s.tris[l.tri as usize];
+            let (x0, x1, y0, y1) = t.bounds();
+            let b = l.b.map(|v| v as i32);
+            let listed = ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as u32 == l.n;
+            let full = listed && b[0] <= (x0 >> 5).max(0) && b[1] <= (y0 >> 5).max(0) && b[2] >= (x1 >> 5).min(tw - 1) && b[3] >= (y1 >> 5).min(th - 1);
+            if full {
+                out.push((l.tri, None));
+            } else if listed {
+                out.push((l.tri, Some(l.b)));
+            } else {
+                // Tuiles éparses : une par une.
+                for t in &s.tiles {
+                    let Some(p) = t.passes.get(pass) else { continue };
+                    let List { start, end } = p.lists[list];
+                    if s.refs[start as usize..end as usize].contains(&l.tri) {
+                        out.push((l.tri, Some([t.x as u8, t.y as u8, t.x as u8, t.y as u8])));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Sommets d'un triangle (ou quadrilatère) ; rend (premier, nombre), ou None s'il ne se dessine pas.
+    fn emit(&mut self, s: &Scene, tri: u32, flags: u32, info: u32) -> Option<(u32, u32)> {
+        let t = &s.tris[tri as usize];
+        let poly = &s.polys[t.poly as usize];
+        let p: [&Vertex; 3] = std::array::from_fn(|i| &s.verts[t.v[i] as usize]);
+        if p.iter().any(|v| !v.z.is_finite()) || t.bounds().1 < t.bounds().0 {
+            return None;
+        }
+        let shift = 0.5 - s.half;
+        let flat = poly.isp >> 23 & 1 == 0;
+        let mut words = [[0u32; VW]; 4];
+        let set = |v: &Vertex, l: &Vertex| -> [u32; VW] {
+            let c = if flat { l } else { v };
+            let f = |x: f32| x.to_bits();
+            [f(fix(v.x) + shift), f(fix(v.y) + shift), f(v.z), f(v.uv[0][0]), f(v.uv[0][1]), c.col[0], c.off[0], f(v.uv[1][0]), f(v.uv[1][1]), c.col[1], c.off[1], poly.tsp[0], poly.tsp[1], flags, info]
+        };
+        for i in 0..3 {
+            words[i] = set(p[i], p[2]);
+        }
+        let first = (self.verts.len() / VW) as u32;
+        if t.fourth == NONE {
+            words[..3].iter().for_each(|w| self.verts.extend_from_slice(w));
+            return Some((first, 3));
+        }
+        // Quatrième sommet : dans le plan des trois premiers.
+        let v = &s.verts[t.fourth as usize];
+        let (ax, ay, bx, by) = ((p[1].x - p[0].x) as f64, (p[1].y - p[0].y) as f64, (p[2].x - p[0].x) as f64, (p[2].y - p[0].y) as f64);
+        let det = ax * by - ay * bx;
+        let (px, py) = ((v.x - p[0].x) as f64, (v.y - p[0].y) as f64);
+        let (g1, g2) = ((px * by - py * bx) / det, (ax * py - ay * px) / det);
+        let at = |f: &dyn Fn(&Vertex) -> f64| f(p[0]) + (f(p[1]) - f(p[0])) * g1 + (f(p[2]) - f(p[0])) * g2;
+        let z = at(&|v| v.z as f64);
+        let mut q = Vertex { x: v.x, y: v.y, z: z as f32, ..*p[2] };
+        for k in 0..2 {
+            for j in 0..2 {
+                q.uv[k][j] = (at(&|v| v.uv[k][j] as f64 * v.z as f64) / z) as f32;
+            }
+            if !flat {
+                let col = |f: &dyn Fn(&Vertex) -> u32| (0..4).fold(0, |c, b| c | ((at(&|v| (f(v) >> (8 * b) & 255) as f64 * v.z as f64) / z + 0.5).clamp(0.0, 255.0) as u32) << (8 * b));
+                q.col[k] = col(&|v| v.col[k]);
+                q.off[k] = col(&|v| v.off[k]);
+            }
+        }
+        if !q.z.is_finite() {
+            return None;
+        }
+        words[3] = set(&q, p[2]);
+        for i in [0, 1, 2, 0, 2, 3] {
+            self.verts.extend_from_slice(&words[i]);
+        }
+        Some((first, 6))
+    }
+
+    /// Rectangle de tuiles (fond, fin d'un volume), à la profondeur `z`.
+    fn rect(&mut self, b: Tiles, z: f32, poly: Option<&Poly>, flags: u32, info: u32) -> (u32, u32) {
+        let first = (self.verts.len() / VW) as u32;
+        let (x0, y0, x1, y1) = (b[0] as f32 * 32.0, b[1] as f32 * 32.0, (b[2] as f32 + 1.0) * 32.0, (b[3] as f32 + 1.0) * 32.0);
+        let tsp = poly.map_or([0; 2], |p| p.tsp);
+        for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y0), (x1, y1), (x0, y1)] {
+            let mut w = [0u32; VW];
+            (w[0], w[1], w[2]) = (x.to_bits(), y.to_bits(), z.to_bits());
+            w[11..15].copy_from_slice(&[tsp[0], tsp[1], flags, info]);
+            self.verts.extend_from_slice(&w);
+        }
+        (first, 6)
+    }
+
+    fn flags(p: &Poly) -> u32 {
+        let mut f = 0;
+        let l = |t: &Option<Arc<Tex>>| t.as_ref().map_or(0, |t| t.levels.len() as u32);
+        for (k, (t, b)) in [(F_TEX0, F_BUMP0), (F_TEX1, F_BUMP1)].into_iter().enumerate() {
+            if let Some(x) = &p.tex[k] {
+                f |= t | if x.bump { b } else { 0 };
+            }
+            f |= l(&p.tex[k]) << (12 + 4 * k);
+        }
+        f | if p.isp >> 24 & 1 != 0 { F_OFF } else { 0 } | if p.two { F_TWO } else { 0 } | if p.shadow { F_SHADOW } else { 0 }
+    }
+
+    /// Nouvelle primitive : mélange des deux volumes, mode de profondeur, phase.
+    fn prim(&mut self, p: &Poly, phase: u32, pair: bool, more: u32) -> u32 {
+        let n = self.info.len() as u32;
+        let w = |tsp: u32| tsp >> 24 | (p.isp >> 29) << 8 | (p.isp >> 26 & 1) << 11 | phase << 12 | (pair as u32) << 15 | more;
+        self.info.extend([w(p.tsp[0]), w(p.tsp[p.two as usize])]);
+        n
+    }
+
+    fn pass(&mut self, s: &Scene, o: &Opts, p: usize) -> PassOut {
+        let mut out = PassOut { tiles: vec![0; 64 * 64], ..Default::default() };
+        let lists: [Vec<(u32, Option<Tiles>)>; 5] = std::array::from_fn(|l| self.order(s, o, p, l));
+        let poly = |t: u32| &s.polys[s.tris[t as usize].poly as usize];
+        let bpoly = poly(s.background);
+        // Fond : tuiles qui commencent, ou dont la profondeur est remise à zéro.
+        let mut bg_tiles: Vec<Tiles> = Vec::new();
+        for t in &s.tiles {
+            if let Some(q) = t.passes.get(p) {
+                out.tiles[(t.y * 64 + t.x) as usize] = q.presort as u32;
+                if p == 0 || !q.keep_z {
+                    bg_tiles.push([t.x as u8, t.y as u8, t.x as u8, t.y as u8]);
+                }
+            }
+        }
+        let presort = out.tiles.iter().any(|&t| t != 0);
+        if bg_tiles.len() as u32 == o.w / 32 * (o.h / 32) && bg_tiles.len() > 1 {
+            bg_tiles = vec![[0, 0, (o.w / 32 - 1) as u8, (o.h / 32 - 1) as u8]];
+        }
+        let has_bg = !bg_tiles.is_empty();
+        let opaque = || lists[0].iter().map(|l| poly(l.0)).filter(|p| p.isp >> 29 != 0).chain(has_bg.then_some(bpoly));
+        let shadowed = opaque().any(|p| p.shadow) || lists[4].iter().any(|l| poly(l.0).shadow);
+        let vols = !lists[1].is_empty() && shadowed;
+        // Opaque mélangé : seulement au premier passage, sur l'image encore vide, et sans seconde image.
+        let opaque_ok = opaque().all(|q| tsps(q).iter().all(|&t| if p == 0 { no_second(t) } else { simple(t) }));
+        let punch_ok = lists[4].iter().all(|l| tsps(poly(l.0)).iter().all(|&t| simple(t)));
+        let zw = |p: &Poly| p.isp >> 26 & 1 == 0;
+        let stencil_ok = o.stencil && punch_ok && lists[4].iter().all(|l| zw(poly(l.0))) && lists[0].iter().all(|l| matches!(poly(l.0).isp >> 29, 0 | 4 | 6) && (zw(poly(l.0)) || poly(l.0).isp >> 29 == 0));
+        let slow = o.force_slow || !opaque_ok || (vols && !stencil_ok);
+        out.slow = slow;
+        out.vols = vols;
+        let punch_list = slow || !punch_ok;
+        self.cost.clear();
+        self.cost.resize(64 * 64, 0);
+        let mut draws = std::mem::take(&mut out.draws);
+
+        // Ajoute un triangle, uni au dessin d'avant quand l'état est le même.
+        macro_rules! add {
+            ($pipe:expr, $bind:expr, $range:expr, $clip:expr) => {{
+                let pipe: Pipe = $pipe;
+                let bind = if pipe.textured() { $bind } else { NO_BIND };
+                push(&mut draws, pipe, bind, $range, $clip);
+            }};
+        }
+        macro_rules! rects {
+            ($pipe:expr, $poly:expr, $z:expr, $flags:expr, $info:expr, $tiles:expr) => {{
+                let bind = match $poly {
+                    Some(p) => self.bind(p),
+                    None => NO_BIND,
+                };
+                for b in $tiles {
+                    let r = self.rect(*b, $z, $poly, $flags, $info);
+                    add!($pipe, bind, r, None);
+                }
+            }};
+        }
+        let bg_flags = Self::flags(bpoly);
+        if slow {
+            if has_bg {
+                let pair = vols && bpoly.shadow;
+                let mut q = bpoly.clone();
+                q.isp = q.isp & !(7 << 29 | 1 << 26) | 7 << 29;
+                let n = self.prim(&q, 0, pair, 0);
+                rects!(Pipe::ListBackground, Some(bpoly), s.background_d, bg_flags | if pair { F_PAIR } else { 0 }, n, &bg_tiles);
+                self.add_cost_tiles(&bg_tiles, o.k, 1 + pair as u64);
+            }
+            self.list(s, o, &mut draws, &lists[0], 0, vols, false, p, &s.tiles);
+            if vols {
+                self.mark_volumes(s, o, &mut draws, &lists[1], p);
+            }
+        } else if !vols {
+            if has_bg {
+                rects!(Pipe::Background, Some(bpoly), s.background_d, bg_flags | if p == 0 && !simple(bpoly.tsp[0]) { F_ZERO } else { 0 }, 0, &bg_tiles);
+            }
+            for &(t, clip) in &lists[0] {
+                let q = poly(t);
+                let mode = (q.isp >> 29) as u8;
+                if mode == 0 {
+                    continue;
+                }
+                let bind = self.bind(q);
+                let z = if p == 0 && !simple(q.tsp[0]) { F_ZERO } else { 0 };
+                if let Some(r) = self.emit(s, t, Self::flags(q) | z, 0) {
+                    add!(Pipe::Opaque(mode, zw(q)), bind, r, clip);
+                }
+            }
+            if !punch_list {
+                for &(t, clip) in &lists[4] {
+                    let q = poly(t);
+                    let bind = self.bind(q);
+                    if let Some(r) = self.emit(s, t, Self::flags(q), 0) {
+                        add!(Pipe::Punch(zw(q)), bind, r, clip);
+                    }
+                }
+            }
+        } else {
+            // Volumes dans le stencil. Sommets partagés par les deux tours.
+            let mut ranges: Vec<(Pipe, (u32, u32), Option<Tiles>, u8, Bind, bool)> = Vec::new();
+            let mut bg: Vec<(u32, u32)> = Vec::new();
+            let zero = |t: u32| if p == 0 && !simple(t) { F_ZERO } else { 0 };
+            let bg_bind = self.bind(bpoly);
+            for b in &bg_tiles {
+                let r = self.rect(*b, s.background_d, Some(bpoly), bg_flags | zero(bpoly.tsp[0]), 0);
+                add!(Pipe::Depth(7), NO_BIND, r, None);
+                bg.push(r);
+            }
+            for &(t, clip) in &lists[0] {
+                let q = poly(t);
+                let mode = (q.isp >> 29) as u8;
+                if mode == 0 {
+                    continue;
+                }
+                let bind = self.bind(q);
+                if let Some(r) = self.emit(s, t, Self::flags(q) | q.tsp.iter().fold(0, |f, &t| f | zero(t)), 0) {
+                    add!(Pipe::Depth(mode), NO_BIND, r, clip);
+                    ranges.push((Pipe::Depth(mode), r, clip, mode, bind, q.shadow));
+                }
+            }
+            self.stencil_volumes(s, &mut draws, &lists[1], p, o);
+            for r in &bg {
+                if bpoly.shadow {
+                    add!(Pipe::EqualBackground(1), bg_bind, *r, None);
+                    add!(Pipe::EqualBackground(2), bg_bind, *r, None);
+                } else {
+                    add!(Pipe::EqualBackground(0), bg_bind, *r, None);
+                }
+            }
+            // Dehors et dedans s'excluent : leurs dessins peuvent être regroupés par suites d'objets.
+            let mut i = 0;
+            while i < ranges.len() {
+                let mut j = i + 1;
+                while j < ranges.len() && ranges[j].5 == ranges[i].5 && j - i < 512 {
+                    j += 1;
+                }
+                let kinds: &[u8] = if ranges[i].5 { &[1, 2] } else { &[0] };
+                for &k in kinds {
+                    for r in &ranges[i..j] {
+                        add!(Pipe::Equal(r.3, k), r.4, r.1, r.2);
+                    }
+                }
+                i = j;
+            }
+            if !lists[4].is_empty() {
+                let full = [0, 0, (o.w / 32 - 1) as u8, (o.h / 32 - 1) as u8];
+                let mut again: Vec<((u32, u32), Option<Tiles>, Bind, bool)> = Vec::new();
+                for &(t, clip) in &lists[4] {
+                    let q = poly(t);
+                    let bind = self.bind(q);
+                    if let Some(r) = self.emit(s, t, Self::flags(q), 0) {
+                        add!(Pipe::PunchDepth, bind, r, clip);
+                        again.push((r, clip, bind, q.shadow));
+                    }
+                }
+                let r = self.rect(full, 0.0, None, 0, 0);
+                add!(Pipe::VolClear, NO_BIND, r, None);
+                self.stencil_volumes(s, &mut draws, &lists[1], p, o);
+                for (r, clip, bind, shadow) in again {
+                    let kinds: &[u8] = if shadow { &[1, 2] } else { &[0] };
+                    for &k in kinds {
+                        add!(Pipe::EqualPunch(k), bind, r, clip);
+                    }
+                }
+            }
+        }
+        if punch_list {
+            self.list(s, o, &mut draws, &lists[4], 3, slow && vols, !slow, p, &s.tiles);
+        }
+        if !lists[2].is_empty() {
+            // Déjà triés : la profondeur opaque ne peut servir de borne que si elle ne fait que croître.
+            let early = !slow && (!presort || lists[2].iter().all(|l| matches!(poly(l.0).isp >> 29, 4 | 6)));
+            let tvols = !lists[3].is_empty() && lists[2].iter().any(|l| poly(l.0).shadow);
+            if tvols {
+                for &(t, clip) in &lists[3] {
+                    let n = self.prim(&Poly { tsp: [0; 2], two: false, ..poly(t).clone() }, 5, false, 0);
+                    if let Some(r) = self.emit(s, t, 0, n) {
+                        add!(Pipe::MarkAll, NO_BIND, r, clip);
+                        self.add_cost(s, o, t, clip, 1);
+                    }
+                }
+            }
+            self.list(s, o, &mut draws, &lists[2], 4, tvols, early, p, &s.tiles);
+        }
+        out.lists = draws.iter().any(|d| d.pipe.list());
+        self.bands(o, &mut out);
+        out.draws = draws;
+        out
+    }
+
+    /// Triangles d'une liste vers les listes par pixel.
+    #[allow(clippy::too_many_arguments)]
+    fn list(&mut self, s: &Scene, o: &Opts, draws: &mut Vec<Draw>, l: &[(u32, Option<Tiles>)], phase: u32, vols: bool, early: bool, _p: usize, _t: &[super::super::render::TileJob]) {
+        for &(t, clip) in l {
+            let q = &s.polys[s.tris[t as usize].poly as usize];
+            if q.isp >> 29 == 0 && phase == 0 {
+                continue;
+            }
+            let pair = vols && q.shadow;
+            let bind = self.bind(q);
+            let n = self.prim(q, phase, pair, 0);
+            let f = Self::flags(q) | if pair { F_PAIR } else { 0 } | if phase == 3 { F_PT } else { 0 };
+            if let Some(r) = self.emit(s, t, f, n) {
+                push(draws, Pipe::List(early), bind, r, clip);
+                self.add_cost(s, o, t, clip, 1 + pair as u64);
+            }
+        }
+    }
+
+    /// Tuiles d'une liste où se trouve le triangle.
+    fn tiles_of(s: &Scene, p: usize, list: usize, t: u32, clip: Option<Tiles>, o: &Opts) -> Vec<Tiles> {
+        if let Some(b) = clip {
+            return vec![b];
+        }
+        // Partout où il va (triangle vide d'un volume : on cherche).
+        let tri = &s.tris[t as usize];
+        let (x0, x1, y0, y1) = tri.bounds();
+        if x0 <= x1 && y0 <= y1 {
+            let lim = |v: i32, n: u32| (v >> 5).clamp(0, n as i32 / 32 - 1) as u8;
+            return vec![[lim(x0, o.w), lim(y0, o.h), lim(x1, o.w), lim(y1, o.h)]];
+        }
+        s.tiles
+            .iter()
+            .filter(|q| q.passes.get(p).is_some_and(|q| s.refs[q.lists[list].start as usize..q.lists[list].end as usize].contains(&t)))
+            .map(|q| [q.x as u8, q.y as u8, q.x as u8, q.y as u8])
+            .collect()
+    }
+
+    /// Volumes d'une liste dans le stencil.
+    fn stencil_volumes(&mut self, s: &Scene, draws: &mut Vec<Draw>, l: &[(u32, Option<Tiles>)], p: usize, o: &Opts) {
+        for &(t, clip) in l {
+            if let Some(r) = self.emit(s, t, 0, 0) {
+                push(draws, Pipe::VolXor, NO_BIND, r, clip);
+            }
+            let mode = s.polys[s.tris[t as usize].poly as usize].isp >> 29;
+            if matches!(mode, 1 | 2) {
+                for b in Self::tiles_of(s, p, 1, t, clip, o) {
+                    let r = self.rect(b, 0.0, None, 0, 0);
+                    push(draws, Pipe::VolClose(mode as u8), NO_BIND, r, None);
+                }
+            }
+        }
+    }
+
+    /// Volumes opaques en listes par pixel (chemin long).
+    fn mark_volumes(&mut self, s: &Scene, o: &Opts, draws: &mut Vec<Draw>, l: &[(u32, Option<Tiles>)], p: usize) {
+        for &(t, clip) in l {
+            let q = s.polys[s.tris[t as usize].poly as usize].clone();
+            let n = self.prim(&q, 1, false, 0);
+            if let Some(r) = self.emit(s, t, 0, n) {
+                push(draws, Pipe::MarkAll, NO_BIND, r, clip);
+                self.add_cost(s, o, t, clip, 1);
+            }
+            let mode = q.isp >> 29;
+            if matches!(mode, 1 | 2) {
+                let n = self.prim(&q, 2, false, (mode == 2) as u32 * 0x1_0000);
+                let tiles = Self::tiles_of(s, p, 1, t, clip, o);
+                for b in &tiles {
+                    let r = self.rect(*b, 0.0, None, 0, n);
+                    push(draws, Pipe::MarkAll, NO_BIND, r, None);
+                }
+                self.add_cost_tiles(&tiles, o.k, 1);
+            }
+        }
+    }
+
+    fn add_cost_tiles(&mut self, l: &[Tiles], k: u32, n: u64) {
+        for b in l {
+            for y in b[1]..=b[3] {
+                for x in b[0]..=b[2] {
+                    self.cost[y as usize * 64 + x as usize] += 1024 * (k * k) as u64 * n;
+                }
+            }
+        }
+    }
+    /// Éléments que le triangle peut ajouter, au plus, dans chaque tuile.
+    fn add_cost(&mut self, s: &Scene, o: &Opts, t: u32, clip: Option<Tiles>, n: u64) {
+        let tri = &s.tris[t as usize];
+        let (x0, x1, y0, y1) = tri.bounds();
+        let (x0, y0) = (x0.max(0), y0.max(0));
+        let (x1, y1) = (x1.min(o.w as i32 - 1), y1.min(o.h as i32 - 1));
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let b = clip.map_or([0, 0, 63, 63], |c| c.map(|v| v as i32));
+        let k = o.k as u64;
+        // Aire et pourtour du triangle.
+        let p = tri.v.map(|i| &s.verts[i as usize]);
+        let area = if tri.fourth == NONE { ((p[1].x - p[0].x) as f64 * (p[2].y - p[0].y) as f64 - (p[1].y - p[0].y) as f64 * (p[2].x - p[0].x) as f64).abs() * 0.5 } else { f64::MAX };
+        let whole = (area * (k * k) as f64 + ((x1 - x0 + y1 - y0 + 4) as u64 * 2 * k) as f64 + 8.0).min(1.0e15) as u64;
+        for y in (y0 >> 5).max(b[1])..=(y1 >> 5).min(b[3]) {
+            let h = (y1.min(y * 32 + 31) - y0.max(y * 32) + 1) as u64;
+            for x in (x0 >> 5).max(b[0])..=(x1 >> 5).min(b[2]) {
+                let w = (x1.min(x * 32 + 31) - x0.max(x * 32) + 1) as u64;
+                self.cost[(y * 64 + x) as usize] += (w * h * k * k).min(whole) * n;
+            }
+        }
+    }
+
+    /// Bandes de tuiles dont les listes tiennent dans le tampon.
+    fn bands(&self, o: &Opts, out: &mut PassOut) {
+        let (tw, th) = ((o.w / 32) as usize, (o.h / 32) as usize);
+        let row = |y: usize| self.cost[y * 64..y * 64 + tw].iter().sum::<u64>();
+        let band = |x0: usize, y0: usize, x1: usize, y1: usize| Band { x0: x0 as u32 * 32, y0: y0 as u32 * 32, x1: x1 as u32 * 32, y1: y1 as u32 * 32 };
+        let mut max = 0;
+        let mut y = 0;
+        while y < th {
+            let mut sum = row(y);
+            if sum > o.cap {
+                // Une ligne de tuiles de trop : coupée en largeur.
+                let mut x = 0;
+                while x < tw {
+                    let x0 = x;
+                    let mut sum = self.cost[y * 64 + x];
+                    x += 1;
+                    while x < tw && sum + self.cost[y * 64 + x] <= o.cap {
+                        sum += self.cost[y * 64 + x];
+                        x += 1;
+                    }
+                    max = max.max(sum);
+                    out.bands.push(band(x0, y, x, y + 1));
+                }
+                y += 1;
+                continue;
+            }
+            let y0 = y;
+            y += 1;
+            while y < th && sum + row(y) <= o.cap {
+                sum += row(y);
+                y += 1;
+            }
+            max = max.max(sum);
+            out.bands.push(band(0, y0, tw, y));
+        }
+        out.nodes = max;
+    }
+}
+
+fn push(draws: &mut Vec<Draw>, pipe: Pipe, bind: Bind, r: (u32, u32), clip: Option<Tiles>) {
+    if let Some(d) = draws.last_mut() {
+        if d.pipe == pipe && d.bind == bind && d.clip == clip && d.first + d.count == r.0 {
+            d.count += r.1;
+            return;
+        }
+    }
+    draws.push(Draw { pipe, bind, first: r.0, count: r.1, clip });
+}

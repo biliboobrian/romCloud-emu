@@ -17,6 +17,7 @@ pub mod bus;
 pub mod disc;
 pub mod dsp;
 pub mod gdrom;
+pub mod gpu;
 pub mod hle;
 pub mod maple;
 pub mod pvr;

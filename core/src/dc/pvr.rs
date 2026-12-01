@@ -1064,7 +1064,7 @@ impl Builder<'_> {
                     }
                     let cull = self.cull(poly);
                     let t = render::setup(poly, v, &self.verts, None, cull, cull_val, i & 1 != 0);
-                    self.slots[first + i as usize] = self.push(t);
+                    self.slots[first + i as usize] = self.push(t, (word & 0x1F_FFFF) << 4 | i);
                 }
                 let t = self.slots[first + i as usize];
                 if t != NONE - 1 {
@@ -1080,14 +1080,14 @@ impl Builder<'_> {
             None => {
                 let s = self.slots.len() as u32;
                 let mut a = at;
-                for _ in 0..n {
+                for i in 0..n {
                     let (poly, va, stride) = self.poly(a, shadow, skip, volume);
                     let c = if quad { 4 } else { 3 };
                     let v: [u32; 4] = std::array::from_fn(|k| if k < c { self.vertex(va + stride * k as u32, poly, volume) } else { 0 });
                     let t = render::setup(poly, [v[0], v[1], v[2]], &self.verts, quad.then_some(v[3]), self.cull(poly) * (!volume) as u32, cull_val, false);
                     // Triangle vide d'un volume : gardé, le dernier du volume en ferme le compte.
                     let t = t.or_else(|| volume.then(|| render::Tri::empty(poly)));
-                    let t = self.push(t);
+                    let t = self.push(t, (word & 0x1F_FFFF) << 4 | i);
                     self.slots.push(t);
                     a = va + stride * c as u32;
                 }
@@ -1102,9 +1102,10 @@ impl Builder<'_> {
             }
         }
     }
-    fn push(&mut self, t: Option<render::Tri>) -> u32 {
+    fn push(&mut self, t: Option<render::Tri>, key: u32) -> u32 {
         match t {
-            Some(t) => {
+            Some(mut t) => {
+                t.key = key;
                 self.tris.push(t);
                 self.tris.len() as u32 - 1
             }
