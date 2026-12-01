@@ -6,6 +6,7 @@
 //! - `jni` : interface de l'application Android.
 pub mod arcade;
 pub mod arm;
+pub mod dc;
 pub mod filter;
 pub mod xbrz;
 pub mod gb;

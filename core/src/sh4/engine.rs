@@ -486,7 +486,7 @@ impl Engine {
         r
     }
     fn run_inner(&mut self) -> Result<(), String> {
-        while self.cpu.left > 0 {
+        while self.cpu.left > 0 && self.cpu.hook == 0 {
             if self.cpu.irq_ready() {
                 let code = self.cpu.irq_code;
                 self.cpu.interrupt(code);

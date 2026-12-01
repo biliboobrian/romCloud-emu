@@ -154,6 +154,9 @@ pub struct Cpu {
     pub sq: [u32; 16],
     pub left: i32,
     pub sleeping: u32,
+    /// Points d'entrée simulés : instructions illégales de cette plage ; `hook` : numéro + 1 de celui atteint.
+    pub hooks: (u32, u32),
+    pub hook: u32,
     /// Exception levée pendant l'instruction (code EXPEVT + 1).
     pub fault: u32,
     /// Accès à vérifier un par un : pagination, mode utilisateur ou FPU interdite.
@@ -300,6 +303,8 @@ impl Cpu {
             sq: [0; 16],
             left: 0,
             sleeping: 0,
+            hooks: (0, 0),
+            hook: 0,
             fault: 0,
             special: false,
             read,
@@ -355,6 +360,11 @@ impl Cpu {
 
     /// Entrée d'exception générale ; `pc` : instruction à reprendre (le saut pour un créneau).
     pub fn exception(&mut self, code: u32, pc: u32) {
+        if code == E_ILLEGAL && pc >= self.hooks.0 && pc < self.hooks.1 {
+            self.hook = (pc - self.hooks.0) / 16 + 1;
+            self.s.pc = pc;
+            return;
+        }
         self.mmu.expevt = code;
         let v = if matches!(code, E_TLBMISS_R | E_TLBMISS_W) { 0x400 } else { 0x100 };
         self.enter(pc, self.s.vbr.wrapping_add(v));

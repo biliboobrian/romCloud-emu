@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "dc"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -83,6 +83,19 @@ pub fn detect(path: &Path) -> Option<&'static str> {
         b"CISO" => return Some("psp"),
         b"XBEH" => return Some("xbox"),
         _ => {}
+    }
+    // Dreamcast : en-tête du disque au premier secteur de la piste (2048 octets ou brut).
+    for o in [0, 16] {
+        if at(o, 15).is_some_and(|b| b == b"SEGA SEGAKATANA") {
+            return Some("dc");
+        }
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if matches!(ext.as_str(), "gdi" | "cue" | "chd") && crate::dc::disc::Disc::open(path).is_ok_and(|mut d| d.header().is_some()) {
+        return Some("dc");
+    }
+    if crate::dc::disc::zip_disc(path).is_some_and(|n| n.to_lowercase().ends_with(".gdi")) {
+        return Some("dc");
     }
     for o in [0x1_0000, 0x1830_0000] {
         if at(o, 20).is_some_and(|b| b == b"MICROSOFT*XBOX*MEDIA") {
@@ -134,6 +147,7 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
         "arcade" => crate::arcade::open_path(path, dir),
         "psp" => Ok(crate::psp::Psp::open_path(path, dir)?),
         "xbox" => crate::xbox::Xbox::open_path(path, dir),
+        "dc" => crate::dc::Dc::open_path(path, dir),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }
