@@ -634,3 +634,40 @@ fn segments() {
         assert_eq!((g.e.cpu.sleeping, g.e.cpu.s.r[0]), (1, seg | 0x0C02_0004));
     }
 }
+
+struct One(u16);
+impl Code for One {
+    fn word(&self, pc: u32) -> Option<u16> {
+        Some([self.0, 0x0009, 0x000B, 0x0009][(pc >> 1 & 3) as usize])
+    }
+    fn literal(&self, _: u32) -> Option<u32> {
+        Some(0x8C01_0000)
+    }
+}
+
+/// Les 65536 codes d'instruction, dans chaque mode, se traduisent pour l'ARM64 sans relocalisation.
+#[test]
+fn arm64() {
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    flags.set("opt_level", "none").unwrap();
+    flags.set("enable_probestack", "false").unwrap();
+    flags.set("preserve_frame_pointers", "true").unwrap();
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(settings::Flags::new(flags)).unwrap();
+    let mut n = 0;
+    for w in 0..=0xFFFFu32 {
+        // Les opérandes ne changent pas la forme du code : tous les modes pour un registre sur 16.
+        let all = w & 0x0FF0 == 0x0110 || w >> 12 == 15 && w & 0x0F00 <= 0x0300;
+        for k in 0..if all { 8 } else { 1 } {
+            let mode = Mode { pr: k & 1 != 0, sz: k & 2 != 0, special: k & 4 != 0, verify: false, single: false, fold: true, limit: 8 };
+            let c = One(w as u16);
+            let r = recomp::discover(&c, 0x8C01_0000, mode).unwrap();
+            let f = recomp::build(&*isa, &c, &r, mode);
+            let mut ctx = cranelift_codegen::Context::for_function(f);
+            let code = ctx.compile(&*isa, &mut cranelift_codegen::control::ControlPlane::default()).unwrap_or_else(|e| panic!("{w:04x} : {:?}", e.inner));
+            assert!(code.buffer.relocs().is_empty(), "{w:04x}");
+            n += 1;
+        }
+    }
+    println!("{n} traductions ARM64");
+}
