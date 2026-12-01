@@ -1214,6 +1214,15 @@ impl Builder<'_> {
                 break;
             }
         }
+        // Passage vide suivi d'un autre qui repart du fond (première entrée factice de beaucoup de jeux) : sans effet.
+        let bg = &self.polys[self.tris[background as usize].poly as usize];
+        if bg.tsp[..1 + bg.two as usize].iter().all(|&t| t >> 24 == 0x20) {
+            for t in &mut tiles {
+                while t.passes.len() > 1 && !t.passes[1].keep_z && t.passes[0].lists.iter().all(|l| l.start == l.end) {
+                    t.passes.remove(0);
+                }
+            }
+        }
         let d = self.p.reg(FOG_DENSITY);
         // Exposant signé sur 8 bits, mantisse 1.7.
         let e = d as u8 as i8 as i32;

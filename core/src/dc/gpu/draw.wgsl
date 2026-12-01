@@ -434,6 +434,7 @@ struct Mark {
 fn vs_mark(@location(0) p: vec3<f32>, @location(7) d: vec4<u32>) -> Mark {
     return Mark(place(p), d.w);
 }
+/*TOT*/
 @fragment
 fn fs_mark(i: Mark) {
     let n = atomicAdd(&heads[0], 1u) + 1u;

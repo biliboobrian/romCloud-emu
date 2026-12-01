@@ -517,6 +517,7 @@ impl Worker {
             Pipe::Punch(w) => ("vs", "fs", C::GreaterEqual, w, true, none),
             Pipe::List(early) => ("vs_list", "fs_list", if early { C::GreaterEqual } else { C::Always }, false, false, none),
             Pipe::ListBackground => ("vs_list", "fs_list", C::Always, false, false, none),
+            Pipe::Mark => ("vs_mark", "fs_mark", C::Greater, false, false, none),
             Pipe::MarkAll => ("vs_mark", "fs_mark", C::Always, false, false, none),
             Pipe::Depth(m) => ("vs_pos", "fs_none", cmp(m), true, false, none),
             Pipe::PunchDepth => ("vs", "fs_pt_depth", C::GreaterEqual, true, false, none),
@@ -912,6 +913,14 @@ impl Worker {
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&t.depth_only) },
                 ],
             });
+            if std::env::var_os("DC_GPU_LOG").is_some() {
+                let mut n: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+                for d in &p.draws {
+                    let e = n.entry(format!("{:?}", d.pipe)).or_default();
+                    *e = (e.0 + 1, e.1 + d.count / 3);
+                }
+                eprintln!("gpu {} passage {i} : {} éléments, {} bandes, {n:?}, opaques mélangés {}", self.n, p.nodes, p.bands.len(), s.polys.iter().filter(|p| p.tsp[0] >> 24 != 0x20).count());
+            }
             self.st.slow += p.slow as u64;
             self.st.vols += p.vols as u64;
             self.st.lists += p.lists as u64;

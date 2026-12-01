@@ -37,8 +37,9 @@ pub enum Pipe {
     /// Listes par pixel : profondeur déjà dessinée respectée ou non ; fond.
     List(bool),
     ListBackground,
-    /// Triangles et fins de volumes en listes.
+    /// Triangles et fins de volumes en listes : tous, ou devant la profondeur déjà dessinée.
     MarkAll,
+    Mark,
     /// Profondeur seule : mode (4 ou 6 ; 7 pour le fond).
     Depth(u8),
     PunchDepth,
@@ -61,7 +62,7 @@ impl Pipe {
         for m in 1..=7 {
             v.extend([Pipe::Opaque(m, true), Pipe::Opaque(m, false)]);
         }
-        v.extend([Pipe::Background, Pipe::Punch(true), Pipe::Punch(false), Pipe::List(true), Pipe::List(false), Pipe::ListBackground, Pipe::MarkAll, Pipe::Back]);
+        v.extend([Pipe::Background, Pipe::Punch(true), Pipe::Punch(false), Pipe::List(true), Pipe::List(false), Pipe::ListBackground, Pipe::MarkAll, Pipe::Mark, Pipe::Back]);
         if stencil {
             v.extend([Pipe::Depth(4), Pipe::Depth(6), Pipe::Depth(7), Pipe::PunchDepth, Pipe::VolXor, Pipe::VolClose(1), Pipe::VolClose(2), Pipe::VolClear]);
             for k in 0..3 {
@@ -72,11 +73,11 @@ impl Pipe {
     }
     /// Lit-il les textures ?
     pub fn textured(self) -> bool {
-        !matches!(self, Pipe::MarkAll | Pipe::Depth(_) | Pipe::VolXor | Pipe::VolClose(_) | Pipe::VolClear | Pipe::Back)
+        !matches!(self, Pipe::MarkAll | Pipe::Mark | Pipe::Depth(_) | Pipe::VolXor | Pipe::VolClose(_) | Pipe::VolClear | Pipe::Back)
     }
     /// Fait-il partie des listes par pixel (dessiné à chaque bande) ?
     pub fn list(self) -> bool {
-        matches!(self, Pipe::List(_) | Pipe::ListBackground | Pipe::MarkAll)
+        matches!(self, Pipe::List(_) | Pipe::ListBackground | Pipe::MarkAll | Pipe::Mark)
     }
     /// Valeur de référence du stencil.
     pub fn stencil_ref(self) -> u32 {
@@ -679,7 +680,8 @@ impl Prep {
                 for &(t, clip) in &lists[3] {
                     let n = self.prim(&Poly { tsp: [0; 2], two: false, ..poly(t).clone() }, 5, false, 0);
                     if let Some(r) = self.emit(s, t, 0, n) {
-                        add!(Pipe::MarkAll, NO_BIND, r, clip);
+                        // Un volume derrière l'opaque ne contient aucun transparent visible.
+                        add!(if early { Pipe::Mark } else { Pipe::MarkAll }, NO_BIND, r, clip);
                         self.add_cost(s, o, t, clip, 1);
                     }
                 }
@@ -795,6 +797,9 @@ impl Prep {
         for y in (y0 >> 5).max(b[1])..=(y1 >> 5).min(b[3]) {
             let h = (y1.min(y * 32 + 31) - y0.max(y * 32) + 1) as u64;
             for x in (x0 >> 5).max(b[0])..=(x1 >> 5).min(b[2]) {
+                if !tri.touches(x * 32, y * 32, x * 32 + 31, y * 32 + 31) {
+                    continue;
+                }
                 let w = (x1.min(x * 32 + 31) - x0.max(x * 32) + 1) as u64;
                 self.cost[(y * 64 + x) as usize] += (w * h * k * k).min(whole) * n;
             }

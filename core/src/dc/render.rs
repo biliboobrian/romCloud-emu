@@ -199,6 +199,14 @@ impl Tri {
     pub fn empty(poly: u32) -> Tri {
         Tri { poly, v: [0; 3], fourth: u32::MAX, key: 0, edges: [(0, 0, 0); 4], n_edges: 0, w: [0.0; 3], x0: 2, x1: -1 << 20, y0: 2, y1: -1 << 20 }
     }
+    /// Le rectangle de pixels (bornes comprises) peut-il être touché ? Faux : il est tout entier hors de lui.
+    pub fn touches(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        self.edges[..self.n_edges as usize].iter().all(|&(a, b, c)| {
+            let x = (if a >= 0 { x1 + 1 } else { x0 }) as i64 * 16;
+            let y = (if b >= 0 { y1 + 1 } else { y0 }) as i64 * 16;
+            a * x + b * y + c >= 0
+        })
+    }
     /// Boîte englobante en pixels.
     pub fn bounds(&self) -> (i32, i32, i32, i32) {
         (self.x0, self.x1, self.y0, self.y1)
