@@ -25,6 +25,8 @@ pub struct Engine {
     pub cpu: Box<Cpu>,
     pub jit: Jit,
     tables: [Vec<usize>; 4],
+    /// Segment (bits 29-31, plus 1) de la région rangée à chaque rang.
+    segments: Vec<u8>,
     special: HashMap<(u32, u32, usize), usize>,
     other: HashMap<(u32, usize), (usize, u64)>,
     placed: Vec<Placed>,
@@ -228,6 +230,7 @@ impl Engine {
         let mut e = Box::new(Engine {
             jit,
             tables: [table(), table(), table(), table()],
+            segments: vec![0; TABLE],
             special: HashMap::new(),
             other: HashMap::new(),
             placed: Vec::new(),
@@ -418,7 +421,27 @@ impl Engine {
         let i = (pc & 0xFF_FFFF) / 2;
         let p = self.tables[t][i as usize];
         if p != 0 {
+            let seg = (pc >> 29) as u8 + 1;
+            if self.segments[i as usize] == seg {
+                return Ok(p);
+            }
+            // Même code par un autre segment (P0, P1, P2) : à part de la table.
+            let key = (pc, u32::MAX, t);
+            if let Some(&p) = self.special.get(&key) {
+                return Ok(p);
+            }
+            let (p, r) = self.translate(pc, mode, &f)?;
+            self.place(&r, &f, Err(key));
+            self.special.insert(key, p);
             return Ok(p);
+        }
+        // Les quatre modes d'une adresse partagent le segment : les autres entrées sont oubliées s'il change.
+        let seg = (pc >> 29) as u8 + 1;
+        if self.segments[i as usize] != seg {
+            for k in 0..4 {
+                self.tables[k][i as usize] = 0;
+            }
+            self.segments[i as usize] = seg;
         }
         let (p, r) = self.translate(pc, mode, &f)?;
         self.place(&r, &f, Ok((t, i)));

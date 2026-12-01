@@ -92,6 +92,8 @@ pub struct Dc {
     reset_wanted: bool,
     halted: bool,
     echo: bool,
+    /// Essais : compteur de tranches, affiché de temps en temps (DC_TRACE).
+    trace: u64,
     fatal: Option<String>,
     dir: Option<PathBuf>,
     title: String,
@@ -196,10 +198,11 @@ impl Dc {
             frame_done: false,
             frames: 0,
             samples: 0,
-            // Horloge fixe au démarrage (1er janvier 2001 ; origine en 1950) : parties reproductibles.
+            // Horloge fixe : parties reproductibles (voir `prepare`).
             rtc0: 1_609_459_200,
             reset_wanted: false,
             halted: false,
+            trace: std::env::var_os("DC_TRACE").is_some() as u64,
             echo: std::env::var_os("DC_SERIAL").is_some(),
             fatal: None,
             dir: dir.map(Path::to_path_buf),
@@ -284,6 +287,16 @@ impl Dc {
         if self.flash.is_empty() {
             self.flash = new_flash(region, pal);
         }
+        // Une minute après la date gardée avec les réglages (sinon la console redemande l'heure) ; à défaut,
+        // 1er janvier 2001 (origine en 1950).
+        let last = (1..=254).map(|k| 0x1_C000 + 64 * k).filter(|&o| self.flash[o..o + 2] == [5, 0]).last();
+        if let Some(o) = last {
+            let t = u32::from_le_bytes(self.flash[o + 2..o + 6].try_into().unwrap());
+            if t != 0 && t != u32::MAX {
+                self.rtc0 = t.wrapping_add(60);
+            }
+        }
+        self.aica.rtc = self.rtc0;
         self.cable = if vga { 0 } else { 2 };
         self.fps = if pal && !vga { 50.0 } else { 59.94 };
     }
@@ -336,6 +349,12 @@ impl Dc {
         }
         self.slice_len = n as i64;
         self.e.cpu.left = n as i32;
+        if self.trace != 0 {
+            self.trace += 1;
+            if self.trace % 20_000 == 0 {
+                eprintln!("[{}] {} n {n} pc {:08x} sr {:08x} ist {:x} ext {:x} irq {} ev {:?}", self.frames, self.slice_base, self.e.cpu.s.pc, self.e.cpu.s.get_sr(), self.istnrm, self.istext, self.e.cpu.irq_level, self.time.iter().position(|&t| t == next));
+            }
+        }
         if let Err(m) = self.e.run() {
             self.fatal = Some(m);
         }

@@ -617,3 +617,20 @@ fn code_modifie() {
     }
     assert!(g.e.invalidated > 0);
 }
+
+/// Le même code atteint par plusieurs segments (P0, P1, P2).
+#[test]
+fn segments() {
+    let mut g = rig();
+    // mova @(0,pc),r0 ; nop ; sleep
+    for (i, w) in [0xC700u16, 0x0009, 0x001B].iter().enumerate() {
+        g.ram[0x2_0000 + 2 * i..0x2_0002 + 2 * i].copy_from_slice(&w.to_le_bytes());
+    }
+    for seg in [0x8000_0000u32, 0xA000_0000, 0, 0x8000_0000, 0xA000_0000] {
+        g.e.cpu.reset();
+        g.e.cpu.s.pc = seg | 0x0C02_0000;
+        g.e.cpu.left = 100;
+        g.e.run().unwrap();
+        assert_eq!((g.e.cpu.sleeping, g.e.cpu.s.r[0]), (1, seg | 0x0C02_0004));
+    }
+}
