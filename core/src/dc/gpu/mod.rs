@@ -540,7 +540,7 @@ impl Worker {
         let back = p == Pipe::Back;
         let opts = wgpu::PipelineCompilationOptions { constants: if back { &[] } else { &consts }, ..Default::default() };
         let a = |shader_location, offset, format| wgpu::VertexAttribute { shader_location, offset, format };
-        let attrs = [a(0, 0, F::Float32x3), a(1, 12, F::Float32x2), a(2, 20, F::Unorm8x4), a(3, 24, F::Unorm8x4), a(4, 28, F::Float32x2), a(5, 36, F::Unorm8x4), a(6, 40, F::Unorm8x4), a(7, 44, F::Uint32x4)];
+        let attrs = [a(0, 0, F::Float32x3), a(1, 12, F::Float32x2), a(2, 20, F::Unorm8x4), a(3, 24, F::Unorm8x4), a(4, 28, F::Float32x2), a(5, 36, F::Unorm8x4), a(6, 40, F::Unorm8x4), a(7, 44, F::Uint32x4), a(8, 60, F::Uint32x3)];
         let buffers = [Some(wgpu::VertexBufferLayout { array_stride: VW as u64 * 4, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })];
         let m = if back { util } else { draw };
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {

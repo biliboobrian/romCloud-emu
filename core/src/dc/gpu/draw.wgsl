@@ -49,6 +49,7 @@ const F_PAIR = 64u;
 const F_PT = 128u;
 const F_ZERO = 256u;
 const F_SHADOW = 512u;
+const F_SKIP = 1024u;
 
 struct VIn {
     @location(0) p: vec3<f32>,
@@ -60,6 +61,8 @@ struct VIn {
     @location(6) o1: vec4<f32>,
     // TSP des deux volumes, drapeaux, numéro de la primitive.
     @location(7) d: vec4<u32>,
+    // Listes : premier élément, coin, taille (0 : compteur de la tuile).
+    @location(8) r: vec3<u32>,
 }
 
 fn place(p: vec3<f32>) -> vec4<f32> {
@@ -100,6 +103,7 @@ struct Two {
     @location(4) @interpolate(linear) a1: vec2<f32>,
     @location(5) @interpolate(linear) c1: vec4<f32>,
     @location(6) @interpolate(linear) o1: vec4<f32>,
+    @location(7) @interpolate(flat) r: vec3<u32>,
 }
 
 @vertex
@@ -113,6 +117,7 @@ fn vs_list(v: VIn) -> Two {
     r.a1 = v.uv1 * v.p.z;
     r.c1 = v.c1.zyxw * 255.0 * v.p.z;
     r.o1 = v.o1.zyxw * 255.0 * v.p.z;
+    r.r = v.r;
     return r;
 }
 
@@ -401,11 +406,21 @@ fn packed(c: vec4<f32>) -> u32 {
     return (v.a << 24u) | (v.r << 16u) | (v.g << 8u) | v.b;
 }
 
-// Place pour `n` éléments : chaque tuile a son compteur, parti du début de sa part du tampon (un seul compteur
-// pour toute l'image ferait attendre tous les pixels les uns après les autres).
+// Place pour `n` éléments (0 : aucune). D'ordinaire chaque primitive a un rectangle à elle dans le tampon : la
+// place se calcule, sans opération atomique (partagées entre pixels, elles coûtaient l'essentiel du dessin).
+// Sinon (rectangle trop grand pour ce qu'elle couvre) compteur de la tuile, parti du début de sa part.
 const TILES = 4096u;
-fn take(p: vec2<f32>, n: u32) -> u32 {
-    let t = vec2<u32>(p) / f.tile;
+fn take(pos: vec2<f32>, r: vec3<u32>, n: u32) -> u32 {
+    let p = vec2<u32>(pos);
+    if r.z != 0u {
+        let d = p - vec2<u32>(r.y & 0xFFFFu, r.y >> 16u);
+        let w = r.z & 0xFFFFu;
+        if d.x >= w || d.y >= (r.z >> 16u) {
+            return 0u;
+        }
+        return r.x + (d.y * w + d.x) * n;
+    }
+    let t = p / f.tile;
     return atomicAdd(&heads[t.y * 64u + t.x], n);
 }
 
@@ -419,8 +434,12 @@ fn fs_list(i: Two) {
         discard;
     }
     let pair = (i.d.z & F_PAIR) != 0u;
-    let n = take(i.pos.xy, select(1u, 2u, pair));
-    if n + 1u >= f.max_nodes {
+    // Invisible : le mélange ne changerait rien.
+    if (i.d.z & F_SKIP) != 0u && r.a.a == 0.0 {
+        return;
+    }
+    let n = take(i.pos.xy, i.r, select(1u, 2u, pair));
+    if n == 0u || n + 1u >= f.max_nodes {
         return;
     }
     let p = vec2<u32>(i.pos.xy);
@@ -436,10 +455,11 @@ fn fs_list(i: Two) {
 struct Mark {
     @invariant @builtin(position) pos: vec4<f32>,
     @location(0) @interpolate(flat) n: u32,
+    @location(1) @interpolate(flat) r: vec3<u32>,
 }
 @vertex
-fn vs_mark(@location(0) p: vec3<f32>, @location(7) d: vec4<u32>) -> Mark {
-    return Mark(place(p), d.w);
+fn vs_mark(@location(0) p: vec3<f32>, @location(7) d: vec4<u32>, @location(8) r: vec3<u32>) -> Mark {
+    return Mark(place(p), d.w, r);
 }
 /*TOT*/
 @fragment
@@ -448,8 +468,8 @@ fn fs_mark(i: Mark) {
     if (i.n & 7u) == 5u && ((f.mask[t.y >> 1u][((t.y & 1u) << 1u) | (t.x >> 5u)] >> (t.x & 31u)) & 1u) == 0u {
         return;
     }
-    let n = take(i.pos.xy, 1u);
-    if n + 1u >= f.max_nodes {
+    let n = take(i.pos.xy, i.r, 1u);
+    if n == 0u || n + 1u >= f.max_nodes {
         return;
     }
     let p = vec2<u32>(i.pos.xy);

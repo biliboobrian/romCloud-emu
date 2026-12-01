@@ -60,7 +60,10 @@ fn sort() {
     var fz = 0u;
     var fnn = 0u;
     var i = head;
-    while i != 0u {
+    // Borne de sûreté : une liste abîmée ne doit pas arrêter le processeur graphique.
+    var left = 20000u;
+    while i != 0u && left != 0u {
+        left -= 1u;
         let e = nodes[i];
         let z = key(e);
         let n = e.z >> 3u;
@@ -72,7 +75,8 @@ fn sort() {
         } else {
             var prev = first;
             var at = nodes[first].x;
-            while at != 0u {
+            while at != 0u && left != 0u {
+                left -= 1u;
                 let o = nodes[at];
                 if less(z, n, key(o), o.z >> 3u) {
                     break;
