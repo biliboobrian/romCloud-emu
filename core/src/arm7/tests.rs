@@ -556,3 +556,30 @@ fn vfp_arrondis() {
         }
     }
 }
+
+/// NEON : produits autour du plus petit normalisé (minuscules avant arrondi, normalisés après).
+#[test]
+fn neon_bord_des_denormalises() {
+    let mut p = Pair::new();
+    let mut rng = Rng(35);
+    let mut edge = 0;
+    for _ in 0..6000 {
+        let mut s = rng.regs();
+        for l in 0..4 {
+            // b proche de 2^-126 / a : le produit tombe à un ulp près du plus petit normalisé.
+            let a = (rng.u32() & 0x7F_FFFF) | (0x20 + rng.below(0x40)) << 23;
+            let b = (f32::from_bits(0x0080_0000) as f64 / f32::from_bits(a) as f64) as f32;
+            let b = (b.to_bits() as i64 + rng.below(5) as i64 - 2) as u32;
+            let x = f32::from_bits(a) as f64 * f32::from_bits(b) as f64;
+            edge += (x < f32::MIN_POSITIVE as f64 && x as f32 == f32::MIN_POSITIVE) as u32;
+            s.set_s(l, a);
+            s.set_s(4 + l, b ^ (rng.u32() & 0x8000_0000));
+        }
+        // vmul.f32 q8,q0,q1 ; vmla.f32 q9,q0,q1 ; vmls.f32 q10,q0,q1 ; vrecps.f32 q11,q0,q1 ; vrsqrts.f32 q12,q0,q1 ; svc
+        let w = [0xF340_0D52u32, 0xF240_2D52, 0xF260_4D52, 0xF240_6F52, 0xF260_8F52, 0xEF00_0005];
+        let code: Vec<u16> = w.iter().flat_map(|x| [*x as u16, (*x >> 16) as u16]).collect();
+        assert_eq!(p.run(BASE + 0x2000, &code, &s, &mut rng), Some(None));
+    }
+    println!("produits juste sous le plus petit normalisé : {edge}");
+    assert!(edge > 100);
+}
