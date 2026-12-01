@@ -2,9 +2,11 @@
 //! - `vertex` : lecture des sommets (traduite en code machine), transformations et éclairage ;
 //! - `tex` : décodage des textures et échantillonnage ;
 //! - `tev` : combineurs, traduits en code machine (interpréteur de référence pour les essais) ;
-//! - `raster` : dessin logiciel en plusieurs fils (trait `Backend`, pour un autre moyen de dessiner) ;
+//! - `raster` : dessin logiciel en plusieurs fils (référence des essais, et repli sans processeur graphique) ;
+//! - `gpu` : dessin par le processeur graphique ;
 //! - `copy` : copies de l'EFB vers une texture ou l'image affichée.
 pub mod copy;
+pub mod gpu;
 pub mod raster;
 pub mod tev;
 pub mod tex;
@@ -65,6 +67,9 @@ pub struct Gx {
     state: Option<Arc<DrawState>>,
     batch: Batch,
     pub back: Box<dyn Backend>,
+    /// Dessin par le processeur graphique, s'il y en a un.
+    pub gpu: Option<Box<gpu::Front>>,
+    gstate: bool,
     bounds: [u16; 4],
     flags: Flags,
     pub stats: Stats,
@@ -100,7 +105,9 @@ impl Gx {
             textures: Default::default(),
             state: None,
             batch: Batch::default(),
-            back: Box::new(Soft::new()),
+            back: Box::new(Soft::with_threads(1)),
+            gpu: None,
+            gstate: false,
             bounds: [0x3FF, 0, 0x3FF, 0],
             flags: Flags::default(),
             stats: Stats::default(),
@@ -113,6 +120,20 @@ impl Gx {
         g.bp[0x53] = 0x59_5000;
         g.bp[0x54] = 0x000015;
         g
+    }
+
+    /// Un registre a changé : réglages du dessin à refaire.
+    fn touch(&mut self) {
+        self.state = None;
+        self.gstate = false;
+    }
+
+    /// Dessin logiciel, avec ses fils (tant qu'il n'est pas demandé, il n'en a pas).
+    pub fn use_soft(&mut self) {
+        self.gpu = None;
+        self.back = Box::new(Soft::new());
+        self.back.programs().set_dir(self.cache.dir.as_deref());
+        self.touch();
     }
 
     /// Dossier où placer la mémoire exécutable.
@@ -253,6 +274,9 @@ impl Gx {
 
     fn xf_write(&mut self, a: usize, v: u32) {
         self.xf.write(a, v);
+        if let Some(g) = &mut self.gpu {
+            g.xf(a as u32, v);
+        }
         match a {
             0x1018 => self.cp.mtx[0] = v,
             0x1019 => self.cp.mtx[1] = v,
@@ -292,13 +316,14 @@ impl Gx {
                 self.copy(ram);
                 return;
             }
-            0x55 => {
+            0x55 | 0x56 => {
+                self.reset_bounds();
+                if a == 0x56 {
+                    self.bounds[2] = v as u16 & 0x3FF;
+                    self.bounds[3] = (v >> 10) as u16 & 0x3FF;
+                    return;
+                }
                 self.bounds = [v as u16 & 0x3FF, (v >> 10) as u16 & 0x3FF, self.bounds[2], self.bounds[3]];
-                return;
-            }
-            0x56 => {
-                self.bounds[2] = v as u16 & 0x3FF;
-                self.bounds[3] = (v >> 10) as u16 & 0x3FF;
                 return;
             }
             0x64 => return,
@@ -309,9 +334,10 @@ impl Gx {
                 let dst = dst & 0xF_FFFF;
                 let n = n.min(self.tmem.len() - dst);
                 if src + n <= ram.len() {
+                    self.need_ram(src, n, ram);
                     self.tmem[dst..dst + n].copy_from_slice(&ram[src..src + n]);
                 }
-                self.state = None;
+                self.touch();
                 return;
             }
             0x63 => {
@@ -320,6 +346,7 @@ impl Gx {
                 let (even, odd) = (((self.bp[0x61] & 0x7FFF) << 5) as usize, ((self.bp[0x62] & 0x7FFF) << 5) as usize);
                 let n = (v & 0x7FFF) as usize;
                 let rgba8 = v >> 15 & 3 == 3;
+                self.need_ram(src, n * if rgba8 { 64 } else { 32 }, ram);
                 for i in 0..n {
                     let (s, e, o) = if rgba8 { (src + 64 * i, even + 32 * i, odd + 32 * i) } else { (src + 32 * i, even + 32 * i, 0) };
                     if s + 64 <= ram.len() && e + 32 <= self.tmem.len() && o + 32 <= self.tmem.len() {
@@ -333,7 +360,7 @@ impl Gx {
             }
             0x66 => {
                 self.textures.invalidate();
-                self.state = None;
+                self.touch();
                 return;
             }
             0xE0..=0xE7 => {
@@ -358,7 +385,7 @@ impl Gx {
                 }
             }
         }
-        self.state = None;
+        self.touch();
     }
 
     /// Réglages du dessin (refaits si un registre a changé).
@@ -378,6 +405,15 @@ impl Gx {
         self.stats.draws += 1;
         self.stats.vertices += n as u64;
         let t = std::time::Instant::now();
+        if let Some(g) = &mut self.gpu {
+            if !self.gstate {
+                g.set_state(&self.bp, &self.tev_color, &self.tev_konst, &mut self.textures, &self.tmem, ram);
+                self.gstate = true;
+            }
+            g.draw(prim, l, &self.cp, data, n, ram, (self.bp[0] & 15) as usize);
+            self.stats.t_parse += t.elapsed().as_secs_f64();
+            return;
+        }
         let mut verts = std::mem::take(&mut self.verts);
         verts.clear();
         vertex::process(l, &self.cp, &mut self.xf, data, n, ram, (self.bp[0] & 15) as usize, &mut verts);
@@ -405,8 +441,23 @@ impl Gx {
             self.back.draw(&mut self.batch);
         }
     }
+    fn need_ram(&mut self, a: usize, n: usize, ram: &mut [u8]) {
+        if let Some(g) = &mut self.gpu {
+            g.need_ram(a, n, ram, &mut self.textures);
+        }
+    }
+    /// Les bornes vont être remises à zéro : les dessins d'avant ne comptent plus.
+    fn reset_bounds(&mut self) {
+        match &mut self.gpu {
+            Some(g) => g.reset_bounds(),
+            None => self.flush(),
+        }
+    }
     /// Dessine ce qui attend, jusqu'au bout.
     pub fn flush(&mut self) {
+        if self.gpu.is_some() {
+            return;
+        }
         let t = std::time::Instant::now();
         self.submit();
         let b = self.back.sync();
@@ -427,27 +478,61 @@ impl Gx {
         if self.dump.is_some_and(|d| d + 1 >= self.stats.copies && d <= self.stats.copies) {
             eprintln!("copie {:x} src {:x} {:x} dst {:x} pas {:x} pe {:x} effacement {:x} {:x} {:x} échelle {:x}", self.bp[0x52], self.bp[0x49], self.bp[0x4A], self.bp[0x4B], self.bp[0x4D], self.bp[0x43], self.bp[0x4F], self.bp[0x50], self.bp[0x51], self.bp[0x4E]);
         }
-        if let Some(d) = &self.dump_dir {
+        if let (Some(d), None) = (&self.dump_dir, &self.gpu) {
             // Essais : EFB avant chaque copie.
             let e = self.back.efb();
             let mut o = format!("P6 {EFB_W} {EFB_H} 255{}", 10u8 as char).into_bytes();
             o.extend(e.color.iter().flat_map(|c| [*c as u8, (*c >> 8) as u8, (*c >> 16) as u8]));
             let _ = std::fs::write(format!("{d}/{:05}_{:x}.ppm", self.stats.copies, self.bp[0x52]), o);
         }
-        copy::run(self, ram);
-        self.state = None;
+        match &mut self.gpu {
+            Some(g) => {
+                if let Some(x) = g.copy(&self.bp, ram, &mut self.textures) {
+                    self.xfb = Some(x);
+                }
+            }
+            None => copy::run(self, ram),
+        }
+        self.touch();
         self.stats.t_copy += t.elapsed().as_secs_f64();
     }
 
     pub fn bbox(&mut self, i: usize) -> u16 {
         self.flush();
+        if let Some(g) = &mut self.gpu {
+            let b = g.bounds();
+            for i in [0, 2] {
+                self.bounds[i] = self.bounds[i].min(b[i]);
+                self.bounds[i + 1] = self.bounds[i + 1].max(b[i + 1]);
+            }
+        }
         self.bounds[i & 3]
+    }
+
+    /// EFB entier, en pixels natifs (essais) : couleur, profondeur.
+    pub fn dump_efb(&mut self) -> (Vec<u32>, Vec<u32>) {
+        self.flush();
+        match &mut self.gpu {
+            Some(g) => {
+                let r = [0, 0, EFB_W as u32, EFB_H as u32];
+                (g.read_efb(r, false), g.read_efb(r, true))
+            }
+            None => {
+                let e = self.back.efb();
+                (e.color.clone(), e.z.clone())
+            }
+        }
     }
 
     pub fn peek(&mut self, x: u32, y: u32, z: bool, _ram: &mut [u8]) -> u32 {
         self.flush();
         if x as usize >= EFB_W || y as usize >= EFB_H {
             return 0;
+        }
+        if let Some(g) = &mut self.gpu {
+            let c = g.peek(x, y, z);
+            let c = if z { c } else { raster::quant(self.bp[0x43] & 7, c) };
+            return if z { c } else { c & 0xFF00_FF00 | c >> 16 & 0xFF | (c & 0xFF) << 16 };
         }
         let e = self.back.efb();
         let i = y as usize * EFB_W + x as usize;
@@ -462,6 +547,10 @@ impl Gx {
     pub fn poke(&mut self, x: u32, y: u32, z: bool, v: u32) {
         self.flush();
         if x as usize >= EFB_W || y as usize >= EFB_H {
+            return;
+        }
+        if let Some(g) = &mut self.gpu {
+            g.poke(x, y, z, v);
             return;
         }
         let e = self.back.efb();

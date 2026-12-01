@@ -32,6 +32,8 @@ pub struct GameCube {
     frames: u64,
     error: Option<String>,
     fps: f64,
+    /// Affichage gardé après l'arrêt du dessin par le processeur graphique.
+    view: Option<std::sync::Arc<crate::gpu_view::GpuView>>,
 }
 
 // SAFETY : la machine possède tout ce que ses pointeurs désignent.
@@ -76,6 +78,12 @@ impl GameCube {
         hw.cpu = &mut *engine.cpu;
         hw.next = *hw.when.iter().min().unwrap();
         hw.gx.cache_dir(dir);
+        // Dessin : processeur graphique s'il y en a un (GC_GPU=0 : logiciel).
+        let gpu = if std::env::var("GC_GPU").is_ok_and(|v| v == "0") { Err("dessin logiciel demandé".to_string()) } else { gx::gpu::Front::new(&gx::gpu::Opts::from_env(), dir) };
+        match gpu {
+            Ok(g) => hw.gx.gpu = Some(Box::new(g)),
+            Err(_) => hw.gx.use_soft(),
+        }
         hw.dsp.lle.dir = dir.map(Path::to_path_buf);
         if let Some(d) = dir.and_then(|d| std::fs::read(d.join("carte_a.raw")).ok()) {
             if d.len() == exi::CARD_SIZE {
@@ -84,7 +92,7 @@ impl GameCube {
         }
         let height = if pal { 576 } else { 480 };
         let fps = if pal { 50.0 } else { 60000.0 / 1001.0 };
-        Ok(Box::new(GameCube { engine, hw, dir: dir.map(Path::to_path_buf), title: String::new(), height, frame: vec![0xFF00_0000; WIDTH * height], frames: 0, error: None, fps }))
+        Ok(Box::new(GameCube { engine, hw, dir: dir.map(Path::to_path_buf), title: String::new(), height, frame: vec![0xFF00_0000; WIDTH * height], frames: 0, error: None, fps, view: None }))
     }
 
     /// Avance d'un champ vidéo.
@@ -103,13 +111,37 @@ impl GameCube {
         }
     }
 
-    /// Image affichée, lue de la mémoire vive (YUYV) selon les registres de VI.
-    fn scan_out(&mut self) {
+    /// Image de la trame, par le processeur graphique s'il l'a, sinon par `scan_out`.
+    fn show(&mut self) {
+        if self.hw.gx.gpu.is_none() {
+            self.scan_out();
+            if let Some(v) = &self.view {
+                v.upload(&self.frame, WIDTH as u32, self.height as u32);
+            }
+            return;
+        }
+        let scan = self.scan();
+        let mut g = self.hw.gx.gpu.take().unwrap();
+        let mut frame = std::mem::take(&mut self.frame);
+        let (w, h) = (WIDTH as u32, self.height as u32);
+        let hw = &*self.hw;
+        g.present(scan.as_ref(), &hw.ram, w, h, &mut frame, |f| scan_out(hw, h as usize, f));
+        self.frame = frame;
+        self.hw.gx.gpu = Some(g);
+        // Fil de dessin arrêté par une erreur : dessin logiciel, l'affichage gardé s'il y en a un.
+        if self.hw.gx.gpu.as_ref().is_some_and(|g| g.dead()) {
+            self.view = self.hw.gx.gpu.as_mut().and_then(|g| g.taken_view());
+            self.hw.gx.use_soft();
+            self.frame = vec![0xFF00_0000; WIDTH * self.height];
+        }
+    }
+
+    /// Ce que montre VI ; None si l'affichage est coupé.
+    fn scan(&self) -> Option<gx::gpu::Scan> {
         let h = &*self.hw;
         let r = &h.vi.r;
         if r[1] & 1 == 0 {
-            self.frame.fill(0xFF00_0000);
-            return;
+            return None;
         }
         let acv = h.vi_acv() as usize;
         let addr = |i: usize| {
@@ -117,33 +149,60 @@ impl GameCube {
             let a = v & 0xFF_FFFF;
             (if v & 0x1000_0000 != 0 { a << 5 } else { a }) as usize & 0x01FF_FFFF
         };
-        let (top, bot) = (addr(0x0E), addr(0x12));
-        let std = (r[0x24] & 0xFF) as usize * 32;
-        let wpl = ((r[0x24] >> 8) & 0x7F) as usize * 16;
-        let inter = h.vi_interlaced();
-        let lines = if inter { 2 * acv } else { acv };
-        let w = wpl.min(WIDTH);
-        let x0 = (WIDTH - w) / 2;
-        self.frame.fill(0xFF00_0000);
-        let double = !inter && acv <= 300;
+        let interlaced = h.vi_interlaced();
+        let lines = if interlaced { 2 * acv } else { acv };
+        let w = ((r[0x24] as usize >> 8 & 0x7F) * 16).min(WIDTH);
+        let double = !interlaced && acv <= 300;
         let shown = if double { 2 * lines } else { lines }.min(self.height);
-        let y0 = (self.height - shown) / 2;
-        for y in 0..shown {
-            let l = if double { y / 2 } else { y };
-            let base = if inter && l & 1 != 0 { bot } else { top };
-            let a = base + if inter { l / 2 } else { l } * std;
-            if a + 2 * w > RAM_SIZE as usize {
-                break;
-            }
-            let row = &mut self.frame[(y0 + y) * WIDTH + x0..][..w];
-            for (x, o) in row.chunks_exact_mut(2).enumerate() {
-                let s = &h.ram[a + 4 * x..a + 4 * x + 4];
-                let (u, v) = (s[1] as i32 - 128, s[3] as i32 - 128);
-                for (k, p) in o.iter_mut().enumerate() {
-                    let c = (s[2 * k] as i32 - 16) * 76310;
-                    let cl = |v: i32| (v >> 16).clamp(0, 255) as u32;
-                    *p = cl(c + 104635 * v + 32768) | cl(c - 25690 * u - 53294 * v + 32768) << 8 | cl(c + 132278 * u + 32768) << 16 | 0xFF00_0000;
-                }
+        Some(gx::gpu::Scan { top: addr(0x0E), bottom: addr(0x12), stride: (r[0x24] & 0xFF) as usize * 32, interlaced, double, x0: ((WIDTH - w) / 2) as u32, y0: ((self.height - shown) / 2) as u32, w: w as u32, shown: shown as u32, width: WIDTH as u32, height: self.height as u32 })
+    }
+
+    fn scan_out(&mut self) {
+        let mut f = std::mem::take(&mut self.frame);
+        scan_out(&self.hw, self.height, &mut f);
+        self.frame = f;
+    }
+}
+
+/// Image affichée, lue de la mémoire vive (YUYV) selon les registres de VI.
+fn scan_out(h: &Hw, height: usize, frame: &mut Vec<u32>) {
+    let r = &h.vi.r;
+    if r[1] & 1 == 0 {
+        frame.fill(0xFF00_0000);
+        return;
+    }
+    let acv = h.vi_acv() as usize;
+    let addr = |i: usize| {
+        let v = (r[i] as u32) << 16 | r[i + 1] as u32;
+        let a = v & 0xFF_FFFF;
+        (if v & 0x1000_0000 != 0 { a << 5 } else { a }) as usize & 0x01FF_FFFF
+    };
+    let (top, bot) = (addr(0x0E), addr(0x12));
+    let std = (r[0x24] & 0xFF) as usize * 32;
+    let wpl = ((r[0x24] >> 8) & 0x7F) as usize * 16;
+    let inter = h.vi_interlaced();
+    let lines = if inter { 2 * acv } else { acv };
+    let w = wpl.min(WIDTH);
+    let x0 = (WIDTH - w) / 2;
+    frame.fill(0xFF00_0000);
+    let double = !inter && acv <= 300;
+    let shown = if double { 2 * lines } else { lines }.min(height);
+    let y0 = (height - shown) / 2;
+    for y in 0..shown {
+        let l = if double { y / 2 } else { y };
+        let base = if inter && l & 1 != 0 { bot } else { top };
+        let a = base + if inter { l / 2 } else { l } * std;
+        if a + 2 * w > RAM_SIZE as usize {
+            break;
+        }
+        let row = &mut frame[(y0 + y) * WIDTH + x0..][..w];
+        for (x, o) in row.chunks_exact_mut(2).enumerate() {
+            let s = &h.ram[a + 4 * x..a + 4 * x + 4];
+            let (u, v) = (s[1] as i32 - 128, s[3] as i32 - 128);
+            for (k, p) in o.iter_mut().enumerate() {
+                let c = (s[2 * k] as i32 - 16) * 76310;
+                let cl = |v: i32| (v >> 16).clamp(0, 255) as u32;
+                *p = cl(c + 104635 * v + 32768) | cl(c - 25690 * u - 53294 * v + 32768) << 8 | cl(c + 132278 * u + 32768) << 16 | 0xFF00_0000;
             }
         }
     }
@@ -151,7 +210,9 @@ impl GameCube {
 
 impl Machine for GameCube {
     fn info(&self) -> SystemInfo {
-        SystemInfo { width: WIDTH as u32, height: self.height as u32, fps: self.fps, sample_rate: dsp::RATE }
+        // Sans affichage sur le processeur graphique, `frame` a la résolution interne.
+        let k = self.hw.gx.gpu.as_ref().map_or(1, |g| g.k);
+        SystemInfo { width: WIDTH as u32 * k, height: self.height as u32 * k, fps: self.fps, sample_rate: dsp::RATE }
     }
     fn run_frame(&mut self, buttons: u32) {
         self.hw.si.buttons = buttons;
@@ -163,7 +224,7 @@ impl Machine for GameCube {
         }
         self.run_field();
         self.frames += 1;
-        self.scan_out();
+        self.show();
     }
     fn frame(&self) -> &[u32] {
         &self.frame
@@ -180,10 +241,24 @@ impl Machine for GameCube {
         }
     }
     fn precompile(&mut self) -> usize {
-        0
+        self.hw.gx.gpu.as_mut().map_or(0, |g| g.precompile())
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        if let Some(g) = &mut self.hw.gx.gpu {
+            g.set_scale(k);
+            // Image de la taille annoncée, même avant la trame suivante.
+            let n = WIDTH * self.height * (g.k * g.k) as usize;
+            self.frame = vec![0xFF00_0000; n];
+        }
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.hw.gx.gpu.as_mut().map(|g| g.view())
     }
     fn flush(&mut self) {
         self.engine.save_cache();
+        if let Some(g) = &mut self.hw.gx.gpu {
+            g.save();
+        }
         if let Some(d) = &self.dir {
             if std::mem::take(&mut self.hw.exi.card.dirty) {
                 let t = d.join("carte_a.tmp");
@@ -208,6 +283,9 @@ impl Machine for GameCube {
             "{} : {} régions traduites ({} instructions, {:.1} s), {} du cache, {} blocs lents, {} attentes passées ; GX : {} dessins, {} sommets, {} triangles, {} copies, {} programmes TEV, {} textures ; sommets {:.2} s, dessin {:.2} s, copies {:.2} s",
             self.title, e.compiled, e.translated, e.compile_time, e.loaded, e.cpu.slow_ops, e.cpu.yields_skipped, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
         );
+        if let Some(r) = &h.gx.gpu {
+            o += &format!("\nGX sur le processeur graphique : {}", r.report());
+        }
         if h.dsp.lle.executed > 0 {
             o += &format!("
 DSP recompilé : {} instructions, pc {:04x}, {:?}", h.dsp.lle.executed, h.dsp.lle.c.s.pc, h.dsp.lle.c.log);
