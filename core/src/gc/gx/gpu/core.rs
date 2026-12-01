@@ -186,6 +186,14 @@ pub struct Core {
     sent: (usize, usize, usize),
     util: Util,
     bbox: Option<wgpu::Buffer>,
+    /// Suivi des pixels (opérations atomiques, lentes sur les processeurs mobiles) seulement de la remise à zéro à la
+    /// lecture ; `always` : le jeu relit sans remettre à zéro, suivi continu (`following` : commencé).
+    armed: bool,
+    always: bool,
+    following: bool,
+    /// Images affichées depuis la remise à zéro (au-delà de deux, le suivi cesse) ; dessins suivis depuis elle.
+    age: u32,
+    tracked: bool,
     /// Boîte englobante : suivie par le processeur graphique, ou rectangle des triangles.
     pub track: bool,
     rect: [u16; 4],
@@ -397,6 +405,11 @@ impl Core {
             sent: (0, 0, 0),
             util,
             bbox,
+            armed: false,
+            always: false,
+            following: false,
+            age: 0,
+            tracked: false,
             track,
             rect: NO_BOUNDS,
             readback,
@@ -441,7 +454,8 @@ impl Core {
             self.submit();
         }
         let mut key = st.key;
-        if self.bbox.is_some() && self.track {
+        if self.bbox.is_some() && self.track && (self.armed || self.always) {
+            self.tracked = true;
             key[G_DEPTH] |= D_BBOX | if st.zbefore { D_EARLY } else { 0 };
         }
         let mut u = st.u;
@@ -1053,6 +1067,15 @@ impl Core {
 
     /// Copie vers l'image affichée.
     pub fn xfb(&mut self, id: u64, c: &XfbParams, next: Option<&ClearParams>) {
+        if self.armed {
+            self.age += 1;
+            if self.age > 2 {
+                self.armed = false;
+                if let Some(c) = &mut self.cur {
+                    c.1 = None;
+                }
+            }
+        }
         let wipe = self.wipes(next);
         self.end_pass(wipe);
         let k = self.k;
@@ -1203,7 +1226,11 @@ impl Core {
     pub fn bounds(&mut self) -> [u16; 4] {
         let r = std::mem::replace(&mut self.rect, NO_BOUNDS);
         let Some(b) = self.bbox.clone() else { return r };
-        if !self.track {
+        // Lue sans remise à zéro depuis la lecture précédente : ce jeu demande un suivi continu.
+        let armed = std::mem::replace(&mut self.armed, false);
+        self.always |= self.track && !armed;
+        if !self.track || !armed && !self.following {
+            self.following = self.always;
             // Prochains dessins suivis ; ceux-ci : rectangle des triangles.
             self.track = true;
             self.end_pass(false);
@@ -1214,9 +1241,13 @@ impl Core {
             }
             return r;
         }
+        self.following = self.always;
         self.end_pass(false);
         let v = self.map(&b, 16);
         self.reset_bbox(&b);
+        if let Some(c) = &mut self.cur {
+            c.1 = None;
+        }
         let c = |x: u32| (x as i32).clamp(0, 0x3FF) as u16;
         [c(v[0]), c(v[1]), c(v[2]), c(v[3])]
     }
@@ -1226,6 +1257,15 @@ impl Core {
     /// Le jeu remet les bornes à zéro.
     pub fn reset_bounds(&mut self) {
         self.rect = NO_BOUNDS;
+        self.age = 0;
+        // Réglage du dessin en cours à refaire avec le suivi.
+        self.armed = true;
+        if let Some(c) = &mut self.cur {
+            c.1 = None;
+        }
+        if !std::mem::replace(&mut self.tracked, self.always) {
+            return;
+        }
         if let (Some(b), true) = (self.bbox.clone(), self.track) {
             self.submit();
             self.reset_bbox(&b);

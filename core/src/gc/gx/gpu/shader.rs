@@ -175,7 +175,7 @@ fn finish(s: &mut String, k: &Key) {
     let fmt = w & 7;
     let dual = w & O_DUAL != 0;
     if k[G_DEPTH] & D_BBOX != 0 {
-        s.push_str("    let pb = vec2<i32>(i.pos.xy * u.fogf.z);\n    atomicMin(&bb[0], pb.x);\n    atomicMax(&bb[1], pb.x);\n    atomicMin(&bb[2], pb.y);\n    atomicMax(&bb[3], pb.y);\n");
+        s.push_str("    let pb = vec2<i32>(i.pos.xy * u.fogf.z);\n    if pb.x < atomicLoad(&bb[0]) { atomicMin(&bb[0], pb.x); }\n    if pb.x > atomicLoad(&bb[1]) { atomicMax(&bb[1], pb.x); }\n    if pb.y < atomicLoad(&bb[2]) { atomicMin(&bb[2], pb.y); }\n    if pb.y > atomicLoad(&bb[3]) { atomicMax(&bb[3], pb.y); }\n");
     }
     let blend = w & O_BLEND != 0;
     if w & O_DST != 0 {

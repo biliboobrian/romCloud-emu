@@ -764,8 +764,11 @@ fn boite_englobante() {
     for i in 0..60 {
         // Un seul dessin à la fois ; sans test d'alpha tardif ni profondeur tirée d'une texture, la boîte est exacte.
         p.wipe(0, 0xFF_FFFF, 1);
-        p.bp(0x55, 0x3FF);
-        p.bp(0x56, 0x3FF);
+        // Dessins 40, 43, … : lecture sans remise à zéro depuis la précédente (la première seule peut être trop large).
+        if i < 40 || i % 3 != 1 {
+            p.bp(0x55, 0x3FF);
+            p.bp(0x56, 0x3FF);
+        }
         p.proj(false);
         p.layout(1, 0);
         for (a, v) in [(0u32, 1 << 4), (0x28, 0), (0xC0, 15 << 12 | 15 << 8 | 15 << 4 | 10 | 1 << 19), (0xC1, 7 << 13 | 7 << 10 | 7 << 7 | 5 << 4 | 1 << 19), (0xF6, 4), (0xF7, 14), (0xF3, 0x80 | 4 << 16 | 7 << 19), (0x40, 0x17), (0x41, 0x18), (0x42, 0), (0x43, 1), (0xF1, 0), (0xF5, 0)] {
@@ -779,7 +782,7 @@ fn boite_englobante() {
         p.tris(&v, false);
         p.run();
         let (a, b): (Vec<u16>, Vec<u16>) = ((0..4).map(|i| p.soft.bbox(i)).collect(), (0..4).map(|i| p.gpu.bbox(i)).collect());
-        if i == 0 {
+        if i == 0 || i == 40 {
             assert!(b[0] <= a[0] && b[1] >= a[1] && b[2] <= a[2] && b[3] >= a[3], "{a:?} {b:?}");
         } else {
             assert_eq!(a, b, "dessin {i}");

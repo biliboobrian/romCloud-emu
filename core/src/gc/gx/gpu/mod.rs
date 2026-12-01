@@ -200,6 +200,8 @@ pub struct FrontStats {
     pub copies: u64,
     pub ram_writes: u64,
     pub t_wait: f64,
+    /// Attentes des lectures de la boîte englobante.
+    pub t_bounds: f64,
 }
 
 pub struct Front {
@@ -224,6 +226,8 @@ pub struct Front {
     pub stats: FrontStats,
     pub name: String,
     last_show: Option<Show>,
+    /// Dessins depuis la dernière lecture ou remise à zéro de la boîte englobante.
+    drawn: bool,
 }
 
 /// Côté des carrés relus par les lectures du processeur dans l'EFB.
@@ -288,6 +292,7 @@ impl Front {
             stats: FrontStats::default(),
             name,
             last_show: None,
+            drawn: false,
         })
     }
 
@@ -339,6 +344,7 @@ impl Front {
         l.fetch_append(cp, data, n, ram, &mut self.pkt.verts);
         self.pkt.cmds.push(Cmd::Draw { prim, n: n as u32, ngen: ngen as u8 });
         self.stats.draws += 1;
+        self.drawn = true;
         if !self.peeks.is_empty() {
             self.peeks.clear();
         }
@@ -527,14 +533,22 @@ impl Front {
         self.ask(|t| Cmd::ReadEfb(r, z, t))
     }
     pub fn reset_bounds(&mut self) {
+        self.drawn = false;
         self.pkt.cmds.push(Cmd::ResetBounds);
     }
     pub fn bounds(&mut self) -> [u16; 4] {
+        // Les quatre registres se lisent à la suite : une seule attente.
+        if !std::mem::take(&mut self.drawn) {
+            return core::NO_BOUNDS;
+        }
         let r: Vec<u16> = {
+            let t = std::time::Instant::now();
             let (tx, rx) = channel();
             self.pkt.cmds.push(Cmd::Bounds(tx));
             self.send();
-            rx.recv().unwrap_or(core::NO_BOUNDS).to_vec()
+            let r = rx.recv().unwrap_or(core::NO_BOUNDS).to_vec();
+            self.stats.t_bounds += t.elapsed().as_secs_f64();
+            r
         };
         [r[0], r[1], r[2], r[3]]
     }
@@ -652,7 +666,7 @@ impl Front {
         let _ = self.tx.as_ref().map(|t| t.send(Box::new(p)));
         let s: String = rx.recv().unwrap_or_default();
         let f = &self.stats;
-        format!("{} ; {} réglages, {} dessins, {} copies, {} écrites en mémoire vive, attente {:.2} s ; {s}", self.name, f.states, f.draws, f.copies, f.ram_writes, f.t_wait)
+        format!("{} ; {} réglages, {} dessins, {} copies, {} écrites en mémoire vive, attente {:.2} s, boîtes {:.2} s ; {s}", self.name, f.states, f.draws, f.copies, f.ram_writes, f.t_wait, f.t_bounds)
     }
     /// Emplacement de la dernière image montrée (essais) : venait-elle du processeur graphique ?
     pub fn shown_on_gpu(&self) -> bool {
