@@ -12,7 +12,7 @@ pub mod interp;
 pub mod neon;
 pub mod recomp;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 #[cfg(test)]
 mod oracles;
 pub mod vfp;

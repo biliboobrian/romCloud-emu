@@ -768,7 +768,9 @@ fn one(d: &mut Dec, w: u64, pc: usize, p: &mut Program, br: &mut Vec<(usize, i64
                     }
                 }
             } else if op2 == 1 && b(53, 52) == 3 {
-                push(pred2(b(42, 41)), U::Kill);
+                // Le prédicat désigne les voies conservées : le test opposé, de 1 à 3.
+                let v = b(42, 41);
+                push([0, 5, 6, 1][v as usize & 3], U::Kill);
             } else if op2 == 4 && b(53, 52) == 2 {
                 // LIMM
                 let dst = d.dest(b(27, 21), b(33, 32), f(51), false, 7);
