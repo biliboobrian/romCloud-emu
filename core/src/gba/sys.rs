@@ -766,7 +766,7 @@ impl Sys {
         // Interruption déjà demandée : réveil aussitôt, un cycle plus tôt.
         if self.ie & self.iff != 0 {
             self.halted = false;
-            self.woken = 0;
+            self.woken = 2;
         }
     }
 
@@ -863,7 +863,7 @@ impl Sys {
         if self.stopped && self.ie & self.iff & (IRQ_KEYS | IRQ_SIO | 0x2000) != 0 {
             self.stopped = false;
             self.halted = false;
-            self.woken = 2;
+            self.woken = 3;
         }
         if p && self.ime {
             if self.irq_at == NEVER {
