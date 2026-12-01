@@ -162,6 +162,8 @@ pub struct Cache {
     /// Copies vers l'image affichée : une texture redemandée est revérifiée une fois par image.
     pub frame: u64,
     used: u64,
+    /// Dernière texture de chaque unité : (clé, génération, image).
+    last: [Option<((u32, u32, u32, u64), u64, u64, Arc<Texture>)>; 8],
     pub decoded: u64,
     pub hashed: u64,
 }
@@ -172,10 +174,22 @@ impl Cache {
     }
     /// `addr` : adresse en mémoire vive, ou None (TMEM : `src` et `odd` donnés).
     #[allow(clippy::too_many_arguments)]
-    pub fn get(&mut self, addr: u32, src: &[u8], odd: Option<&[u8]>, w: usize, h: usize, fmt: u32, levels: usize, tlut: &[u8], tf: u32) -> Arc<Texture> {
+    pub fn get(&mut self, unit: usize, addr: u32, src: &[u8], odd: Option<&[u8]>, w: usize, h: usize, fmt: u32, levels: usize, tlut: &[u8], tf: u32) -> Arc<Texture> {
         let indexed = matches!(fmt, 8 | 9 | 10);
         let th = if indexed { crate::jit::hash_fast(tlut) ^ tf as u64 } else { 0 };
         let key = (addr, (w as u32) << 16 | h as u32, fmt << 8 | levels as u32 | (odd.is_some() as u32) << 16, th);
+        if let Some((k, g, f, t)) = &self.last[unit & 7] {
+            if *k == key && *g == self.gen && *f == self.frame {
+                return t.clone();
+            }
+        }
+        let t = self.find(key, src, odd, w, h, fmt, levels, tlut, tf);
+        self.last[unit & 7] = Some((key, self.gen, self.frame, t.clone()));
+        t
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find(&mut self, key: (u32, u32, u32, u64), src: &[u8], odd: Option<&[u8]>, w: usize, h: usize, fmt: u32, levels: usize, tlut: &[u8], tf: u32) -> Arc<Texture> {
         self.used += 1;
         let used = self.used;
         if let Some(e) = self.map.get_mut(&key) {

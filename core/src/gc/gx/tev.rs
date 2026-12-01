@@ -535,6 +535,8 @@ struct Inner {
     map: HashMap<Key, Arc<Program>>,
     jit: Option<Jit>,
     dir: Option<std::path::PathBuf>,
+    /// Programme du dernier réglage.
+    last: Option<Arc<Program>>,
 }
 unsafe impl Send for Inner {}
 
@@ -548,8 +550,14 @@ impl Programs {
     }
     pub fn get(&self, k: &Key) -> Arc<Program> {
         let mut g = self.0.lock().unwrap();
-        if let Some(p) = g.map.get(k) {
-            return p.clone();
+        if let Some(p) = &g.last {
+            if p.key == *k {
+                return p.clone();
+            }
+        }
+        if let Some(p) = g.map.get(k).cloned() {
+            g.last = Some(p.clone());
+            return p;
         }
         if g.jit.is_none() {
             g.jit = Jit::new(g.dir.clone().as_deref(), 0).ok();

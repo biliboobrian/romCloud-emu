@@ -142,10 +142,10 @@ impl DrawState {
             let tex = if im1 >> 21 & 1 != 0 {
                 let (e, o) = (((im1 & 0x7FFF) << 5) as usize, ((im2 & 0x7FFF) << 5) as usize);
                 let odd = if f == 6 { Some(&tmem[o..]) } else { None };
-                cache.get(0xF000_0000 | e as u32, &tmem[e..], odd, w, h, f, levels, pal, tl >> 10 & 3)
+                cache.get(i, 0xF000_0000 | e as u32, &tmem[e..], odd, w, h, f, levels, pal, tl >> 10 & 3)
             } else {
                 let a = (im3 << 5) as usize & 0x01FF_FFE0;
-                cache.get(a as u32, ram.get(a..).unwrap_or(&[]), None, w, h, f, levels, pal, tl >> 10 & 3)
+                cache.get(i, a as u32, ram.get(a..).unwrap_or(&[]), None, w, h, f, levels, pal, tl >> 10 & 3)
             };
             *u = Some(Unit::new(tex, m0, m1));
         }

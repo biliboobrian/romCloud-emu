@@ -590,18 +590,17 @@ pub fn process(l: &Loader, cp: &CpRegs, xf: &mut Xf, data: &[u8], n: usize, ram:
     l.fetch(cp, data, n, ram, &mut tmp);
     let nchan = (xf.u[0x1009] & 3).min(2) as usize;
     let lights_used = (0..nchan).any(|i| (xf.u[0x100E + i] | xf.u[0x1010 + i]) & 2 != 0);
-    let lights: Vec<Light> = if lights_used {
-        (0..8)
-            .map(|i| {
-                let b = 0x600 + 16 * i;
-                let f = |o: usize| [xf.f[b + o], xf.f[b + o + 1], xf.f[b + o + 2]];
-                Light { col: reg_rgba(xf.u[b + 3]), a: f(4), k: f(7), pos: f(10), dir: f(13) }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let gens: Vec<(u32, u32)> = (0..ngen.min(8)).map(|i| (xf.u[0x1040 + i], xf.u[0x1050 + i])).collect();
+    let all: [Light; 8] = std::array::from_fn(|i| {
+        if !lights_used {
+            return Light { col: [0.0; 4], a: [0.0; 3], k: [0.0; 3], pos: [0.0; 3], dir: [0.0; 3] };
+        }
+        let b = 0x600 + 16 * i;
+        let f = |o: usize| [xf.f[b + o], xf.f[b + o + 1], xf.f[b + o + 2]];
+        Light { col: reg_rgba(xf.u[b + 3]), a: f(4), k: f(7), pos: f(10), dir: f(13) }
+    });
+    let lights = &all[..];
+    let gens: [(u32, u32); 8] = std::array::from_fn(|i| (xf.u[0x1040 + i], xf.u[0x1050 + i]));
+    let gens = &gens[..ngen.min(8)];
     let need_n = lights_used || gens.iter().any(|g| matches!(g.0 >> 7 & 31, 1 | 3 | 4) || g.0 >> 4 & 7 == 1);
     let dual = xf.u[0x1012] & 1 != 0;
     let proj: [f32; 6] = std::array::from_fn(|i| xf.f[0x1020 + i]);
@@ -629,7 +628,7 @@ pub fn process(l: &Loader, cp: &CpRegs, xf: &mut Xf, data: &[u8], n: usize, ram:
                 let mat = if k & 1 != 0 { vc } else { mr };
                 let amb = if k & 0x40 != 0 { vc } else { ar };
                 let mut t = o.col[c];
-                channel(k, mat, amb, &lights, p, nrm, r, &mut t);
+                channel(k, mat, amb, lights, p, nrm, r, &mut t);
                 o.col[c] = t;
             }
         }
