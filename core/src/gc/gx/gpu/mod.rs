@@ -555,8 +555,15 @@ impl Front {
         let g = &self.gpu;
         self.view.get_or_insert_with(|| Arc::new(GpuView::new(g.instance.clone(), g.adapter.clone(), g.device.clone(), g.queue.clone()))).clone()
     }
-    pub fn has_view(&self) -> bool {
-        self.view.is_some()
+    /// Affichage donné à l'application, s'il y en a un ; ses images en attente sont réputées faites.
+    pub fn taken_view(&mut self) -> Option<Arc<GpuView>> {
+        let v = self.view.take()?;
+        v.presented(u64::MAX >> 1);
+        Some(v)
+    }
+    /// Le fil de dessin s'est arrêté (erreur) : il faut dessiner autrement.
+    pub fn dead(&self) -> bool {
+        *self.done.0.lock().unwrap_or_else(|e| e.into_inner()) == u64::MAX
     }
 
     /// Image à composer d'après les registres VI ; None si elle n'est pas (ou plus) sur le processeur graphique.

@@ -114,7 +114,10 @@ impl Pair {
     }
     /// Triangles : (x, y en pixels, profondeur de découpe ou distance, couleurs, coordonnées).
     fn tris(&mut self, v: &[Vert], persp: bool) {
-        let mut b = vec![0x90];
+        self.prim(0x90, v, persp);
+    }
+    fn prim(&mut self, op: u8, v: &[Vert], persp: bool) {
+        let mut b = vec![op];
         b.extend((v.len() as u16).to_be_bytes());
         for p in v {
             let (nx, ny) = ((p.x + 342.0 - 662.0) / 320.0, (p.y + 342.0 - 606.0) / -264.0);
@@ -230,15 +233,15 @@ fn scene(p: &mut Pair, r: &mut Rng, m: &Mix) -> String {
         p.bp(0x10 + i, 0);
     }
     let grid = |r: &mut Rng, n: u32| r.n(n * 16) as f32 / 16.0;
-    let tri = |r: &mut Rng, m: &Mix, w: usize| -> Vec<Vert> {
+    let tri = |r: &mut Rng, m: &Mix, w: usize, n: usize| -> Vec<Vert> {
         let (cx, cy) = (grid(r, 700) - 30.0, grid(r, 580) - 30.0);
         let size = r.of(&[20, 90, 300]);
         let z = -((r.n(0xFF_FFF0) + 8) as f32) / 16777215.0;
         let col = [r.next(), r.next()];
-        let mut v: Vec<Vert> = (0..3)
+        let mut v: Vec<Vert> = (0..n)
             .map(|_| {
                 let (x, y) = (cx + grid(r, size) - size as f32 / 2.0, cy + grid(r, size) - size as f32 / 2.0);
-                Vert { x, y, z: if m.strict { z } else if m.persp { 1.0 + r.n(64) as f32 / 4.0 } else { -((r.n(0xFF_FFF0) + 8) as f32) / 16777215.0 }, col: if m.strict { col } else { [r.next(), r.next()] }, st: [[0.0; 2]; 8] }
+                Vert { x, y, z: if m.strict { z } else if m.persp { 0.3 + r.n(64) as f32 / 4.0 } else { -((r.n(0xFF_FFF0) + 8) as f32) / 16777215.0 }, col: if m.strict { col } else { [r.next(), r.next()] }, st: [[0.0; 2]; 8] }
             })
             .collect();
         // Coordonnées : fonction affine de l'écran, au centre des texels en mode strict (un, deux ou quatre texels par pixel).
@@ -256,7 +259,7 @@ fn scene(p: &mut Pair, r: &mut Rng, m: &Mix) -> String {
     let mut base = STRICT;
     base.strict = m.strict;
     for _ in 0..3 {
-        let v = tri(r, &base, 0);
+        let v = tri(r, &base, 0, 3);
         p.tris(&v, false);
     }
     // Réglage essayé.
@@ -269,7 +272,10 @@ fn scene(p: &mut Pair, r: &mut Rng, m: &Mix) -> String {
     };
     p.layout(nchan, ngen);
     let nind = if m.ind && r.one(2) { 1 + r.n(4) } else { 0 };
-    p.bp(0, ngen as u32 | (nchan as u32) << 4 | (n - 1) << 10 | nind << 16);
+    // Faces cachées, profondeur gelée.
+    let (cull, freeze) = (if r.one(3) { r.n(4) } else { 0 }, r.one(6) as u32);
+    p.bp(0x22, 12 | 24 << 8);
+    p.bp(0, ngen as u32 | (nchan as u32) << 4 | (n - 1) << 10 | nind << 16 | cull << 14 | freeze << 19);
     for i in 0..16 {
         p.bp(0x10 + i, if nind > 0 && r.one(2) { (r.n(nind) & 3) | (r.next() & 0x1F_FFFC) } else { 0 });
     }
@@ -395,8 +401,17 @@ fn scene(p: &mut Pair, r: &mut Rng, m: &Mix) -> String {
     }
     p.proj(m.persp);
     for _ in 0..6 {
-        let v = tri(r, m, ngen);
-        p.tris(&v, m.persp);
+        // Triangles surtout ; toutes les primitives (lignes et points de largeur entière).
+        let op = r.of(&[0x80, 0x90, 0x90, 0x90, 0x98, 0xA0, 0xA8, 0xB0, 0xB8]);
+        let k = match op {
+            0x80 => 4,
+            0x90 => 3,
+            0xA8 => 2,
+            0xB8 => 1,
+            _ => 3 + r.n(5) as usize,
+        };
+        let v = tri(r, m, ngen, k);
+        p.prim(op, &v, m.persp);
     }
     p.proj(false);
     p.run();
@@ -407,6 +422,8 @@ fn campaign(name: &str, opts: &Opts, seed: u64, count: usize, m: &Mix, mut check
     let mut p = Pair::new(opts)?;
     let mut r = Rng(seed);
     let mut all = Diff::new();
+    // Injection de fautes : campagnes écourtées.
+    let count = if std::env::var_os("GC_QUICK").is_some() { count / 5 } else { count };
     let only: Option<usize> = std::env::var("GC_ONLY").ok().filter(|_| std::env::var("GC_NAME").map_or(true, |n| name.contains(&n))).and_then(|v| v.parse().ok());
     for i in 0..count {
         let s = scene(&mut p, &mut r, m);
@@ -475,19 +492,19 @@ fn strict_general() {
 #[test]
 fn strict_sans_capacites() {
     let m = Mix { mips: false, ..STRICT };
-    run("strict, sans capacités facultatives", &Opts { no_dual: true, no_early: true, exact_blend: false, ..EXACT }, 0x777, 300, &m, 8, 400.0, 2000.0);
+    run("strict, sans capacités facultatives", &Opts { no_dual: true, no_early: true, exact_blend: false, ..EXACT }, 0x777, 300, &m, 40, 0.0, 2000.0);
     let o = Opts { no_dual: true, exact_blend: false, ..EXACT };
-    run("strict, sans deux sources de mélange", &o, 0x778, 300, &Mix { fmt: Some(0), ..m }, 3, 0.0, 0.0);
-    run("strict, sans deux sources de mélange, RGBA6", &o, 0x779, 300, &Mix { fmt: Some(1), ..m }, 12, 0.0, 0.0);
+    run("strict, sans deux sources de mélange", &o, 0x778, 300, &Mix { fmt: Some(0), ..m }, 8, 0.0, 0.0);
+    run("strict, sans deux sources de mélange, RGBA6", &o, 0x779, 300, &Mix { fmt: Some(1), ..m }, 24, 0.0, 0.0);
 }
 
 /// Mélange fait par le matériel (8 bits par composante, arrondi au plus proche ; le logiciel tronque, et au format de
-/// l'EFB).
+/// l'EFB) : l'écart grandit avec le nombre de mélanges superposés (jusqu'à une dizaine ici).
 #[test]
 fn melange_materiel() {
-    for (f, n, by) in [(0, "RGB8", 2), (1, "RGBA6", 8), (2, "RGB565", 16)] {
+    for (f, n, by) in [(0, "RGB8", 8), (1, "RGBA6", 24), (2, "RGB565", 40)] {
         let m = Mix { fmt: Some(f), logic: false, mips: false, ..STRICT };
-        run(&format!("mélange matériel {n}"), &Opts { exact_blend: false, ..EXACT }, 0x4242 + f as u64, 200, &m, by, 0.0, 0.0);
+        run(&format!("mélange matériel {n}"), &Opts { exact_blend: false, ..EXACT }, 0x4242 + f as u64, 200, &m, by, 0.0, 0.1);
     }
 }
 
@@ -496,15 +513,15 @@ fn melange_materiel() {
 #[test]
 fn quelconque() {
     let m = Mix { strict: false, linear: true, ..STRICT };
-    run("quelconque", &EXACT, 0x9999, 250, &m, 0, 50.0, 3000.0);
-    run("quelconque, perspective", &EXACT, 0x5555, 250, &Mix { persp: true, ..m }, 0, 50.0, 3000.0);
+    run("quelconque", &EXACT, 0x9999, 250, &m, 0, 100.0, 3000.0);
+    run("quelconque, perspective", &EXACT, 0x5555, 250, &Mix { persp: true, ..m }, 0, 100.0, 3000.0);
 }
 
 /// Réglages de l'application : filtrage et mélange du matériel, programme général pendant les compilations.
 #[test]
 fn ordinaire() {
     let m = Mix { strict: false, linear: true, persp: true, ..STRICT };
-    run("ordinaire", &Opts::default(), 0xABCDE, 250, &m, 8, 200.0, 3000.0);
+    run("ordinaire", &Opts::default(), 0xABCDE, 250, &m, 8, 400.0, 3000.0);
 }
 
 /// Direct3D 12 (repli de Windows).

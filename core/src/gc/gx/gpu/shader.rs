@@ -384,7 +384,7 @@ fn uber_body(s: &mut String, k: &Key, ng: usize) {
 "#,
         );
     }
-    s.push_str("    var z = i32(i.pos.z * 16777216.0);\n");
+    s.push_str("    var z = clamp(i32(i.pos.z * 16777216.0), 0, 0xFFFFFF);\n");
     if k[G_FOG] >> 5 & 3 != 0 {
         s.push_str("    let zk = (key.w[17].x >> 7u) & 3u;\n    var zt = (l.r << 16u) | (l.g << 8u) | l.b;\n    if zk == 0u { zt = l.a; } else if zk == 1u { zt = (l.a << 8u) | l.r; }\n");
     }
@@ -555,7 +555,7 @@ fn spec_body(s: &mut String, k: &Key, ng: usize) {
         let (p, q) = (t(w >> 5 & 7, "x"), t(w >> 8 & 7, "y"));
         writeln!(s, "    if !({p} {} {q}) {{ discard; }}", ["&&", "||", "!=", "=="][(w >> 11 & 3) as usize]).unwrap();
     }
-    s.push_str("    var z = i32(i.pos.z * 16777216.0);\n");
+    s.push_str("    var z = clamp(i32(i.pos.z * 16777216.0), 0, 0xFFFFFF);\n");
     let f = k[G_FOG];
     if f >> 5 & 3 != 0 {
         let l = format!("tx_{}", n - 1);

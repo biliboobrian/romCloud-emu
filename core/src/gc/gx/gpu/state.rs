@@ -58,6 +58,8 @@ pub struct Caps {
     pub dual: bool,
     pub early: bool,
     pub bbox: bool,
+    /// Profondeur hors bornes ramenée aux bornes, pixel par pixel (plan gelé).
+    pub clamp: bool,
     /// Filtrage calculé et mélange exact (essais).
     pub exact_tex: bool,
     pub exact_blend: bool,

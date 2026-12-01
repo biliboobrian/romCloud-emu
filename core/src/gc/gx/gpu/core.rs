@@ -234,7 +234,7 @@ impl Gpu {
         }
         let f = adapter.features();
         let want = |x: wgpu::Features| if f.contains(x) { x } else { wgpu::Features::empty() };
-        let features = want(wgpu::Features::PIPELINE_CACHE) | if opts.no_dual { wgpu::Features::empty() } else { want(wgpu::Features::DUAL_SOURCE_BLENDING) } | if opts.no_early { wgpu::Features::empty() } else { want(wgpu::Features::SHADER_EARLY_DEPTH_TEST) };
+        let features = want(wgpu::Features::PIPELINE_CACHE) | want(wgpu::Features::DEPTH_CLIP_CONTROL) | if opts.no_dual { wgpu::Features::empty() } else { want(wgpu::Features::DUAL_SOURCE_BLENDING) } | if opts.no_early { wgpu::Features::empty() } else { want(wgpu::Features::SHADER_EARLY_DEPTH_TEST) };
         let limits = adapter.limits();
         if limits.max_sampled_textures_per_shader_stage < 9 || limits.max_samplers_per_shader_stage < 8 || limits.max_texture_dimension_2d < 2048 {
             return Err("processeur graphique trop limité".into());
@@ -245,6 +245,7 @@ impl Gpu {
         let caps = Caps {
             dual: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             early: features.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST),
+            clamp: features.contains(wgpu::Features::DEPTH_CLIP_CONTROL),
             bbox: down.contains(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE),
             exact_tex: opts.exact_tex,
             exact_blend: opts.exact_blend,
@@ -353,7 +354,7 @@ impl Core {
         let am = |m: usize| [wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::Repeat, wgpu::AddressMode::MirrorRepeat, wgpu::AddressMode::ClampToEdge][m];
         let samplers = (0..16).map(|i| d.create_sampler(&wgpu::SamplerDescriptor { address_mode_u: am(i & 3), address_mode_v: am(i >> 2), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, mipmap_filter: wgpu::MipmapFilterMode::Linear, ..Default::default() })).collect();
         let dummy = texture(d, 1, 1, 1, COLOR, wgpu::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
-        let pipes = Pipes::new(d, &g.adapter.get_info(), pl, g.cache_ok, dir, super::caps_tag(&g.caps));
+        let pipes = Pipes::new(d, &g.adapter.get_info(), pl, g.cache_ok, dir, g.caps.clamp, super::caps_tag(&g.caps));
         let readback = (d.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: 4 << 20, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), 4 << 20);
         let zero = Scr { x: 0.0, y: 0.0, z: 0.0, iw: 1.0, p: [0; 2] };
         let efb = make_efb(d, 16, 16, k);
@@ -568,7 +569,7 @@ impl Core {
             over.clear();
         }
         let boxed = if follow { self.runs.last().and_then(|r| r.dst) } else { None };
-        let mut d = Emit { st: &st, vp, k: self.k, stride, first, rect: NO_BOUNDS, dst, boxed, over, splits: Vec::new() };
+        let mut d = Emit { st: &st, vp, k: self.k, clamp: self.g.caps.clamp, stride, first, rect: NO_BOUNDS, dst, boxed, over, splits: Vec::new() };
         match prim {
             5..=7 => self.wide(&mut d, prim, v),
             _ => {
@@ -1264,6 +1265,7 @@ fn overlap(a: &[[i32; 2]; 3], b: &[[i32; 2]; 3]) -> bool {
 /// Triangles d'un dessin.
 struct Emit<'a> {
     st: &'a GState,
+    clamp: bool,
     vp: [f32; 6],
     k: u32,
     stride: usize,
@@ -1363,7 +1365,10 @@ impl Emit<'_> {
     fn emit(&self, out: &mut Vec<u32>, v: &OutVertex, s: &Scr, z: Option<f32>) -> u32 {
         let i = out.len() / self.stride;
         let (x, y) = (s.x, s.y);
-        let z = z.unwrap_or(s.z).clamp(0.0, 16777215.0) / 16777216.0;
+        let z = match z {
+            Some(z) if self.clamp => z,
+            z => z.unwrap_or(s.z).clamp(0.0, 16777215.0),
+        } / 16777216.0;
         out.extend_from_slice(&[x.to_bits(), y.to_bits(), z.to_bits()]);
         for c in 0..nchan(&self.st.key) {
             let b = |j: usize| ((v.col[c][j].clamp(0.0, 255.0) + 0.5) as u32) << (8 * j);

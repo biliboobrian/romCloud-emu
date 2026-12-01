@@ -52,7 +52,7 @@ fn read(@builtin(global_invocation_id) g: vec3<u32>) {
     if q.x >= d.x || q.y >= d.y {
         out[i] = select(p.b.z, p.b.w, p.b.y != 0u);
     } else if p.b.y != 0u {
-        out[i] = u32(textureLoad(dep, q, 0) * 16777216.0);
+        out[i] = min(u32(textureLoad(dep, q, 0) * 16777216.0), 0xFFFFFFu);
     } else {
         out[i] = pack4x8unorm(textureLoad(ta, q, 0));
     }

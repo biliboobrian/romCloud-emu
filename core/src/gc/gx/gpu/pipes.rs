@@ -25,6 +25,7 @@ struct Shared {
     device: wgpu::Device,
     layout: wgpu::PipelineLayout,
     cache: Option<wgpu::PipelineCache>,
+    clamp: bool,
     w: Mutex<Work>,
     start: Condvar,
     done: Condvar,
@@ -117,7 +118,7 @@ fn build(s: &Shared, k: &Key) -> wgpu::RenderPipeline {
         label: Some("gx"),
         layout: Some(&s.layout),
         vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[Some(wgpu::VertexBufferLayout { array_stride: off, step_mode: wgpu::VertexStepMode::Vertex, attributes: &at })] },
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: wgpu::PrimitiveState { unclipped_depth: s.clamp, ..Default::default() },
         depth_stencil: Some(depth_state(k)),
         multisample: Default::default(),
         fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: COLOR, blend: blend_state(k), write_mask: mask })] }),
@@ -127,7 +128,7 @@ fn build(s: &Shared, k: &Key) -> wgpu::RenderPipeline {
 }
 
 impl Pipes {
-    pub fn new(device: &wgpu::Device, info: &wgpu::AdapterInfo, layout: wgpu::PipelineLayout, cache_ok: bool, dir: Option<&std::path::Path>, caps_tag: u32) -> Pipes {
+    pub fn new(device: &wgpu::Device, info: &wgpu::AdapterInfo, layout: wgpu::PipelineLayout, cache_ok: bool, dir: Option<&std::path::Path>, clamp: bool, caps_tag: u32) -> Pipes {
         let cache_path = match (cache_ok, dir, wgpu::util::pipeline_cache_key(info)) {
             (true, Some(d), Some(key)) => Some(d.join(format!("gx_{key}_{:08x}", crate::jit::hash_fast(format!("{}|{}", info.driver, info.driver_info).as_bytes()) as u32))),
             _ => None,
@@ -137,7 +138,7 @@ impl Pipes {
             // SAFETY : données écrites par `get_data` d'un cache précédent (ou rien) ; cache vide si elles ne conviennent pas.
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("gx"), data: data.as_deref(), fallback: true }) }
         });
-        let s = Arc::new(Shared { device: device.clone(), layout, cache, w: Default::default(), start: Condvar::new(), done: Condvar::new() });
+        let s = Arc::new(Shared { device: device.clone(), layout, cache, clamp, w: Default::default(), start: Condvar::new(), done: Condvar::new() });
         let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(1, 4);
         for _ in 0..n {
             let s = s.clone();

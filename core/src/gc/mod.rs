@@ -32,6 +32,8 @@ pub struct GameCube {
     frames: u64,
     error: Option<String>,
     fps: f64,
+    /// Affichage gardé après l'arrêt du dessin par le processeur graphique.
+    view: Option<std::sync::Arc<crate::gpu_view::GpuView>>,
 }
 
 // SAFETY : la machine possède tout ce que ses pointeurs désignent.
@@ -90,7 +92,7 @@ impl GameCube {
         }
         let height = if pal { 576 } else { 480 };
         let fps = if pal { 50.0 } else { 60000.0 / 1001.0 };
-        Ok(Box::new(GameCube { engine, hw, dir: dir.map(Path::to_path_buf), title: String::new(), height, frame: vec![0xFF00_0000; WIDTH * height], frames: 0, error: None, fps }))
+        Ok(Box::new(GameCube { engine, hw, dir: dir.map(Path::to_path_buf), title: String::new(), height, frame: vec![0xFF00_0000; WIDTH * height], frames: 0, error: None, fps, view: None }))
     }
 
     /// Avance d'un champ vidéo.
@@ -112,7 +114,11 @@ impl GameCube {
     /// Image de la trame, par le processeur graphique s'il l'a, sinon par `scan_out`.
     fn show(&mut self) {
         if self.hw.gx.gpu.is_none() {
-            return self.scan_out();
+            self.scan_out();
+            if let Some(v) = &self.view {
+                v.upload(&self.frame, WIDTH as u32, self.height as u32);
+            }
+            return;
         }
         let scan = self.scan();
         let mut g = self.hw.gx.gpu.take().unwrap();
@@ -122,6 +128,12 @@ impl GameCube {
         g.present(scan.as_ref(), &hw.ram, w, h, &mut frame, |f| scan_out(hw, h as usize, f));
         self.frame = frame;
         self.hw.gx.gpu = Some(g);
+        // Fil de dessin arrêté par une erreur : dessin logiciel, l'affichage gardé s'il y en a un.
+        if self.hw.gx.gpu.as_ref().is_some_and(|g| g.dead()) {
+            self.view = self.hw.gx.gpu.as_mut().and_then(|g| g.taken_view());
+            self.hw.gx.use_soft();
+            self.frame = vec![0xFF00_0000; WIDTH * self.height];
+        }
     }
 
     /// Ce que montre VI ; None si l'affichage est coupé.

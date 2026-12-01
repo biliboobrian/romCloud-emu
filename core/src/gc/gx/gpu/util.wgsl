@@ -39,7 +39,7 @@ fn raw(x: u32, y: u32) -> vec4<i32> {
     let out = q.x >= d.x || q.y >= d.y;
     if (p.b.y & 4u) != 0u {
         var z = p.b.w;
-        if !out { z = u32(textureLoad(dep, q, 0) * 16777216.0); }
+        if !out { z = min(u32(textureLoad(dep, q, 0) * 16777216.0), 0xFFFFFFu); }
         return vec4<i32>(i32(z >> 16u), i32((z >> 8u) & 255u), i32(z & 255u), 255);
     }
     if out { return bytes(unpack4x8unorm(p.b.z)); }
