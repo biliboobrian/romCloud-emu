@@ -113,9 +113,9 @@ impl Hw {
         let mut vi = Vi { r: [0; 0x80], half: 0, at: 0, step: 1, fields: 0 };
         // Valeurs de démarrage : NTSC ou PAL entrelacé.
         let init: &[(usize, u32)] = if pal {
-            &[(0x00, 0x11F5_0101), (0x04, 0x4B6A_01B0), (0x08, 0x02F8_5640), (0x0C, 0x0001_0023), (0x10, 0x0000_0024)]
+            &[(0x00, 0x11F5_0101), (0x04, 0x4B6A_01B0), (0x08, 0x02F8_5640), (0x0C, 0x0001_0023), (0x10, 0x0000_0024), (0x30, 0x1139_01B1), (0x34, 0x1001_0001)]
         } else {
-            &[(0x00, 0x0F06_0001), (0x04, 0x4769_01AD), (0x08, 0x02EA_5140), (0x0C, 0x0003_0018), (0x10, 0x0002_0019)]
+            &[(0x00, 0x0F06_0001), (0x04, 0x4769_01AD), (0x08, 0x02EA_5140), (0x0C, 0x0003_0018), (0x10, 0x0002_0019), (0x30, 0x1107_01AE), (0x34, 0x1001_0001)]
         };
         for &(o, v) in init {
             vi.r[o / 2] = (v >> 16) as u16;
@@ -758,6 +758,8 @@ impl Hw {
 pub unsafe fn bus_read(ctx: *mut std::ffi::c_void, pa: u32, n: u32) -> u64 {
     let h = unsafe { &mut *(ctx as *mut Hw) };
     let v = h.read(pa, n);
+    // Durée d'une lecture hors cache.
+    unsafe { (*h.cpu).left -= 50 };
     if h.trace && pa >> 16 == 0x0C00 && !matches!(pa >> 8 & 0xFF, 0x20 | 0x00) {
         eprintln!("[{:08x}] lit {pa:08x} = {v:x}", unsafe { (*h.cpu).s.pc });
     }

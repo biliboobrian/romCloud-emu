@@ -584,6 +584,8 @@ struct Em<'a> {
     sig_tail: SigRef,
     blocks: std::collections::HashMap<u32, Block>,
     idle: bool,
+    /// Boucle d'attente : un registre matériel a été lu dans ce tour (I32).
+    idle_io: Variable,
 }
 
 pub fn build(isa: &dyn TargetIsa, region: &Region, mode: Mode) -> Function {
@@ -630,6 +632,7 @@ pub fn build(isa: &dyn TargetIsa, region: &Region, mode: Mode) -> Function {
     let left = b.declare_var(I32);
     let l = b.ins().load(I32, fl, ctx, O_LEFT);
     b.def_var(left, l);
+    let idle_io = b.declare_var(I32);
     let mut blocks = std::collections::HashMap::new();
     for bb in &region.bbs {
         blocks.insert(bb.pc, b.create_block());
@@ -661,6 +664,7 @@ pub fn build(isa: &dyn TargetIsa, region: &Region, mode: Mode) -> Function {
         sig_tail,
         blocks,
         idle: false,
+        idle_io,
     };
     for bb in &region.bbs {
         let blk = e.blocks[&bb.pc];
@@ -687,6 +691,10 @@ pub fn build(isa: &dyn TargetIsa, region: &Region, mode: Mode) -> Function {
         let n = e.k(bb.n * mode.cpi);
         let l = e.b.ins().isub(l, n);
         e.b.def_var(left, l);
+        if e.idle {
+            let z = e.k(0);
+            e.b.def_var(idle_io, z);
+        }
         let mut done = false;
         for i in 0..bb.n {
             let pc = bb.pc.wrapping_add(4 * i);
@@ -846,9 +854,10 @@ impl Em<'_> {
             self.flush_fprf();
             if self.idle {
                 // Boucle d'attente : le reste de la tranche est passé d'un coup.
-                let left = self.left;
-                let z = self.k(0);
-                self.b.def_var(left, z);
+                let (left, io) = (self.left, self.idle_io);
+                let (l, f, z) = (self.b.use_var(left), self.b.use_var(io), self.k(0));
+                let l = self.b.ins().select(f, l, z);
+                self.b.def_var(left, l);
             }
             self.b.ins().jump(blk, &[]);
             return;
@@ -1007,6 +1016,10 @@ impl Em<'_> {
         let (c, k) = (self.ctx, self.k(n));
         let v = self.call(self.sig_load, H_LOAD, &[c, ea, k]).unwrap();
         self.after_slow();
+        if self.idle {
+            let (io, one) = (self.idle_io, self.k(1));
+            self.b.def_var(io, one);
+        }
         let v = if n == 8 { v } else { self.b.ins().ireduce(I32, v) };
         self.b.ins().jump(join, &[BlockArg::Value(v)]);
         self.b.switch_to_block(join);

@@ -308,7 +308,7 @@ impl Loader {
                 }
                 Kind::Col(i) => {
                     let (s, so) = src[0];
-                    let mut byte = |b: &mut FunctionBuilder, k: i32| b.ins().uload8(I32, fl, s, so + k);
+                    let byte = |b: &mut FunctionBuilder, k: i32| b.ins().uload8(I32, fl, s, so + k);
                     let pack = |b: &mut FunctionBuilder, c: [Value; 4]| {
                         let mut v = c[0];
                         for (k, x) in c.into_iter().enumerate().skip(1) {

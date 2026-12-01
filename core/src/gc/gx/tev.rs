@@ -471,7 +471,7 @@ pub fn build(k: &Key, isa: &dyn TargetIsa) -> Function {
     for (j, v) in o.into_iter().enumerate() {
         m.b.ins().store(MemFlagsData::trusted(), v, c, (offset_of!(Ctx, out) + 16 * j) as i32);
     }
-    let mut t = |m: &mut Em, f: u8, i: usize| -> Value {
+    let t = |m: &mut Em, f: u8, i: usize| -> Value {
         let x = m.splat_at(offset_of!(Ctx, refs) + 2 * i);
         let cc = match f {
             0 => return m.k(0),

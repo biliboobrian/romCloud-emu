@@ -82,6 +82,7 @@ impl GameCube {
         self.hw.field = false;
         while !self.hw.field && self.error.is_none() {
             let t = self.hw.next;
+            if self.hw.trace && self.frames == 8 { eprintln!("now {} next {} pc {:08x} left {} {:?}", self.engine.cpu.now(), t, self.engine.cpu.s.pc, self.engine.cpu.left, self.hw.when); }
             if let Err(e) = self.engine.run(t) {
                 self.error = Some(e);
             }
@@ -211,6 +212,12 @@ impl Machine for GameCube {
         }
         if let Some(x) = &self.error {
             o += &format!("\nERREUR : {x}");
+        }
+        if let Some(a) = std::env::var("GC_PEEK").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()) {
+            for i in 0..48u32 {
+                let p = (a as usize & 0x01FF_FFFC) + 4 * i as usize;
+                o += &format!("{}{:08x}", if i % 8 == 0 { "\n" } else { " " }, be32(&h.ram, p));
+            }
         }
         o += &format!("\npc {:08x} lr {:08x} msr {:08x} fpscr {:08x} hid2 {:08x} ; champs {} ; intsr {:x} intmr {:x}", e.cpu.s.pc, e.cpu.s.lr, e.cpu.s.msr, e.cpu.s.fpscr, e.cpu.sprs[crate::ppc::SPR_HID2], h.vi.fields, h.intsr, h.intmr);
         o
