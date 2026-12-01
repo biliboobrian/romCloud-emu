@@ -95,6 +95,8 @@ pub struct Kernel {
     pub audio: misc::Audio,
     /// Microsecondes depuis 1970 au démarrage.
     pub rtc: u64,
+    /// Zone morte, inclinaison, magnétomètre, angle (f32).
+    pub motion: [u32; 4],
     pub ctrl_mode: u32,
     pub touch_on: [bool; 2],
     pub dialogs: misc::Dialogs,
@@ -118,6 +120,7 @@ impl Kernel {
             display: Display { base: 0, pitch: 960, format: 0, w: 960, h: 544, next: None, flips: 0, callbacks: Vec::new() },
             audio: misc::Audio::new(),
             rtc: secs * 1_000_000,
+            motion: [1, 1, 0, 0],
             ctrl_mode: 0,
             touch_on: [false; 2],
             dialogs: misc::Dialogs::default(),

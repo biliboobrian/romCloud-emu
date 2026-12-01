@@ -902,6 +902,134 @@ fn not_found(_: &mut Vita) -> u32 {
 
 // --- Mouvement ---
 
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+fn format_date(v: &mut Vita, zone: i32, rfc2822: bool) -> u32 {
+    let (p, t) = (v.a(0), v.mem.r64(v.a(1)));
+    let us = t.wrapping_sub(EPOCH) as i64 + zone as i64 * 60_000_000;
+    let (d, r) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
+    let (y, mo, da) = civil(d);
+    let s = r / 1_000_000;
+    let (sign, z) = (if zone < 0 { '-' } else { '+' }, zone.unsigned_abs());
+    let hms = format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    let txt = if rfc2822 {
+        let w = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][d.rem_euclid(7) as usize];
+        format!("{w}, {da:02} {} {y:04} {hms} {sign}{:02}{:02}", MONTHS[mo as usize - 1], z / 60, z % 60)
+    } else {
+        let z = if zone == 0 { "Z".into() } else { format!("{sign}{:02}:{:02}", z / 60, z % 60) };
+        format!("{y:04}-{mo:02}-{da:02}T{hms}.{:02}{z}", r % 1_000_000 / 10_000)
+    };
+    for (i, b) in txt.bytes().chain([0]).enumerate() {
+        v.mem.w8(p.wrapping_add(i as u32), b);
+    }
+    0
+}
+fn fmt2822(v: &mut Vita) -> u32 {
+    format_date(v, v.a(2) as i32, true)
+}
+fn fmt2822_local(v: &mut Vita) -> u32 {
+    format_date(v, 0, true)
+}
+fn fmt3339(v: &mut Vita) -> u32 {
+    format_date(v, v.a(2) as i32, false)
+}
+fn fmt3339_local(v: &mut Vita) -> u32 {
+    format_date(v, 0, false)
+}
+/// Date RFC 3339, ou RFC 2822 : microsecondes depuis 1970, en temps universel.
+pub fn parse_date(t: &str) -> Option<i64> {
+    let zone = |z: &str| -> Option<i64> {
+        if matches!(z, "Z" | "z" | "" | "GMT" | "UT") {
+            return Some(0);
+        }
+        let d: String = z.get(1..)?.chars().filter(char::is_ascii_digit).collect();
+        let m = d.get(..2)?.parse::<i64>().ok()? * 60 + d.get(2..4)?.parse::<i64>().ok()?;
+        Some(if z.starts_with('-') { -m } else { m })
+    };
+    let hms = |h: &str| -> Option<i64> {
+        let p: Vec<i64> = h.split(':').map(|x| x.parse().ok()).collect::<Option<_>>()?;
+        Some(p.first()? * 3600 + p.get(1)? * 60 + p.get(2).unwrap_or(&0))
+    };
+    if t.as_bytes().get(4) == Some(&b'-') {
+        let n = |a: usize, b: usize| t.get(a..b)?.parse::<i64>().ok();
+        let (d, s) = (days(n(0, 4)?, n(5, 7)?, n(8, 10)?), hms(t.get(11..19)?)?);
+        let mut r = t.get(19..)?;
+        let mut us = 0;
+        if let Some(x) = r.strip_prefix('.') {
+            let k = x.find(|c: char| !c.is_ascii_digit()).unwrap_or(x.len());
+            us = format!("{:0<6}", &x[..k]).get(..6)?.parse::<i64>().ok()?;
+            r = &x[k..];
+        }
+        return Some((d * 86400 + s - zone(r)? * 60) * 1_000_000 + us);
+    }
+    let w: Vec<&str> = t.split_whitespace().filter(|x| !x.ends_with(',')).collect();
+    let m = MONTHS.iter().position(|x| w.get(1).is_some_and(|y| y.eq_ignore_ascii_case(x)))? as i64 + 1;
+    let d = days(w.get(2)?.parse().ok()?, m, w[0].parse().ok()?);
+    Some((d * 86400 + hms(w.get(3)?)? - zone(w.get(4).unwrap_or(&""))? * 60) * 1_000_000)
+}
+fn rtc_parse(v: &mut Vita) -> u32 {
+    let p = v.a(0);
+    match parse_date(&v.mem.cstr(v.a(1))) {
+        Some(t) => {
+            v.mem.w64(p, (t as u64).wrapping_add(EPOCH));
+            0
+        }
+        None => 0x8025_100D,
+    }
+}
+/// Réglages des capteurs : 0 zone morte, 1 correction d'inclinaison, 2 magnétomètre ; puis l'angle.
+fn deadband_set(v: &mut Vita) -> u32 {
+    v.k.motion[0] = (v.a(0) != 0) as u32;
+    0
+}
+fn deadband_get(v: &mut Vita) -> u32 {
+    v.k.motion[0]
+}
+fn tilt_set(v: &mut Vita) -> u32 {
+    v.k.motion[1] = (v.a(0) != 0) as u32;
+    0
+}
+fn tilt_get(v: &mut Vita) -> u32 {
+    v.k.motion[1]
+}
+fn magneto_on(v: &mut Vita) -> u32 {
+    v.k.motion[2] = 1;
+    0
+}
+fn magneto_off(v: &mut Vita) -> u32 {
+    v.k.motion[2] = 0;
+    0
+}
+fn magneto_get(v: &mut Vita) -> u32 {
+    v.k.motion[2]
+}
+fn angle_set(v: &mut Vita) -> u32 {
+    v.k.motion[3] = v.fa(0).to_bits();
+    0
+}
+fn angle_get(v: &mut Vita) -> u32 {
+    let x = v.k.motion[3];
+    v.e.cpu.s.set_s(0, x);
+    x
+}
+fn orientation(v: &mut Vita) -> u32 {
+    let p = v.a(0);
+    v.mem.slice_mut(p, 12).fill(0);
+    v.mem.w32(p + 8, 1.0f32.to_bits());
+    0
+}
+fn motion_sensor(v: &mut Vita) -> u32 {
+    let (p, n) = (v.a(0), v.a(1).min(64));
+    let t = v.now_us();
+    v.mem.slice_mut(p, 64 * n).fill(0);
+    for i in 0..n {
+        let q = p + 64 * i;
+        v.mem.w32(q + 8, (-1.0f32).to_bits());
+        v.mem.w32(q + 36, t as u32);
+        v.mem.w32(q + 40, i);
+        v.mem.w64(q + 48, t);
+    }
+    0
+}
 fn motion_state(v: &mut Vita) -> u32 {
     let p = v.a(0);
     let t = v.now_us();
@@ -1145,11 +1273,23 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceMotionStopSampling", zero),
     ("sceMotionGetState", motion_state),
     ("sceMotionReset", zero),
-    ("sceMotionSetAngleThreshold", zero),
-    ("sceMotionSetDeadband", zero),
-    ("sceMotionSetTiltCorrection", zero),
-    ("sceMotionMagnetometerOn", zero),
-    ("sceMotionMagnetometerOff", zero),
+    ("sceMotionSetAngleThreshold", angle_set),
+    ("sceMotionGetAngleThreshold", angle_get),
+    ("sceMotionSetDeadband", deadband_set),
+    ("sceMotionGetDeadband", deadband_get),
+    ("sceMotionSetTiltCorrection", tilt_set),
+    ("sceMotionGetTiltCorrection", tilt_get),
+    ("sceMotionMagnetometerOn", magneto_on),
+    ("sceMotionMagnetometerOff", magneto_off),
+    ("sceMotionGetMagnetometerState", magneto_get),
+    ("sceMotionGetBasicOrientation", orientation),
+    ("sceMotionGetSensorState", motion_sensor),
+    ("sceRtcFormatRFC2822", fmt2822),
+    ("sceRtcFormatRFC2822LocalTime", fmt2822_local),
+    ("sceRtcFormatRFC3339", fmt3339),
+    ("sceRtcFormatRFC3339LocalTime", fmt3339_local),
+    ("sceRtcParseDateTime", rtc_parse),
+    ("sceRtcParseRFC3339", rtc_parse),
     ("sceScreenShotDisable", zero),
     ("sceScreenShotEnable", zero),
     ("sceScreenShotSetOverlayImage", zero),
