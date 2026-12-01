@@ -393,24 +393,27 @@ impl Gx {
         self.batch.add(&state, prim, &verts, &self.xf);
         self.verts = verts;
         self.stats.t_parse += t.elapsed().as_secs_f64();
-        if self.batch.len() > 60_000 {
-            self.flush();
+        // Assez de triangles et dessin précédent fini : le dessin avance pendant que le processeur continue.
+        if self.batch.len() > 60_000 || (self.batch.len() > 400 && self.back.idle()) {
+            self.submit();
         }
     }
 
-    /// Dessine ce qui attend.
-    pub fn flush(&mut self) {
-        if self.batch.is_empty() {
-            return;
+    fn submit(&mut self) {
+        if !self.batch.is_empty() {
+            self.stats.triangles += self.batch.len() as u64;
+            self.back.draw(&mut self.batch);
         }
+    }
+    /// Dessine ce qui attend, jusqu'au bout.
+    pub fn flush(&mut self) {
         let t = std::time::Instant::now();
-        self.stats.triangles += self.batch.len() as u64;
-        let b = self.back.draw(&mut self.batch);
+        self.submit();
+        let b = self.back.sync();
         for i in [0, 2] {
             self.bounds[i] = self.bounds[i].min(b[i]);
             self.bounds[i + 1] = self.bounds[i + 1].max(b[i + 1]);
         }
-        self.batch.clear();
         self.stats.t_raster += t.elapsed().as_secs_f64();
     }
 

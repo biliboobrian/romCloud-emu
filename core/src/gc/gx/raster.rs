@@ -21,10 +21,17 @@ pub struct Efb {
 
 /// Moyen de dessiner (logiciel ici ; un processeur graphique pourrait le remplacer).
 pub trait Backend: Send {
-    /// Dessine un lot dans l'ordre ; rend la boîte englobante des pixels écrits (gauche, droite, haut, bas).
-    fn draw(&mut self, b: &mut Batch) -> [u16; 4];
-    /// EFB, à jour de tout ce qui a été dessiné.
+    /// Commence le dessin d'un lot, après ceux déjà donnés ; le lot est vidé.
+    fn draw(&mut self, b: &mut Batch);
+    /// Plus rien en cours ?
+    fn idle(&self) -> bool;
+    /// Attend la fin des dessins ; rend la boîte englobante des pixels écrits depuis l'appel précédent (gauche,
+    /// droite, haut, bas).
+    fn sync(&mut self) -> [u16; 4];
+    /// EFB, à jour de tout ce qui a été donné.
     fn efb(&mut self) -> &mut Efb;
+    /// Exécute f(0), …, f(n − 1) sur plusieurs fils (rien d'autre en cours).
+    fn par(&mut self, n: usize, f: &(dyn Fn(usize) + Sync));
     fn programs(&self) -> &Programs;
 }
 
@@ -513,20 +520,23 @@ struct Ptr(*mut u32, *mut u32);
 unsafe impl Sync for Ptr {}
 unsafe impl Send for Ptr {}
 
+/// Travail partagé entre les fils : chacun appelle `work` jusqu'à ce qu'il ne reste rien à prendre.
+trait Task: Send + Sync {
+    fn work(&self);
+}
+
 struct Job {
-    batch: *const Batch,
+    batch: Batch,
     efb: Ptr,
     next: AtomicUsize,
     bounds: Mutex<[u16; 4]>,
 }
-unsafe impl Send for Job {}
-unsafe impl Sync for Job {}
 
-impl Job {
+impl Task for Job {
     fn work(&self) {
-        let batch = unsafe { &*self.batch };
+        let batch = &self.batch;
         let mut ctx = Box::new(Ctx::new());
-        let mut b = [0x3FF, 0, 0x3FF, 0];
+        let mut b = NO_BOUNDS;
         let mut last = u32::MAX;
         loop {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
@@ -546,16 +556,42 @@ impl Job {
                 draw_tri(st, t, &batch.planes, (i * BAND) as i32, &self.efb, &mut ctx, &mut b);
             }
         }
-        let mut g = self.bounds.lock().unwrap();
-        for k in [0, 2] {
-            g[k] = g[k].min(b[k]);
-            g[k + 1] = g[k + 1].max(b[k + 1]);
+        merge(&mut self.bounds.lock().unwrap(), &b);
+    }
+}
+
+const NO_BOUNDS: [u16; 4] = [0x3FF, 0, 0x3FF, 0];
+fn merge(g: &mut [u16; 4], b: &[u16; 4]) {
+    for k in [0, 2] {
+        g[k] = g[k].min(b[k]);
+        g[k + 1] = g[k + 1].max(b[k + 1]);
+    }
+}
+
+/// Boucle partagée (copies de l'EFB).
+struct Par {
+    f: *const (dyn Fn(usize) + Sync),
+    n: usize,
+    next: AtomicUsize,
+}
+// SAFETY : `f` reste valable jusqu'à la fin de `par`, qui attend tous les fils.
+unsafe impl Send for Par {}
+unsafe impl Sync for Par {}
+impl Task for Par {
+    fn work(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::Relaxed);
+            if i >= self.n {
+                break;
+            }
+            unsafe { (*self.f)(i) };
         }
     }
 }
 
 struct Shared {
-    m: Mutex<(u64, Option<Arc<Job>>, usize, bool)>,
+    /// (numéro du travail, travail, fils encore occupés, arrêt).
+    m: Mutex<(u64, Option<Arc<dyn Task>>, usize, bool)>,
     start: Condvar,
     done: Condvar,
 }
@@ -566,18 +602,24 @@ pub struct Soft {
     programs: Programs,
     shared: Arc<Shared>,
     threads: usize,
+    /// Dessin en cours.
+    job: Option<Arc<Job>>,
+    bounds: [u16; 4],
 }
 
 impl Soft {
     pub fn new() -> Soft {
         let n = std::env::var("GC_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
+        Soft::with_threads(n)
+    }
+    pub fn with_threads(n: usize) -> Soft {
         let shared = Arc::new(Shared { m: Mutex::new((0, None, 0, false)), start: Condvar::new(), done: Condvar::new() });
         for _ in 1..n {
             let s = shared.clone();
             std::thread::spawn(move || {
                 let mut seen = 0;
                 loop {
-                    let job = {
+                    let task = {
                         let mut g = s.m.lock().unwrap();
                         while g.0 == seen && !g.3 {
                             g = s.start.wait(g).unwrap();
@@ -588,8 +630,8 @@ impl Soft {
                         seen = g.0;
                         g.1.clone()
                     };
-                    if let Some(j) = job {
-                        j.work();
+                    if let Some(t) = task {
+                        t.work();
                     }
                     let mut g = s.m.lock().unwrap();
                     g.2 -= 1;
@@ -599,41 +641,80 @@ impl Soft {
                 }
             });
         }
-        Soft { efb: Efb { color: vec![0xFF00_0000; EFB_W * EFB_H], z: vec![0xFF_FFFF; EFB_W * EFB_H] }, programs: Programs::default(), shared, threads: n }
+        Soft { efb: Efb { color: vec![0xFF00_0000; EFB_W * EFB_H], z: vec![0xFF_FFFF; EFB_W * EFB_H] }, programs: Programs::default(), shared, threads: n, job: None, bounds: NO_BOUNDS }
+    }
+    fn start(&self, t: Arc<dyn Task>) {
+        let mut g = self.shared.m.lock().unwrap();
+        g.0 += 1;
+        g.1 = Some(t);
+        g.2 = self.threads - 1;
+        drop(g);
+        self.shared.start.notify_all();
+    }
+    fn wait(&self) {
+        let mut g = self.shared.m.lock().unwrap();
+        while g.2 > 0 {
+            g = self.shared.done.wait(g).unwrap();
+        }
+        g.1 = None;
+    }
+    /// Fin du dessin en cours (ce fil y participe).
+    fn finish(&mut self) {
+        if let Some(j) = self.job.take() {
+            j.work();
+            self.wait();
+            merge(&mut self.bounds, &j.bounds.lock().unwrap());
+        }
     }
 }
 impl Drop for Soft {
     fn drop(&mut self) {
+        self.finish();
         self.shared.m.lock().unwrap().3 = true;
         self.shared.start.notify_all();
     }
 }
 
 impl Backend for Soft {
-    fn draw(&mut self, b: &mut Batch) -> [u16; 4] {
-        let job = Arc::new(Job { batch: b, efb: Ptr(self.efb.color.as_mut_ptr(), self.efb.z.as_mut_ptr()), next: AtomicUsize::new(0), bounds: Mutex::new([0x3FF, 0, 0x3FF, 0]) });
-        let many = self.threads > 1 && b.len() > 8;
-        if many {
-            let mut g = self.shared.m.lock().unwrap();
-            g.0 += 1;
-            g.1 = Some(job.clone());
-            g.2 = self.threads - 1;
-            drop(g);
-            self.shared.start.notify_all();
+    fn draw(&mut self, b: &mut Batch) {
+        self.finish();
+        let last_z = b.last_z;
+        let batch = std::mem::take(b);
+        b.last_z = last_z;
+        let small = batch.len() <= 8;
+        let job = Arc::new(Job { batch, efb: Ptr(self.efb.color.as_mut_ptr(), self.efb.z.as_mut_ptr()), next: AtomicUsize::new(0), bounds: Mutex::new(NO_BOUNDS) });
+        if self.threads == 1 || small {
+            job.work();
+            merge(&mut self.bounds, &job.bounds.lock().unwrap());
+        } else {
+            self.start(job.clone());
+            self.job = Some(job);
         }
-        job.work();
-        if many {
-            let mut g = self.shared.m.lock().unwrap();
-            while g.2 > 0 {
-                g = self.shared.done.wait(g).unwrap();
-            }
-            g.1 = None;
-        }
-        let r = *job.bounds.lock().unwrap();
-        r
+    }
+    fn idle(&self) -> bool {
+        self.job.is_none() || self.shared.m.lock().unwrap().2 == 0
+    }
+    fn sync(&mut self) -> [u16; 4] {
+        self.finish();
+        std::mem::replace(&mut self.bounds, NO_BOUNDS)
     }
     fn efb(&mut self) -> &mut Efb {
+        self.finish();
         &mut self.efb
+    }
+    fn par(&mut self, n: usize, f: &(dyn Fn(usize) + Sync)) {
+        self.finish();
+        // SAFETY : la durée de vie est étendue, mais tous les fils ont fini avant le retour.
+        let f: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute(f) };
+        let t = Arc::new(Par { f, n, next: AtomicUsize::new(0) });
+        let many = self.threads > 1 && n > 1;
+        if many {
+            self.start(t.clone());
+        }
+        t.work();
+        if many {
+            self.wait();
+        }
     }
     fn programs(&self) -> &Programs {
         &self.programs

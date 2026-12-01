@@ -1,6 +1,15 @@
 //! Copies de l'EFB : vers une texture en mémoire vive (tous les formats) ou vers l'image affichée (YUYV), puis effacement.
 use super::{Gx, EFB_H, EFB_W};
 
+struct Shared<T>(*mut T);
+// SAFETY : chaque fil n'écrit que ses lignes.
+unsafe impl<T> Sync for Shared<T> {}
+impl<T> Shared<T> {
+    fn get(&self) -> *mut T {
+        self.0
+    }
+}
+
 /// Luminance et chrominance (BT.601), comme le circuit de copie.
 pub fn yuv(c: u32) -> (u32, u32, u32) {
     let (r, g, b) = ((c & 255) as i32, (c >> 8 & 255) as i32, (c >> 16 & 255) as i32);
@@ -62,39 +71,53 @@ fn xfb(g: &mut Gx, ram: &mut [u8], x0: usize, y0: usize, w: usize, h: usize, dst
     let lines = if v >> 10 & 1 != 0 && ys < 256 { ((h - 1) * 256 / ys) + 1 } else { h };
     let top = v & 1 != 0;
     let bottom = v & 2 != 0;
-    let e = g.back.efb();
+    let color: *mut u32 = g.back.efb().color.as_mut_ptr();
     let w = w.min(EFB_W - x0.min(EFB_W)) & !1;
     let at = |y: i64| -> usize {
         let lo = if top { y0 as i64 } else { 0 };
         let hi = if bottom { (y0 + h) as i64 - 1 } else { EFB_H as i64 - 1 };
         (y.clamp(lo, hi.max(lo)).min(EFB_H as i64 - 1)) as usize * EFB_W
     };
-    let mut row = vec![0u32; w];
-    for l in 0..lines {
-        let y = (if lines == h { l } else { l * ys / 256 } + y0) as i64;
-        let (a, b, c) = (at(y - 1), at(y), at(y + 1));
-        for (x, o) in row.iter_mut().enumerate() {
-            let p = [e.color[a + x0 + x], e.color[b + x0 + x], e.color[c + x0 + x]];
-            let mut r = 0;
-            for j in 0..3 {
-                let s = (0..3).map(|i| (p[i] >> (8 * j) & 255) * k[i]).sum::<u32>() >> 6;
-                let s = s.min(255);
-                r |= lut.as_ref().map_or(s, |t| t[s as usize] as u32) << (8 * j);
-            }
-            *o = r;
-        }
-        let d = dst + l * stride;
-        if d + 2 * w > ram.len() {
-            break;
-        }
-        for x in (0..w).step_by(2) {
-            let (p, q) = (yuv(row[x]), yuv(row[x + 1]));
-            ram[d + 2 * x] = p.0 as u8;
-            ram[d + 2 * x + 1] = ((p.1 + q.1) / 2) as u8;
-            ram[d + 2 * x + 2] = q.0 as u8;
-            ram[d + 2 * x + 3] = ((p.2 + q.2) / 2) as u8;
-        }
+    if dst + 2 * w > ram.len() || stride < 2 * w {
+        return;
     }
+    let lines = lines.min((ram.len() - dst - 2 * w) / stride + 1);
+    let (src, out) = (&Shared(color), &Shared(ram.as_mut_ptr()));
+    // Bandes de 16 lignes.
+    g.back.par(lines.div_ceil(16), &|band| {
+        let mut row = vec![0u32; w];
+        for l in band * 16..(band * 16 + 16).min(lines) {
+            let y = (if lines == h { l } else { l * ys / 256 } + y0) as i64;
+            let (a, b, c) = (at(y - 1), at(y), at(y + 1));
+            // SAFETY : lignes de l'EFB, et lignes distinctes de la mémoire vive (bornées ci-dessus).
+            let line = |o: usize| unsafe { std::slice::from_raw_parts(src.get().add(o + x0) as *const u32, w) };
+            let (pa, pb, pc) = (line(a), line(b), line(c));
+            if k == [0, 64, 0] && lut.is_none() {
+                row.copy_from_slice(pb);
+            } else {
+                // Deux voies par mot : R et B, puis V.
+                const M: u32 = 0x00FF_00FF;
+                for x in 0..w {
+                    let (p, q, r) = (pa[x], pb[x], pc[x]);
+                    let rb = ((p & M) * k[0] + (q & M) * k[1] + (r & M) * k[2]) >> 6 & 0x03FF_03FF;
+                    let gg = ((p >> 8 & 255) * k[0] + (q >> 8 & 255) * k[1] + (r >> 8 & 255) * k[2]) >> 6;
+                    let (cr, cb, cg) = ((rb & 0x3FF).min(255), (rb >> 16).min(255), gg.min(255));
+                    row[x] = match &lut {
+                        Some(t) => t[cr as usize] as u32 | (t[cg as usize] as u32) << 8 | (t[cb as usize] as u32) << 16,
+                        None => cr | cg << 8 | cb << 16,
+                    };
+                }
+            }
+            let d = unsafe { std::slice::from_raw_parts_mut(out.get().add(dst + l * stride), 2 * w) };
+            for (o, p) in d.chunks_exact_mut(4).zip(row.chunks_exact(2)) {
+                let (p, q) = (yuv(p[0]), yuv(p[1]));
+                o[0] = p.0 as u8;
+                o[1] = ((p.1 + q.1) / 2) as u8;
+                o[2] = q.0 as u8;
+                o[3] = ((p.2 + q.2) / 2) as u8;
+            }
+        }
+    });
     g.xfb = Some((dst as u32, w as u32, lines as u32));
 }
 
@@ -108,7 +131,9 @@ fn texture(g: &mut Gx, ram: &mut [u8], x0: usize, y0: usize, w: usize, h: usize,
     if ow == 0 || oh == 0 {
         return;
     }
-    let e = g.back.efb();
+    let e: *const super::raster::Efb = g.back.efb();
+    // SAFETY : l'EFB n'est pas modifié pendant la copie.
+    let e: &super::raster::Efb = unsafe { &*e };
     // Pixels lus : couleur, ou profondeur.
     let get = |x: usize, y: usize| -> u32 {
         let i = (y0 + y).min(EFB_H - 1) * EFB_W + (x0 + x).min(EFB_W - 1);
@@ -152,11 +177,16 @@ fn texture(g: &mut Gx, ram: &mut [u8], x0: usize, y0: usize, w: usize, h: usize,
         6 => (4, 4, 64),
         _ => (4, 4, 32),
     };
-    let mut buf = [0u8; 64];
-    for by in 0..oh.div_ceil(bh) {
+    let total = ram.len();
+    let out = &Shared(ram.as_mut_ptr());
+    let rows = oh.div_ceil(bh);
+    // Rangées qui se chevauchent, ou petite copie : un seul fil.
+    let chunk = if stride >= ow.div_ceil(bw) * bytes && ow * oh > 2048 { 4 } else { rows };
+    let row = |by: usize| {
+        let mut buf = [0u8; 64];
         let mut d = dst + by * stride;
         for bx in 0..ow.div_ceil(bw) {
-            if d + bytes > ram.len() {
+            if d + bytes > total {
                 return;
             }
             for y in 0..bh {
@@ -204,9 +234,11 @@ fn texture(g: &mut Gx, ram: &mut [u8], x0: usize, y0: usize, w: usize, h: usize,
                     }
                 }
             }
-            ram[d..d + bytes].copy_from_slice(&buf[..bytes]);
+            // SAFETY : borné, rangées distinctes entre les fils.
+            unsafe { std::ptr::copy_nonoverlapping(buf.as_ptr(), out.get().add(d), bytes) };
             d += bytes;
         }
-    }
+    };
+    g.back.par(rows.div_ceil(chunk), &|i| (i * chunk..((i + 1) * chunk).min(rows)).for_each(row));
     g.textures.invalidate();
 }

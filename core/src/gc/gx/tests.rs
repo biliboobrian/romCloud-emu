@@ -148,8 +148,7 @@ fn textures() {
 }
 
 fn scene(threads: usize) -> (Vec<u32>, Vec<u32>) {
-    std::env::set_var("GC_THREADS", threads.to_string());
-    let mut back: Box<dyn Backend> = Box::new(Soft::new());
+    let mut back: Box<dyn Backend> = Box::new(Soft::with_threads(threads));
     let mut r = Rng(0x55AA_1234);
     let mut bp = [0u32; 256];
     bp[0x20] = 342 << 12 | 342;
