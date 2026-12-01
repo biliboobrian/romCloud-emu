@@ -298,7 +298,11 @@ fn cond(r: &mut Rng) -> u32 {
 
 #[test]
 fn a32_calcul() {
-    family("A32 calcul", false, 2 * N, 10, 1, &|r| cond(r) | r.u32() & 0x03FF_FFFF);
+    family("A32 calcul", false, 4 * N, 10, 1, &|r| {
+        let w = cond(r) | r.u32() & 0x03FF_FFFF;
+        // Sans les accès à la mémoire, qui pourraient toucher le code de l essai.
+        if w & 0x0200_0090 == 0x90 { w & !0x80 } else { w }
+    });
 }
 #[test]
 fn a32_multiplications() {
