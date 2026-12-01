@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gc"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -72,6 +72,9 @@ pub fn set_bios_dir(dir: &Path) {
 /// Système d'un disque d'après son contenu (extensions partagées par plusieurs consoles : iso, bin…).
 pub fn detect(path: &Path) -> Option<&'static str> {
     use std::io::{Read, Seek, SeekFrom};
+    if crate::gc::disc::is_gamecube(path) {
+        return Some("gc");
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let mut at = |o: u64, n: usize| -> Option<Vec<u8>> {
         let mut b = vec![0; n];
@@ -134,6 +137,7 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
         "arcade" => crate::arcade::open_path(path, dir),
         "psp" => Ok(crate::psp::Psp::open_path(path, dir)?),
         "xbox" => crate::xbox::Xbox::open_path(path, dir),
+        "gc" => Ok(crate::gc::GameCube::open(path, dir)?),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }
