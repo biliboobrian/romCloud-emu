@@ -797,7 +797,7 @@ impl Em<'_> {
     }
     /// Suite de l'exécution en `pc` : bloc de la région, ou autre région par la table.
     fn goto(&mut self, pc: u32) {
-        if let Some(&blk) = self.blocks.get(&(pc, self.sz)) {
+        if let Some(&blk) = self.blocks.get(&(pc, self.sz)).filter(|_| !self.mode.single) {
             self.b.ins().jump(blk, &[]);
             return;
         }

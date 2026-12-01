@@ -141,7 +141,8 @@ struct Replay<'a> {
     log: &'a [(u32, u32, u32)],
     pos: usize,
     bad: bool,
-    ram: &'a [u8],
+    base: u32,
+    code: &'a [u32],
 }
 impl arm::Bus for Replay<'_> {
     fn read(&mut self, a: u32, size: u32) -> u32 {
@@ -161,8 +162,7 @@ impl arm::Bus for Replay<'_> {
         self.bad |= e != Some((a, size | 8, v));
     }
     fn fetch(&mut self, a: u32, _: bool) -> u32 {
-        let p = a as usize & (RAM - 4);
-        u32::from_le_bytes(self.ram[p..p + 4].try_into().unwrap())
+        *self.code.get((a.wrapping_sub(self.base) / 4) as usize).unwrap_or(&0)
     }
     fn cp15_read(&mut self, _: &mut Arm, _: u32) -> u32 {
         0
@@ -604,14 +604,16 @@ impl Aica {
     fn run_verified(&mut self, f: BlockFn) -> u32 {
         let mut reference = (*self.arm).clone();
         self.log.clear();
-        let before: Vec<u8> = self.ram[..RAM].to_vec();
+        // Code du bloc avant son exécution (il peut s'écrire dessus).
+        let base = reference.r[15];
+        let code: Vec<u32> = (0..recomp::MAX_INSTRUCTIONS as u32 + 1).map(|i| self.ram_read(base.wrapping_add(4 * i), 4)).collect();
         let r = unsafe { f(&mut *self.arm as *mut Arm as *mut u8) };
         let cycles = r & !arm::PENDING_BIT;
         let mut got = (*self.arm).clone();
         if r & arm::PENDING_BIT != 0 {
             got.do_pending();
         }
-        let mut bus = Replay { log: &self.log, pos: 0, bad: false, ram: &before };
+        let mut bus = Replay { log: &self.log, pos: 0, bad: false, base, code: &code };
         let mut done = 0;
         while done < cycles {
             done += reference.step(&mut bus);

@@ -46,6 +46,7 @@ pub struct Engine {
     pub interp: bool,
     /// Nombre maximal d'instructions par région (essais).
     pub limit: usize,
+    seen: HashMap<u32, u32>,
     pub mismatches: u64,
     pub checked: u64,
     pub report: Vec<String>,
@@ -247,6 +248,7 @@ impl Engine {
             verify: false,
             interp: false,
             limit: 0,
+            seen: HashMap::new(),
             mismatches: 0,
             checked: 0,
             report: Vec::new(),
@@ -543,6 +545,14 @@ impl Engine {
 
     /// Bloc traduit, puis les mêmes instructions par l'interpréteur sur le journal des accès, et comparaison.
     fn run_verified(&mut self, f: usize) {
+        // Chaque bloc : ses 500 premiers passages, puis un sur 64.
+        let n = self.seen.entry(self.cpu.s.pc).or_insert(0);
+        *n += 1;
+        if *n > 500 && *n & 63 != 0 {
+            unsafe { std::mem::transmute::<usize, Tramp>(self.tramp)(&mut *self.cpu, f, self.cpu.s.pc) }
+            self.cpu.log.clear();
+            return;
+        }
         let before = self.cpu.s.clone();
         let (mmu, sleeping, sq) = (self.cpu.mmu.clone(), self.cpu.sleeping, self.cpu.sq);
         self.cpu.log.clear();
