@@ -793,8 +793,8 @@ impl Pvr {
                 } else {
                     get(x, y)
                 };
-                let d = if dither && fmt < 4 { [0u32, 4, 1, 5, 6, 2, 7, 3][(x & 1) * 2 + (y & 1) + (x >> 1 & 1) * 4 & 7] } else { 0 };
-                let q = |v: u32, lim: u32| (v + d * lim / 8).min(255);
+                let d = if dither && fmt < 4 { [0u32, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5][(y & 3) * 4 + (x & 3)] } else { 0 };
+                let q = |v: u32, lim: u32| (v + d * lim / 16).min(255);
                 let (a, r, g, b) = (c >> 24, c >> 16 & 255, c >> 8 & 255, c & 255);
                 match fmt {
                     0 | 3 => {

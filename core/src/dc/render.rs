@@ -451,10 +451,9 @@ impl Ctx<'_> {
             let (u, v) = (at(&q.u), at(&q.v));
             let level = if t.levels.len() > 1 {
                 // Pas de la texture par pixel, pondéré par le réglage D (2.2).
-                let dx = ((q.u[1] * inv).abs().max((q.u[2] * inv).abs()), (q.v[1] * inv).abs().max((q.v[2] * inv).abs()));
                 let tw = &s.tris[tri as usize].w;
-                let cor = (tw[1] * inv).abs().max((tw[2] * inv).abs());
-                let step = (dx.0 - (u * cor).abs()).abs().max((dx.1 - (v * cor).abs()).abs()) * t.w as f32;
+                let g = |p: &[f32; 3], a: f32, k: usize| ((p[k] - a * tw[k]) * inv).abs();
+                let step = g(&q.u, u, 1).max(g(&q.u, u, 2)).max(g(&q.v, v, 1).max(g(&q.v, v, 2))) * t.w as f32;
                 let d = (tsp >> 8 & 15) as f32 * 0.25;
                 let r = step * d;
                 let e = (r.to_bits() >> 23) as i32 - 127;
