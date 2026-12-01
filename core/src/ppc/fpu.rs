@@ -192,8 +192,7 @@ fn round(f: &mut u32, s: bool, e: i32, m: u128, single: bool) -> u64 {
                 _ => s,
             };
             let sg = if s { SIGN } else { 0 };
-            // Dépassement : FR reste nul.
-            *f &= !FR;
+            // FR : arrondi de la mantisse seule (vecteurs relevés sur la machine).
             if to_inf {
                 return sg | 0x7FF0_0000_0000_0000;
             }

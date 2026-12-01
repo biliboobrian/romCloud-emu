@@ -127,7 +127,7 @@ fn vecteurs_dingusppc() {
                 c.s.f[5][0] = num("frB");
                 c.s.f[6][0] = num("frC");
                 c.s.fpscr = match get("round") {
-                    Some("RTN") => 0,
+                    None | Some("RTN") => 0,
                     Some("RTZ") => 1,
                     Some("RPI") => 2,
                     Some("RNI") => 3,
