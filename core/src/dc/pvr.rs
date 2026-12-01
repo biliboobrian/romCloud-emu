@@ -135,6 +135,7 @@ pub struct Pvr {
     pub last_tris: usize,
     pub build_time: f64,
     pub wait_time: f64,
+    pub pack_time: f64,
     pub log: bool,
 }
 
@@ -210,6 +211,7 @@ impl Pvr {
             last_tris: 0,
             build_time: 0.0,
             wait_time: 0.0,
+            pack_time: 0.0,
             log: std::env::var("DC_PVRLOG").is_ok(),
         }
     }
@@ -714,7 +716,10 @@ impl Pvr {
         let scaler = self.reg(SCALER_CTL);
         let sof = if scaler >> 17 & 1 != 0 && scaler >> 18 & 1 != 0 { self.reg(FB_W_SOF2) } else { self.reg(FB_W_SOF1) };
         let target = Target { ctrl: self.reg(FB_W_CTRL), stride: (self.reg(FB_W_LINESTRIDE) as usize & 0x1FF) * 8, sof, x_clip: self.reg(FB_X_CLIP), y_clip: self.reg(FB_Y_CLIP), scaler };
-        let scene = Builder::new(self).build();
+        let mut scene = Builder::new(self).build();
+        if target.ctrl & 4 == 0 && scaler >> 16 & 1 == 0 && scaler & 0xFFFF <= 0x401 && scene.tiles.len() * TILE * TILE >= scene.width * scene.height {
+            scene.pack = Some(target.ctrl);
+        }
         self.last_tris = scene.tris.len();
         if self.log {
             println!(
@@ -741,7 +746,7 @@ impl Pvr {
             }
         }
         self.cache.trim(self.frame);
-        let out = Arc::new(Out::new(scene.width, scene.height));
+        let out = Arc::new(Out::new(scene.width, scene.height, scene.pack.is_some()));
         self.pending = Some((out.clone(), scene.width, scene.height, target));
         self.build_time += t.elapsed().as_secs_f64();
         self.pool.start(Arc::new(scene), out);
@@ -752,8 +757,10 @@ impl Pvr {
         let Some((out, w, h, t)) = self.pending.take() else { return };
         let start = std::time::Instant::now();
         self.pool.wait();
-        self.wait_time += start.elapsed().as_secs_f64();
+        let waited = start.elapsed().as_secs_f64();
+        self.wait_time += waited;
         let px = out.pixels();
+        let packed = !out.pixels16().is_empty();
         // Réductions : horizontale par deux, verticale par le facteur 6.10.
         let half = t.scaler >> 16 & 1 != 0;
         let vs = (t.scaler & 0xFFFF).max(1) as usize;
@@ -769,64 +776,99 @@ impl Pvr {
             4 => 3,
             _ => 4,
         };
-        let dither = t.ctrl & 8 != 0;
         let texture = t.sof & 0x100_0000 != 0;
         let kval = t.ctrl >> 8 & 255;
-        let thr = t.ctrl >> 16 & 255;
-        let mut row: Vec<u8> = Vec::new();
-        for y in y0..out_h.min(y1 + 1) {
-            row.clear();
-            for x in x0..out_w.min(x1 + 1) {
-                let (cx, cy) = (if half { 2 * x } else { x }, if vs > 0x401 { y * vs / 0x400 } else { y });
-                if !self.covered.is_empty() && !self.covered[cy / 32 * 64 + cx / 32] {
-                    // Tuile absente de la liste : pixels gardés.
-                    let a = ((t.sof & 0xFF_FFFC) as usize + y * t.stride + x * size) as u32;
-                    for i in 0..size as u32 {
-                        let p = if texture { (a + i) as usize & (VRAM - 1) } else { map32(a + i) };
-                        row.push(self.vram[p]);
-                    }
-                    continue;
+        let mut row: Vec<u8> = vec![0; 2560 * 4];
+        let mut line: Vec<u32> = Vec::new();
+        let mut half16: Vec<u16> = Vec::new();
+        let n_x = out_w.min(x1 + 1);
+        if packed {
+            // Déjà converti par les fils.
+            let px = out.pixels16();
+            for y in y0..out_h.min(y1 + 1) {
+                if x0 >= n_x {
+                    break;
                 }
-                let c = if vs > 0x401 {
-                    let sy = y * vs / 0x400;
-                    avg(get(x, sy.min(h - 1)), get(x, (sy + 1).min(h - 1)))
+                let src = &px[y * w + x0..y * w + n_x];
+                let bytes = src.len() * 2;
+                src.iter().zip(row.chunks_exact_mut(2)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()));
+                let a = ((t.sof & 0xFF_FFFC) as usize + y * t.stride + x0 * 2) as u32;
+                if texture {
+                    self.write64(a, &row[..bytes]);
                 } else {
-                    get(x, y)
-                };
-                let d = if dither && fmt < 4 { [0u32, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5][(y & 3) * 4 + (x & 3)] } else { 0 };
-                let q = |v: u32, lim: u32| (v + d * lim / 16).min(255);
-                let (a, r, g, b) = (c >> 24, c >> 16 & 255, c >> 8 & 255, c & 255);
-                match fmt {
-                    0 | 3 => {
-                        let top = if fmt == 0 { kval >> 7 } else { (a >= thr) as u32 };
-                        let v = top << 15 | (q(r, 8) >> 3) << 10 | (q(g, 8) >> 3) << 5 | q(b, 8) >> 3;
-                        row.extend_from_slice(&(v as u16).to_le_bytes());
-                    }
-                    1 => {
-                        let v = (q(r, 8) >> 3) << 11 | (q(g, 4) >> 2) << 5 | q(b, 8) >> 3;
-                        row.extend_from_slice(&(v as u16).to_le_bytes());
-                    }
-                    2 => {
-                        let v = (a >> 4) << 12 | (q(r, 16) >> 4) << 8 | (q(g, 16) >> 4) << 4 | q(b, 16) >> 4;
-                        row.extend_from_slice(&(v as u16).to_le_bytes());
-                    }
-                    4 => row.extend_from_slice(&c.to_le_bytes()[..3]),
-                    5 => row.extend_from_slice(&(c & 0xFF_FFFF | kval << 24).to_le_bytes()),
-                    _ => row.extend_from_slice(&c.to_le_bytes()),
+                    self.write_line(a, &row[..bytes]);
                 }
+            }
+            self.pack_time += start.elapsed().as_secs_f64() - waited;
+            return;
+        }
+        for y in y0..out_h.min(y1 + 1) {
+            // Pixels de la ligne, réduits au besoin.
+            let src: &[u32] = if !half && vs <= 0x401 {
+                &px[y * w..y * w + w]
+            } else {
+                line.clear();
+                for x in 0..out_w {
+                    line.push(if vs > 0x401 {
+                        let sy = y * vs / 0x400;
+                        avg(get(x, sy.min(h - 1)), get(x, (sy + 1).min(h - 1)))
+                    } else {
+                        get(x, y)
+                    });
+                }
+                &line
+            };
+            if x0 >= n_x {
+                break;
+            }
+            let src = &src[x0..n_x];
+            let bytes = src.len() * size;
+            match fmt {
+                0..=3 => {
+                    half16.resize(src.len(), 0);
+                    super::render::pack16(t.ctrl, src, &mut half16, x0, y);
+                    half16.iter().zip(row.chunks_exact_mut(2)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()));
+                }
+                4 => src.iter().zip(row.chunks_exact_mut(3)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()[..3])),
+                5 => src.iter().zip(row.chunks_exact_mut(4)).for_each(|(c, o)| o.copy_from_slice(&(c & 0xFF_FFFF | kval << 24).to_le_bytes())),
+                _ => src.iter().zip(row.chunks_exact_mut(4)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes())),
             }
             let a = (t.sof & 0xFF_FFFC) as usize + y * t.stride + x0 * size;
-            if texture {
-                self.write64(a as u32, &row);
-            } else if a & 3 == 0 {
-                for (i, c) in row.chunks(4).enumerate() {
-                    let p = map32(a as u32 + 4 * i as u32);
-                    self.vram[p..p + c.len()].copy_from_slice(c);
-                    self.stamps[p >> PAGE] = self.frame;
+            if !self.covered.is_empty() {
+                // Tuile absente de la liste : pixels gardés.
+                for x in x0..n_x {
+                    let (cx, cy) = (if half { 2 * x } else { x }, if vs > 0x401 { y * vs / 0x400 } else { y });
+                    if !self.covered[cy / 32 * 64 + cx / 32] {
+                        for i in 0..size {
+                            let at = (a + (x - x0) * size + i) as u32;
+                            let p = if texture { at as usize & (VRAM - 1) } else { map32(at) };
+                            row[(x - x0) * size + i] = self.vram[p];
+                        }
+                    }
                 }
-            } else {
-                self.write32(a as u32, &row);
             }
+            if texture {
+                self.write64(a as u32, &row[..bytes]);
+            } else {
+                self.write_line(a as u32, &row[..bytes]);
+            }
+        }
+        self.pack_time += start.elapsed().as_secs_f64() - waited;
+    }
+    /// Écrit une ligne en zone 32 bits : les mots se suivent de 8 en 8 octets.
+    fn write_line(&mut self, a: u32, d: &[u8]) {
+        if a & 3 != 0 || (a & 0x3F_FFFF) as usize + d.len() > 0x40_0000 {
+            return self.write32(a, d);
+        }
+        let mut p = map32(a);
+        for k in p >> PAGE..=(p + d.len() * 2) >> PAGE {
+            if let Some(s) = self.stamps.get_mut(k) {
+                *s = self.frame;
+            }
+        }
+        for c in d.chunks(4) {
+            self.vram[p..p + c.len()].copy_from_slice(c);
+            p += 8;
         }
     }
     pub fn rendering(&self) -> bool {
@@ -861,27 +903,34 @@ impl Pvr {
         let concat = ctrl >> 4 & 7;
         let mut line = vec![0u32; w.max(1)];
         let mut last = usize::MAX;
+        let mut raw: Vec<u8> = Vec::with_capacity(words * 4);
         for y in 0..480 {
             let sy = y * total / 480;
             let (sof, ly) = if inter { (if sy & 1 == 0 { self.reg(FB_R_SOF1) } else { self.reg(FB_R_SOF2) }, sy / 2) } else { (self.reg(FB_R_SOF1), sy) };
             if sy != last {
                 last = sy;
-                let base = (sof & 0xFF_FFFC) as usize + ly * pitch;
-                for (x, o) in line.iter_mut().enumerate() {
-                    let a = base + x * bytes;
-                    let b = |i: usize| self.vram[map32((a + i) as u32)] as u32;
-                    let (r, g, bl) = match depth {
-                        0 => {
-                            let v = b(0) | b(1) << 8;
-                            ((v >> 10 & 31) << 3 | concat, (v >> 5 & 31) << 3 | concat, (v & 31) << 3 | concat)
+                let base = ((sof & 0xFF_FFFC) as usize + ly * pitch) as u32;
+                // Mots de la ligne, remis à la suite.
+                raw.clear();
+                let seq = (base & 0x3F_FFFF) as usize + words * 4 <= 0x40_0000;
+                let p = map32(base);
+                for k in 0..words {
+                    let p = if seq { p + 8 * k } else { map32(base.wrapping_add(4 * k as u32)) };
+                    raw.extend_from_slice(&self.vram[p..p + 4]);
+                }
+                match depth {
+                    0 | 1 => {
+                        for (o, c) in line.iter_mut().zip(raw.chunks_exact(2)) {
+                            let v = c[0] as u32 | (c[1] as u32) << 8;
+                            let (r, g, b) = if depth == 0 { (v >> 10 & 31, (v >> 5 & 31) << 3 | concat, v & 31) } else { (v >> 11 & 31, (v >> 5 & 63) << 2 | concat >> 1, v & 31) };
+                            *o = 0xFF00_0000 | (b << 3 | concat) << 16 | g << 8 | r << 3 | concat;
                         }
-                        1 => {
-                            let v = b(0) | b(1) << 8;
-                            ((v >> 11 & 31) << 3 | concat, (v >> 5 & 63) << 2 | concat >> 1, (v & 31) << 3 | concat)
+                    }
+                    _ => {
+                        for (o, c) in line.iter_mut().zip(raw.chunks_exact(bytes)) {
+                            *o = 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32;
                         }
-                        _ => (b(2), b(1), b(0)),
-                    };
-                    *o = 0xFF00_0000 | bl << 16 | g << 8 | r;
+                    }
                 }
             }
             let row = &mut out[y * 640..y * 640 + 640];
@@ -1167,6 +1216,7 @@ impl Builder<'_> {
             clamp_max: r(FOG_CLAMP_MAX),
             clamp_min: r(FOG_CLAMP_MIN),
             min_z: 0.0,
+            pack: None,
             background,
             background_d: bd,
             polys: self.polys,

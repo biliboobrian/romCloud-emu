@@ -101,6 +101,7 @@ pub struct Dc {
     gd_bytes: u64,
     fps: f64,
     cpu_time: f64,
+    scan_time: f64,
     sound_time: f64,
 }
 
@@ -212,6 +213,7 @@ impl Dc {
             gd_bytes: 0,
             fps: 60.0,
             cpu_time: 0.0,
+            scan_time: 0.0,
             sound_time: 0.0,
         });
         let o = &*d as *const Dc as usize;
@@ -560,7 +562,9 @@ impl Machine for Dc {
         self.cpu_time += t.elapsed().as_secs_f64();
         self.frames += 1;
         let mut f = std::mem::take(&mut self.frame);
+        let t = std::time::Instant::now();
         self.pvr.scan_out(&mut f);
+        self.scan_time += t.elapsed().as_secs_f64();
         self.frame = f;
         if self.frames % 300 == 0 {
             self.write_saves();
@@ -590,7 +594,7 @@ impl Machine for Dc {
     fn stats(&self) -> String {
         let s = &self.e.cpu.s;
         let mut t = format!(
-            "Dreamcast « {} » : {} images, {} ; SH-4 pc {:08X} pr {:08X} sr {:08X}, {} régions ({} traduites, {} instructions, {:.2} s, {} invalidées) ; {} ; PVR {} dessins, {} triangles, scènes {:.2} s, attente {:.2} s ; son {:.2} s ; disque {} Ko",
+            "Dreamcast « {} » : {} images, {} ; SH-4 pc {:08X} pr {:08X} sr {:08X}, {} régions ({} traduites, {} instructions, {:.2} s, {} invalidées) ; {} ; PVR {} dessins, {} triangles, scènes {:.2} s, attente {:.2} s, écriture {:.2} s, affichage {:.2} s ; total {:.2} s ; son {:.2} s ; disque {} Ko",
             self.title,
             self.frames,
             if self.hle.on { "démarrage simulé" } else { "programme de la console" },
@@ -607,6 +611,9 @@ impl Machine for Dc {
             self.pvr.tri_count,
             self.pvr.build_time,
             self.pvr.wait_time,
+            self.pvr.pack_time,
+            self.scan_time,
+            self.cpu_time,
             self.sound_time,
             self.gd_bytes / 1024
         );

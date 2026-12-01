@@ -92,6 +92,35 @@ pub struct Scene {
     pub clamp_min: u32,
     /// Autre couleur que le noir d'une tuile jamais dessinée : image d'avant.
     pub min_z: f32,
+    /// Conversion en 16 bits à la sortie d'une tuile : réglages de FB_W_CTRL.
+    pub pack: Option<u32>,
+}
+
+/// Composante arrondie avec le tramage : `s` bits perdus.
+#[inline(always)]
+fn quant(v: u32, d: u32, s: u32) -> u32 {
+    ((v & 255) + (d << s >> 4)).min(255) >> s
+}
+
+/// Ligne de pixels convertie en 16 bits ; `x`, `y` : place à l'écran (tramage).
+pub fn pack16(ctrl: u32, src: &[u32], out: &mut [u16], x: usize, y: usize) {
+    const BAYER: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+    let b = if ctrl & 8 != 0 { BAYER[y & 3] } else { [0; 4] };
+    let k = (ctrl >> 15 & 1) << 15;
+    let thr = ctrl >> 16 & 255;
+    macro_rules! go {
+        ($f:expr) => {
+            for (i, (c, o)) in src.iter().zip(out.iter_mut()).enumerate() {
+                *o = $f(*c, b[(x + i) & 3]) as u16;
+            }
+        };
+    }
+    match ctrl & 7 {
+        0 => go!(|c: u32, d: u32| k | quant(c >> 16, d, 3) << 10 | quant(c >> 8, d, 3) << 5 | quant(c, d, 3)),
+        1 => go!(|c: u32, d: u32| quant(c >> 16, d, 3) << 11 | quant(c >> 8, d, 2) << 5 | quant(c, d, 3)),
+        2 => go!(|c: u32, d: u32| (c >> 28) << 12 | quant(c >> 16, d, 4) << 8 | quant(c >> 8, d, 4) << 4 | quant(c, d, 4)),
+        _ => go!(|c: u32, d: u32| ((c >> 24 >= thr) as u32) << 15 | quant(c >> 16, d, 3) << 10 | quant(c >> 8, d, 3) << 5 | quant(c, d, 3)),
+    }
 }
 
 /// Triangle prêt à dessiner ; None s'il est écarté (dégénéré, tourné du mauvais côté).
@@ -177,8 +206,8 @@ struct Planes {
     vol: usize,
     u: [f32; 3],
     v: [f32; 3],
-    col: [[f32; 3]; 4],
-    off: [[f32; 3]; 4],
+    col: [[f32; 4]; 3],
+    off: [[f32; 4]; 3],
     flat: bool,
     flat_col: u32,
     flat_off: u32,
@@ -211,18 +240,24 @@ impl Work {
 /// Image en sortie : chaque tuile n'écrit que ses pixels.
 pub struct Out {
     px: UnsafeCell<Vec<u32>>,
+    /// Image déjà convertie en 16 bits (formats 0 à 3 sans réduction).
+    px16: UnsafeCell<Vec<u16>>,
     pub stride: usize,
 }
 // SAFETY : les fils écrivent des tuiles distinctes ; la lecture attend la fin de tous.
 unsafe impl Sync for Out {}
 unsafe impl Send for Out {}
 impl Out {
-    pub fn new(w: usize, h: usize) -> Out {
-        Out { px: UnsafeCell::new(vec![0; w * h]), stride: w }
+    pub fn new(w: usize, h: usize, packed: bool) -> Out {
+        let (a, b) = if packed { (0, w * h) } else { (w * h, 0) };
+        Out { px: UnsafeCell::new(vec![0; a]), px16: UnsafeCell::new(vec![0; b]), stride: w }
     }
     /// À n'appeler qu'une fois le dessin fini.
     pub fn pixels(&self) -> &[u32] {
         unsafe { &*self.px.get() }
+    }
+    pub fn pixels16(&self) -> &[u16] {
+        unsafe { &*self.px16.get() }
     }
 }
 
@@ -342,8 +377,12 @@ fn sample(t: &Tex, tsp: u32, u: f32, v: f32, level: usize) -> u32 {
     let (x, y) = (floor(lim(u * w as f32 - 0.5) * 256.0), floor(lim(v * h as f32 - 0.5) * 256.0));
     let (xf, yf) = ((x & 255) as u32, (y & 255) as u32);
     let (x, y) = (x >> 8, y >> 8);
-    let (x0, x1) = (wrap(x, w, cu, fu), wrap(x + 1, w, cu, fu));
-    let (y0, y1) = (wrap(y, h, cv, fv) * w as usize, wrap(y + 1, h, cv, fv) * w as usize);
+    let (x0, x1, y0, y1) = if tsp & 0x7_8000 == 0 {
+        let (mx, my) = (w as usize - 1, h as usize - 1);
+        (x as usize & mx, (x + 1) as usize & mx, (y as usize & my) * w as usize, ((y + 1) as usize & my) * w as usize)
+    } else {
+        (wrap(x, w, cu, fu), wrap(x + 1, w, cu, fu), wrap(y, h, cv, fv) * w as usize, wrap(y + 1, h, cv, fv) * w as usize)
+    };
     // Deux composantes à la fois.
     let mix = |p: u32, q: u32, f: u32| -> (u32, u32) {
         let (a, b) = (p & 0x00FF_00FF, p >> 8 & 0x00FF_00FF);
@@ -392,16 +431,18 @@ impl Ctx<'_> {
         let tex = poly.tex[vol].is_some();
         let flat = poly.isp >> 23 & 1 == 0;
         let z = [0.0; 3];
-        let mut q = Planes { tri, vol, u: z, v: z, col: [z; 4], off: [z; 4], flat, flat_col: p[2].col[vol], flat_off: p[2].off[vol] };
+        let mut q = Planes { tri, vol, u: z, v: z, col: [[0.0; 4]; 3], off: [[0.0; 4]; 3], flat, flat_col: p[2].col[vol], flat_off: p[2].off[vol] };
         if tex {
             q.u = plane(&|v| v.uv[vol][0]);
             q.v = plane(&|v| v.uv[vol][1]);
         }
         if !flat {
             for i in 0..4 {
-                q.col[i] = plane(&|v| (v.col[vol] >> (8 * i) & 255) as f32);
+                let p = plane(&|v| (v.col[vol] >> (8 * i) & 255) as f32);
+                (0..3).for_each(|k| q.col[k][i] = p[k]);
                 if poly.isp >> 24 & 1 != 0 {
-                    q.off[i] = plane(&|v| (v.off[vol] >> (8 * i) & 255) as f32);
+                    let p = plane(&|v| (v.off[vol] >> (8 * i) & 255) as f32);
+                    (0..3).for_each(|k| q.off[k][i] = p[k]);
                 }
             }
         }
@@ -427,9 +468,10 @@ impl Ctx<'_> {
         let (mut base, mut off) = if q.flat {
             (q.flat_col, q.flat_off)
         } else {
-            let c = |p: &[[f32; 3]; 4]| {
-                let k = |i: usize| (at(&p[i]) + 0.5).clamp(0.0, 255.0) as u32;
-                k(0) | k(1) << 8 | k(2) << 16 | k(3) << 24
+            let c = |p: &[[f32; 4]; 3]| {
+                let v: [f32; 4] = std::array::from_fn(|i| ((p[0][i] + p[1][i] * x + p[2][i] * y) * inv + 0.5).max(0.0).min(255.0));
+                let v: [u8; 4] = std::array::from_fn(|i| v[i] as u8);
+                u32::from_le_bytes(v)
             };
             (c(&q.col), if poly.isp >> 24 & 1 != 0 { c(&q.off) } else { 0 })
         };
@@ -812,12 +854,18 @@ fn tile(s: &Scene, w: &mut Work, job: &TileJob, out: &Out) {
     let (wmax, hmax) = (s.width, s.height);
     // SAFETY : cette tuile n'est traitée que par ce fil, et ses pixels n'appartiennent qu'à elle.
     let base = unsafe { (*out.px.get()).as_mut_ptr() };
+    let base16 = unsafe { (*out.px16.get()).as_mut_ptr() };
     for y in 0..TILE {
         let gy = ty as usize + y;
         if gy >= hmax || tx as usize >= wmax {
             break;
         }
         let n = TILE.min(wmax - tx as usize);
+        if let Some(ctrl) = s.pack {
+            let o = unsafe { std::slice::from_raw_parts_mut(base16.add(gy * out.stride + tx as usize), n) };
+            pack16(ctrl, &w.color[0][y * TILE..y * TILE + n], o, tx as usize, gy);
+            continue;
+        }
         unsafe { std::ptr::copy_nonoverlapping(w.color[0].as_ptr().add(y * TILE), base.add(gy * out.stride + tx as usize), n) };
     }
 }
