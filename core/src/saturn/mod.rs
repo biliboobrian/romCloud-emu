@@ -45,6 +45,7 @@ pub struct Sys {
     pub scsp: Box<scsp::Scsp>,
     pub sound: Box<sound::Core>,
     sound_bus: Box<sound::SoundBus>,
+    sound_known: sound::Known,
     sound_debt: i32,
     pub cd: cdb::CdBlock,
     /// Avance des échantillons du son (cycles × 44100).
@@ -97,6 +98,7 @@ impl Sys {
             scsp,
             sound: snd,
             sound_bus,
+            sound_known: Default::default(),
             sound_debt: 0,
             cd: cdb::CdBlock::new(disc),
             sample_acc: 0,
@@ -537,7 +539,7 @@ impl Sys {
                     self.sound_debt = 0;
                     break;
                 }
-                self.sound_debt -= self.sound.exec() as i32;
+                self.sound_debt -= self.sound_known.exec(&mut self.sound, &mut self.sound_bus) as i32;
             }
         }
         // Le CD joue : deux secteurs d'avance avant de commencer.

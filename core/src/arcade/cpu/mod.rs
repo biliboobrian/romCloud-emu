@@ -29,7 +29,7 @@ const TABLE: usize = 1 << 14;
 pub struct Blocks {
     pub jit: Jit,
     table: Vec<(u32, Option<BlockFn>)>,
-    volatile: Vec<u32>,
+    pub volatile: Vec<u32>,
     pub run: u64,
 }
 

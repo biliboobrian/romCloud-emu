@@ -1,15 +1,72 @@
 //! 68EC000 du son : celui de la Mega Drive (mode exact), sur la RAM du son et les registres du SCSP.
+use std::collections::HashMap;
+
 use super::scsp::Scsp;
 use crate::arcade::cpu::m68000::{Host68k, M68kCore};
 use crate::arcade::cpu::Span;
+use crate::jit::BlockFn;
 use crate::md::m68k::Bus68k;
+use crate::md::recomp;
 
 const PAGE: u32 = 4096;
+
+/// Blocs déjà traduits, repris d'après leur contenu : les pilotes modifient souvent leur propre code.
+#[derive(Default)]
+pub struct Known {
+    blocks: HashMap<u32, Vec<(u32, u64, BlockFn)>>,
+}
+
+fn content(ram: &[u8], from: u32, to: u32) -> u64 {
+    let (a, b) = ((from & 0x7FFFF) as usize, (to & 0x7FFFF) as usize);
+    crate::jit::hash_fast(&ram[a..b.max(a)])
+}
+
+impl Known {
+    /// Un bloc ; rend ses cycles.
+    pub fn exec(&mut self, core: &mut Core, bus: &mut SoundBus) -> u32 {
+        if bus.take_code_dirty() {
+            core.blocks.forget();
+        }
+        let pc = core.cpu.pc & 0xFF_FFFF;
+        // Trace et adresses impaires : au processeur commun.
+        if pc < 0x8_0000 && pc & 1 == 0 && core.cpu.sr & 0x8000 == 0 && core.blocks.get(pc).is_none() {
+            // SAFETY : voir `SoundBus::s`.
+            let ram = unsafe { &(*bus.scsp).ram };
+            let list = self.blocks.entry(pc).or_default();
+            let (f, end) = match list.iter().find(|k| content(ram, pc, k.0) == k.1) {
+                Some(k) => (k.2, k.0),
+                None => {
+                    let o = recomp::Opts { exact: true, direct: true };
+                    let mut n = recomp::MAX_INSTRUCTIONS;
+                    let mut b = recomp::build_opt(&*core.blocks.jit.isa, &|a| bus.code16(a & 0xFF_FFFF), pc, n, o);
+                    while b.end > 0x8_0000 && n > 1 {
+                        n = (b.instructions - 1).clamp(1, n - 1);
+                        b = recomp::build_opt(&*core.blocks.jit.isa, &|a| bus.code16(a & 0xFF_FFFF), pc, n, o);
+                    }
+                    let end = b.end.clamp(pc + 2, 0x7_FFFE);
+                    let (f, _) = core.blocks.jit.compile_code(pc, b.func).unwrap_or_else(|e| panic!("bloc {pc:06X} du 68000 non traduit : {e}"));
+                    if list.len() >= 256 {
+                        list.remove(0);
+                    }
+                    list.push((end, content(ram, pc, end), f));
+                    (f, end)
+                }
+            };
+            core.blocks.jit.insert(pc, f);
+            core.blocks.volatile.push(pc);
+            bus.mark_code(pc, end);
+            for p in pc / PAGE..=(end - 1) / PAGE {
+                core.map_write(p as usize, None);
+            }
+        }
+        core.exec()
+    }
+}
 
 #[derive(Clone)]
 pub struct SoundBus {
     pub scsp: *mut Scsp,
-    /// Rangs de 16 octets qui portent du code traduit.
+    /// Mots qui portent du code traduit.
     marks: Vec<u8>,
     dirty: bool,
     sync: bool,
@@ -19,7 +76,7 @@ pub type Core = M68kCore<SoundBus>;
 
 impl SoundBus {
     pub fn new(scsp: *mut Scsp) -> SoundBus {
-        SoundBus { scsp, marks: vec![0; 0x8000], dirty: false, sync: false }
+        SoundBus { scsp, marks: vec![0; 0x4_0000], dirty: false, sync: false }
     }
     fn s(&mut self) -> &mut Scsp {
         // SAFETY : le SCSP vit aussi longtemps que la machine.
@@ -27,9 +84,9 @@ impl SoundBus {
     }
     /// Écriture venue d'ailleurs (SH-2, DMA).
     pub fn wrote(&mut self, a: u32, n: u32) {
-        let mut k = (a & 0x7FFFF) >> 4;
-        let last = ((a & 0x7FFFF) + n.max(1) - 1) >> 4;
-        while k <= last && k < 0x8000 {
+        let mut k = (a & 0x7FFFF) >> 1;
+        let last = ((a & 0x7FFFF) + n.max(1) - 1) >> 1;
+        while k <= last && k < 0x4_0000 {
             if self.marks[k as usize] != 0 {
                 self.dirty = true;
             }
@@ -108,8 +165,8 @@ impl Host68k for SoundBus {
         u16::from_be_bytes([r[o], r[o + 1]])
     }
     fn mark_code(&mut self, from: u32, to: u32) {
-        for k in from >> 4..=(to - 1) >> 4 {
-            self.marks[(k & 0x7FFF) as usize] = 1;
+        for k in from >> 1..=(to - 1) >> 1 {
+            self.marks[(k & 0x3_FFFF) as usize] = 1;
         }
     }
     fn take_code_dirty(&mut self) -> bool {
