@@ -224,6 +224,20 @@ object Systems {
         recompiled = true,
     )
 
+    /** Game Gear : boutons de la Master System, Start à la place de Pause. */
+    val GG = EmuSystem(
+        id = "gg",
+        name = "Game Gear",
+        shortName = "GG",
+        extensions = listOf("gg"),
+        buttons = SMS.buttons.map { if (it.id == "PAUSE") PadButton("PAUSE", "START", it.bit) else it },
+        pad = SMS.pad,
+        defaultKeys = SMS.defaultKeys,
+        // Pixels plus larges que hauts (écran en 4:3).
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
     /** NES (bits dans l'ordre du registre de la manette, core/src/nes/mod.rs). */
     val NES = EmuSystem(
         id = "nes",
@@ -543,7 +557,7 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, NES, N64, NDS, PSX, ARCADE, PSP, XBOX)
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

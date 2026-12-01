@@ -1,4 +1,5 @@
-//! Master System : Z80 recompilé (celui de la Mega Drive), VDP en mode 4, PSG, pagination Sega.
+//! Master System et Game Gear : Z80 recompilé (celui de la Mega Drive), VDP en mode 4, PSG, pagination Sega
+//! ou Codemasters.
 //!
 //! Blocs en ROM : sous la clé (banque, adresse), gardés dans le cache du jeu. Un bloc ne déborde pas de sa
 //! page ; seule une instruction à cheval sur deux pages le peut, et, comme le code en RAM, elle est oubliée
@@ -12,6 +13,8 @@ use crate::md::z80::{self, BusZ80, Z80};
 use crate::md::z80_recomp;
 use crate::system::{Machine, SystemInfo};
 
+#[cfg(test)]
+mod tests;
 mod vdp;
 use vdp::Vdp;
 
@@ -28,6 +31,11 @@ struct Bus {
     ram: Vec<u8>,
     cart_ram: Vec<u8>,
     map: [u8; 4],
+    /// Game Gear ; voies du son à gauche et à droite.
+    gg: bool,
+    pan: u8,
+    /// Pagination de Codemasters : banques choisies par des écritures en 0000, 4000 et 8000.
+    codemasters: bool,
     vdp: Vdp,
     buttons: u32,
     io_ctrl: u8,
@@ -54,7 +62,7 @@ impl Bus {
     }
     fn byte(&self, a: u16) -> u8 {
         match a {
-            0..=0x3FF => self.rom.get(a as usize).copied().unwrap_or(0xFF),
+            0..=0x3FF if !self.codemasters => self.rom.get(a as usize).copied().unwrap_or(0xFF),
             0xC000.. => self.ram[(a & 0x1FFF) as usize],
             0x8000.. if self.cart_ram_on() => self.cart_ram[self.cart_ram_at(a)],
             _ => {
@@ -72,8 +80,13 @@ impl Bus {
             self.audio_frac += RATE as f64 * 16.0 / CLOCK;
             if self.audio_frac >= 1.0 {
                 self.audio_frac -= 1.0;
-                let v = (self.psg.output() * 3).clamp(-32768, 32767) as i16;
-                self.out.extend([v, v]);
+                let (l, r) = if self.gg {
+                    self.psg.output_stereo(self.pan)
+                } else {
+                    let v = self.psg.output();
+                    (v, v)
+                };
+                self.out.extend([l, r].map(|v| (v * 3).clamp(-32768, 32767) as i16));
             }
         }
     }
@@ -88,8 +101,14 @@ impl BusZ80 for Bus {
             let i = (a & 0x1FFF) as usize;
             self.ram[i] = v;
             self.dirty |= self.code_map[i];
-            if a >= 0xFFFC {
+            if a >= 0xFFFC && !self.codemasters {
                 let r = (a - 0xFFFC) as usize;
+                self.dirty |= self.map[r] != v;
+                self.map[r] = v;
+            }
+        } else if self.codemasters {
+            if a & 0x3FFF == 0 {
+                let r = (a >> 14) as usize + 1;
                 self.dirty |= self.map[r] != v;
                 self.map[r] = v;
             }
@@ -102,6 +121,15 @@ impl BusZ80 for Bus {
         }
     }
     fn port_in(&mut self, p: u16) -> u8 {
+        if self.gg && p as u8 <= 6 {
+            // Start et pays (console exportée, 60 Hz) ; ports de la liaison série, sans câble.
+            return match p as u8 {
+                0 => 0x40 | if self.buttons & 0x40 != 0 { 0 } else { 0x80 },
+                1 => 0x7F,
+                2 | 4 | 6 => 0xFF,
+                _ => 0,
+            };
+        }
         match p as u8 & 0xC1 {
             0x40 => self.vdp.vcounter(),
             0x41 => 0,
@@ -117,6 +145,12 @@ impl BusZ80 for Bus {
         }
     }
     fn port_out(&mut self, p: u16, v: u8) {
+        if self.gg && p as u8 <= 6 {
+            if p as u8 == 6 {
+                self.pan = v;
+            }
+            return;
+        }
         match p as u8 & 0xC1 {
             0x01 => self.io_ctrl = v,
             0x40 | 0x41 => self.psg.write(v),
@@ -147,7 +181,15 @@ pub struct MasterSystem {
 }
 
 impl MasterSystem {
-    pub fn new(mut rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<MasterSystem>, String> {
+    pub fn new(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<MasterSystem>, String> {
+        Self::with(rom, dir, false)
+    }
+
+    pub fn game_gear(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<MasterSystem>, String> {
+        Self::with(rom, dir, true)
+    }
+
+    fn with(mut rom: Vec<u8>, dir: Option<&Path>, gg: bool) -> Result<Box<MasterSystem>, String> {
         // En-tête de 512 octets de certains copieurs.
         if rom.len() % 0x4000 == 512 {
             rom.drain(..512);
@@ -158,12 +200,18 @@ impl MasterSystem {
         // Empreinte : le jeu et les sources du traducteur (un cache d'un autre traducteur est ignoré).
         let version = crate::jit::hash(concat!(include_str!("mod.rs"), include_str!("../md/z80_recomp.rs")).as_bytes());
         let jit = Jit::new(dir, crate::jit::hash(&rom) ^ version)?;
+        // En-tête Codemasters : somme et son complément, en 7FE6 et 7FE8.
+        let word = |o: usize| rom.get(o..o + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+        let codemasters = word(0x7FE6) != 0 && word(0x7FE6).wrapping_add(word(0x7FE8)) == 0;
         let bus = Bus {
+            gg,
+            pan: 0xFF,
+            codemasters,
             rom: Arc::new(rom),
             ram: vec![0; 0x2000],
             cart_ram: vec![0; 0x8000],
-            map: [0, 0, 1, 2],
-            vdp: Vdp::new(),
+            map: [0, 0, 1, if codemasters { 0 } else { 2 }],
+            vdp: Vdp::new(gg),
             buttons: 0,
             io_ctrl: 0xFF,
             code_map: vec![false; 0x2000],
@@ -220,7 +268,7 @@ impl MasterSystem {
     /// Fin (exclue) de la page de `pc`, et sa banque si c'est de la ROM (le code y est constant).
     fn page(&self, pc: u16) -> (u32, Option<u32>) {
         match pc {
-            0..=0x3FF => (0x400, Some(0)),
+            0..=0x3FF if !self.bus.codemasters => (0x400, Some(0)),
             0xC000.. => (0x1_0000, None),
             0x8000.. if self.bus.cart_ram_on() => (0xC000, None),
             _ => ((pc as u32 | 0x3FFF) + 1, Some(self.bus.bank((pc >> 14) as usize) as u32)),
@@ -291,7 +339,7 @@ impl MasterSystem {
         }
         let j = &self.z80;
         let regs = |z: &Z80| ([z.a, z.f, z.b, z.c, z.d, z.e, z.h, z.l, z.r, z.i, z.im], z.alt, [z.ix, z.iy, z.sp, z.pc], [z.iff1, z.iff2, z.halted, z.ei_delay]);
-        if regs(j) != regs(&z) || done != cycles || b.ram != self.bus.ram || b.vdp.vram != self.bus.vdp.vram || b.vdp.regs != self.bus.vdp.regs || b.map != self.bus.map {
+        if regs(j) != regs(&z) || done != cycles || b.ram != self.bus.ram || b.vdp.vram != self.bus.vdp.vram || b.vdp.cram != self.bus.vdp.cram || b.vdp.regs != self.bus.vdp.regs || b.map != self.bus.map {
             self.mismatches += 1;
             if self.log.len() < 20 {
                 self.log.push(format!("bloc {pc:04X} : interpréteur {:02X?} ({done} cycles), traduit {:02X?} ({cycles})", regs(&z), regs(j)));
@@ -323,13 +371,15 @@ impl MasterSystem {
 
 impl Machine for MasterSystem {
     fn info(&self) -> SystemInfo {
-        SystemInfo { width: vdp::W as u32, height: vdp::H as u32, fps: CLOCK / (LINES as f64 * LINE_CYCLES as f64), sample_rate: RATE }
+        let (w, h) = if self.bus.gg { (vdp::GG_W, vdp::GG_H) } else { (vdp::W, vdp::H) };
+        SystemInfo { width: w as u32, height: h as u32, fps: CLOCK / (LINES as f64 * LINE_CYCLES as f64), sample_rate: RATE }
     }
     fn run_frame(&mut self, buttons: u32) {
-        // Bits 0-5 : haut, bas, gauche, droite, 1, 2 ; bit 6 : Pause (bouton de la console : NMI).
+        // Bits 0-5 : haut, bas, gauche, droite, 1, 2 ; bit 6 : Pause (bouton de la console : NMI) ou Start
+        // (Game Gear, lu par un port).
         self.bus.buttons = buttons;
         let pause = buttons & 0x40 != 0;
-        if pause && !self.pause {
+        if pause && !self.pause && !self.bus.gg {
             self.z80.halted = false;
             self.z80.iff1 = false;
             for v in self.z80.pc.to_be_bytes() {
@@ -373,8 +423,8 @@ impl Machine for MasterSystem {
     }
     fn stats(&self) -> String {
         format!(
-            "Master System : {} images, {} blocs exécutés, {} traduits, {} relus du cache ; PC {:04X}, VDP {:02X?}",
-            self.frames, self.blocks_run, self.jit.compiled, self.jit.loaded, self.z80.pc, self.bus.vdp.regs
+            "{} : {} images, {} blocs exécutés, {} traduits, {} relus du cache ; PC {:04X}, VDP {:02X?}",
+            if self.bus.gg { "Game Gear" } else { "Master System" }, self.frames, self.blocks_run, self.jit.compiled, self.jit.loaded, self.z80.pc, self.bus.vdp.regs
         )
     }
     fn set_verify(&mut self, on: bool) {

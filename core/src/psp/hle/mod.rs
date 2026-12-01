@@ -356,6 +356,11 @@ impl Psp {
     pub fn hle_init(&mut self) {
         // Zone basse réservée par le système.
         self.k.user.alloc_at(super::USER_BASE, 0x4000, "usersystemlib");
+        // PSP_TIME (secondes depuis 1970) : heure fixe, essais reproductibles.
+        if let Some(t) = std::env::var("PSP_TIME").ok().and_then(|v| v.parse::<u64>().ok()) {
+            self.k.rtc_offset = t * 1_000_000;
+            return;
+        }
         self.k.rtc_offset = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
     }
 
