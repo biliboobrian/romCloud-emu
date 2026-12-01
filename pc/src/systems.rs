@@ -452,6 +452,34 @@ pub const ALL: &[System] = &[
         analog: false,
         disc: true,
     },
+    System {
+        id: "gba",
+        name: "Game Boy Advance",
+        short: "GBA",
+        extensions: &["gba", "agb"],
+        buttons: &[
+            b("A", "A", 1 << 0),
+            b("B", "B", 1 << 1),
+            b("SELECT", "Select", 1 << 2),
+            b("START", "Start", 1 << 3),
+            b("RIGHT", "Droite", 1 << 4),
+            b("LEFT", "Gauche", 1 << 5),
+            b("UP", "Haut", 1 << 6),
+            b("DOWN", "Bas", 1 << 7),
+            b("R", "R", 1 << 8),
+            b("L", "L", 1 << 9),
+        ],
+        keys: keys! {
+            PAD_A => "A", PAD_B => "B", PAD_X => "B", PAD_Y => "A", PAD_LB => "L", PAD_RB => "R", PAD_LT => "L", PAD_RT => "R",
+            PAD_START => "START", PAD_BACK => "SELECT",
+            K_X => "A", K_Z => "B", K_A => "L", K_S => "R", K_ENTER => "START", K_RSHIFT => "SELECT",
+        },
+        aspect: 240.0 / 160.0,
+        layers: false,
+        touch: false,
+        analog: false,
+        disc: false,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).

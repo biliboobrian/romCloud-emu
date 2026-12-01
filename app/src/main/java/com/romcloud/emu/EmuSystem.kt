@@ -557,7 +557,25 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX)
+    /** Game Boy Advance (bits du registre des touches, core/src/gba). */
+    val GBA = EmuSystem(
+        id = "gba",
+        name = "Game Boy Advance",
+        shortName = "GBA",
+        extensions = listOf("gba", "agb"),
+        buttons = gameBoyButtons + listOf(PadButton("R", "R", 0x100), PadButton("L", "L", 0x200)),
+        pad = PadLayout(face = listOf("B", "A"), center = listOf("SELECT", "START"), shoulders = listOf("L", "R")),
+        defaultKeys = gameBoyKeys + mapOf(
+            KeyEvent.KEYCODE_BUTTON_L1 to "L",
+            KeyEvent.KEYCODE_BUTTON_R1 to "R",
+            KeyEvent.KEYCODE_A to "L",
+            KeyEvent.KEYCODE_S to "R",
+        ),
+        aspect = 240f / 160f,
+        recompiled = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 
