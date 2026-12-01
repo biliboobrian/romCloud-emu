@@ -670,6 +670,8 @@ impl Os {
         let i = (op & 0x3FF_FFFF) as usize;
         let Some(f) = self.fns.get(i) else { return };
         self.calls += 1;
+        // Un appel du système coûte quelques dizaines de cycles.
+        self.c().left -= 30;
         self.blocked = false;
         let h = f.2;
         if self.trace {

@@ -13,6 +13,8 @@ pub struct Io {
     pub view: u32,
     last_special: bool,
     held: u32,
+    /// Dernier échantillon du GamePad rendu.
+    sample: u64,
     pub default_thread: [u32; 3],
     pub system_queue: u32,
     pub io_queue: u32,
@@ -46,7 +48,7 @@ pub const TV_H: u32 = 720;
 
 impl Io {
     pub fn new() -> Io {
-        Io { buttons: 0, touch: None, sticks: [0; 4], clicks: (false, false), view: std::env::var("WIIU_VIEW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), last_special: false, held: 0, default_thread: [0; 3], system_queue: 0, io_queue: 0, system_info: 0, save_path: 0, font: (0, 0), ints_off: [false; 3], lc_used: [0; 3], report_line: String::new(), reports: Vec::new(), exiting: 0, next_handle: 0x100, swkbd: (0, 0), erreula: false, zstreams: BTreeMap::new() }
+        Io { buttons: 0, touch: None, sticks: [0; 4], clicks: (false, false), view: std::env::var("WIIU_VIEW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), last_special: false, held: 0, sample: u64::MAX, default_thread: [0; 3], system_queue: 0, io_queue: 0, system_info: 0, save_path: 0, font: (0, 0), ints_off: [false; 3], lc_used: [0; 3], report_line: String::new(), reports: Vec::new(), exiting: 0, next_handle: 0x100, swkbd: (0, 0), erreula: false, zstreams: BTreeMap::new() }
     }
     /// Masque de l'application : A 1, B 2, X 4, Y 8, Plus 16, Moins 32, haut 64, bas 128, gauche 256, droite 512, L 1024,
     /// R 2048, ZL 4096, ZR 8192, Home 16384. Bit 15 nul : bâtons en quartets signés (-7 à 7, y positif vers le bas),
@@ -137,6 +139,16 @@ fn vpad_read(os: &mut Os) {
         }
         return os.ret(0);
     }
+    // Le GamePad envoie 200 échantillons par seconde ; entre deux, rien de neuf (et l'appel prend quelques microsecondes).
+    os.c().left -= 3000;
+    let k = os.now() / (CLOCK / 200);
+    if k == os.io.sample {
+        if err != 0 {
+            os.mem.w32(err, u32::MAX);
+        }
+        return os.ret(0);
+    }
+    os.io.sample = k;
     const MAP: [u32; 15] = [0x8000, 0x4000, 0x2000, 0x1000, 8, 4, 0x200, 0x100, 0x800, 0x400, 0x20, 0x10, 0x80, 0x40, 2];
     let b = os.io.buttons;
     let mut h = 0;

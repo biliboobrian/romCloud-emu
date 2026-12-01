@@ -73,6 +73,8 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     ("coreinit", "OSScreenClearBufferEx", |os| {
         let (k, c) = (os.a(0) as usize & 1, os.a(1));
         let a = os.gx.screen.buf[k] + os.gx.screen.back[k] * size(k);
+        // Environ un octet par cycle sur la console.
+        os.c().left -= size(k) as i32;
         for p in os.mem.bytes(a, size(k)).chunks_exact_mut(4) {
             p.copy_from_slice(&c.to_be_bytes());
         }
@@ -84,6 +86,7 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     ("coreinit", "OSScreenPutFontEx", |os| {
         let (k, c, r) = (os.a(0) as usize & 1, os.a(1), os.a(2));
         let s = os.mem.cstr(os.a(3));
+        os.c().left -= 300 * s.len() as i32;
         text(os, k, c, r, &s)
     }),
     ("coreinit", "OSScreenFlipBuffersEx", |os| {

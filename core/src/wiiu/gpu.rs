@@ -374,6 +374,22 @@ impl Gpu {
         self.surf(mem, base << 8, info >> 15 & 15, pitch, height, view & 0x7FF, fmt, 0, true)
     }
 
+    /// Ménage, de temps en temps : textures et surfaces qui ne servent plus depuis longtemps.
+    pub fn tidy(&mut self, mem: &Mem) {
+        if self.frame % 120 != 0 {
+            return;
+        }
+        let f = self.frame;
+        self.textures.retain(|_, e| f - e.frame < 600 || e.from.is_some());
+        while self.surfs.len() > 64 {
+            let k = (0..self.surfs.len()).min_by_key(|&k| self.surfs[k].version).unwrap();
+            self.flush();
+            self.write_back(mem, k);
+            self.surfs.remove(k);
+            self.textures.retain(|_, e| e.from.is_none());
+        }
+    }
+
     // --- Textures ---
 
     fn texture(&mut self, mem: &Mem, d: Desc) -> Arc<Texture> {

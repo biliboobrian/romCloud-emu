@@ -59,6 +59,10 @@ pub fn vsync(os: &mut Os) {
     os.gx.last_vsync = now;
     os.gx.since += 1;
     os.gx.gpu.frame += 1;
+    {
+        let Os { gx, mem, .. } = os;
+        gx.gpu.tidy(mem);
+    }
     let (cb, u) = os.gx.callbacks[2];
     os.service(1, cb, [2, u, 0, 0]);
     if !os.gx.queue.is_empty() && os.gx.since >= os.gx.interval {
