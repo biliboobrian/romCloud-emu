@@ -415,7 +415,13 @@ impl Loader {
 
     pub fn fetch(&self, cp: &CpRegs, d: &[u8], n: usize, ram: &[u8], out: &mut Vec<InVertex>) {
         out.clear();
-        out.resize(n, blank(cp));
+        self.fetch_append(cp, d, n, ram, out);
+    }
+    /// Sommets ajoutés à `out`.
+    pub fn fetch_append(&self, cp: &CpRegs, d: &[u8], n: usize, ram: &[u8], out: &mut Vec<InVertex>) {
+        let at = out.len();
+        out.resize(at + n, blank(cp));
+        let out = &mut out[at..];
         match self.f {
             Some(f) => {
                 let ctx = LoadCtx { ram: ram.as_ptr(), limit: ram.len() as u64 - 64, base: cp.base.map(u64::from), stride: cp.stride.map(u64::from) };
@@ -588,6 +594,13 @@ fn channel(c: u32, mat: [f32; 4], amb: [f32; 4], l: &[Light], pos: [f32; 3], n: 
 pub fn process(l: &Loader, cp: &CpRegs, xf: &mut Xf, data: &[u8], n: usize, ram: &[u8], ngen: usize, out: &mut Vec<OutVertex>) {
     let mut tmp = std::mem::take(&mut xf.tmp);
     l.fetch(cp, data, n, ram, &mut tmp);
+    transform(xf, &tmp, ngen, out);
+    xf.tmp = tmp;
+}
+
+/// Sommets lus, transformés.
+pub fn transform(xf: &Xf, tmp: &[InVertex], ngen: usize, out: &mut Vec<OutVertex>) {
+    let n = tmp.len();
     let nchan = (xf.u[0x1009] & 3).min(2) as usize;
     let lights_used = (0..nchan).any(|i| (xf.u[0x100E + i] | xf.u[0x1010 + i]) & 2 != 0);
     let all: [Light; 8] = std::array::from_fn(|i| {
@@ -606,7 +619,7 @@ pub fn process(l: &Loader, cp: &CpRegs, xf: &mut Xf, data: &[u8], n: usize, ram:
     let proj: [f32; 6] = std::array::from_fn(|i| xf.f[0x1020 + i]);
     let ortho = xf.u[0x1026] & 1 != 0;
     out.reserve(n);
-    for v in &tmp {
+    for v in tmp {
         let pm = (v.pn as usize * 4).min(0xF4);
         let p = xf.mat4(pm, v.pos);
         let mut o = OutVertex::default();
@@ -682,7 +695,6 @@ pub fn process(l: &Loader, cp: &CpRegs, xf: &mut Xf, data: &[u8], n: usize, ram:
         }
         out.push(o);
     }
-    xf.tmp = tmp;
 }
 
 /// Essais : lecteurs au hasard.

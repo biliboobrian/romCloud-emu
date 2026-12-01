@@ -9,6 +9,8 @@ pub struct Level {
     pub px: Vec<u32>,
 }
 pub struct Texture {
+    /// Numéro unique (textures du processeur graphique).
+    pub id: u64,
     pub levels: Vec<Level>,
 }
 
@@ -169,6 +171,10 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Change quand les textures doivent être revérifiées.
+    pub fn stamp(&self) -> (u64, u64) {
+        (self.gen, self.frame)
+    }
     pub fn invalidate(&mut self) {
         self.gen += 1;
     }
@@ -219,7 +225,7 @@ impl Cache {
             p += size(lw, lh, fmt);
         }
         self.decoded += 1;
-        let tex = Arc::new(Texture { levels: ls });
+        let tex = Arc::new(Texture { id: self.decoded, levels: ls });
         if self.map.len() > 1500 {
             let cut = used.saturating_sub(800);
             self.map.retain(|_, e| e.used > cut);
