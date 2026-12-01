@@ -475,7 +475,7 @@ fn calendar() {
 fn real_boot() {
     let Some(b) = real() else { return };
     std::env::set_var("NGP_FIXED_CLOCK", "1");
-    let mut m = Ngp::with(cart(&[&EI0[..], &FOREVER[..]].concat(), true), Some(b.clone()), false, true, None).unwrap();
+    let mut m = Ngp::with(cart(&FOREVER, true), Some(b.clone()), false, true, None).unwrap();
     m.set_verify(true);
     let mut f = 0;
     while !(0x20_0000..0x40_0000).contains(&m.core.st.pc) && f < 4000 {
@@ -485,7 +485,7 @@ fn real_boot() {
     println!("jeu lancé à l'image {f}, {} blocs comparés, {} différents", m.core.run, m.core.bad);
     assert!(f < 4000);
     assert_eq!(m.core.bad, 0, "{:?}", m.core.notes);
-    let n = Ngp::with(cart(&[&EI0[..], &FOREVER[..]].concat(), true), Some(b), false, false, None).unwrap();
+    let n = Ngp::with(cart(&FOREVER, true), Some(b), false, false, None).unwrap();
     println!("registres {:X?}\n   nôtres {:X?}", &m.core.st.r[..20], &n.core.st.r[..20]);
     // Ce que la documentation promet au jeu est identique.
     for a in (0x6C00..0x6C14).chain(0x6C58..0x6C5A).chain(0x6C7A..0x6C7E).chain(0x6F80..0x6F88).chain([0x6F91]).chain(0x6FB8..0x7000) {

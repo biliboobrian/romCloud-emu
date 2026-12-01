@@ -132,8 +132,6 @@ impl Rd<'_> {
     }
 }
 
-const MASK_F: u32 = 0xD7;
-
 fn to_state(v: &[u32]) -> State {
     let mut st = State::default();
     for b in 0..4 {
@@ -249,7 +247,7 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
         }
         let start = st.pc;
         let repeat = ["LDIR", "LDDR", "CPIR", "CPDR"].iter().any(|f| family.ends_with(f));
-        let (got, mem, touched) = if jit {
+        let (got, mem) = if jit {
             for &(x, v) in &ra {
                 rig.bus.set(x, v as u8);
             }
@@ -264,7 +262,7 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
                 rig.again();
             }
             let m: Vec<u8> = rb.iter().map(|&(x, _)| rig.bus.ram[x as usize]).collect();
-            (rig.core.st.clone(), m, ())
+            (rig.core.st.clone(), m)
         } else {
             for &(x, v) in &ra {
                 flat.set(x, v as u8);
@@ -277,9 +275,8 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
                 Interp::step(&mut s, flat, 0, &mut Fetch::default());
             }
             let m: Vec<u8> = rb.iter().map(|&(x, _)| flat.ram[x as usize]).collect();
-            (s, m, ())
+            (s, m)
         };
-        let _ = touched;
         let bad_mem = rb.iter().zip(&mem).find(|((_, v), m)| *v as u8 != **m);
         let (other, flags) = diff(&got, &want, excluded(&family));
         t.n += 1;
@@ -351,7 +348,6 @@ fn sst() {
         }
     }
     println!("{} formes, {n} vecteurs ({skip} écartés) : {bad} faux, {flags} drapeaux seuls ; {forms} formes touchées", out.len());
-    let _ = MASK_F;
     assert_eq!(bad + flags, 0);
 }
 
@@ -483,4 +479,24 @@ fn random_programs() {
     }
     println!("{rounds} blocs ({steps} instructions), {bad} différents, {skipped} écartés (programme qui se réécrit)");
     assert_eq!(bad, 0);
+}
+
+/// Le code se traduit aussi pour ARM64, sans relocalisation.
+#[test]
+fn arm64() {
+    use cranelift_codegen::control::ControlPlane;
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut f = settings::builder();
+    f.set("opt_level", "none").unwrap();
+    f.set("enable_probestack", "false").unwrap();
+    f.set("preserve_frame_pointers", "true").unwrap();
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-unknown-linux-gnu").unwrap().finish(settings::Flags::new(f)).unwrap();
+    let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    for _ in 0..4000 {
+        let code = random_code(&mut rng);
+        let b = build(&*isa, &|a| code[a as usize & 31], 0x20_0000, 8, (rng.next() & 3) as usize);
+        let mut ctx = cranelift_codegen::Context::for_function(b.func);
+        let c = ctx.compile(&*isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner)).unwrap();
+        assert!(c.buffer.relocs().is_empty());
+    }
 }
