@@ -202,8 +202,15 @@ impl Gpu {
                         _ => c,
                     };
                     tex::pack(fmt, num, raster::swap_out(sw, n, c), &mut e[..t.bpp]);
-                    for p in t.bytes().chunks_exact_mut(t.bpp) {
-                        p.copy_from_slice(&e[..t.bpp]);
+                    if t.bpp == 4 {
+                        let v = [e[0], e[1], e[2], e[3]];
+                        // SAFETY : tableaux de quatre octets, sans contrainte d’alignement.
+                        let (_, d, _) = unsafe { t.bytes().align_to_mut::<[u8; 4]>() };
+                        d.fill(v);
+                    } else {
+                        for p in t.bytes().chunks_exact_mut(t.bpp) {
+                            p.copy_from_slice(&e[..t.bpp]);
+                        }
                     }
                     self.touch(k);
                 }

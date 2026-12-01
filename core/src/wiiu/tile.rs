@@ -183,18 +183,32 @@ pub fn level(mode: u32, bpp: u32, block: u32, w: u32, h: u32, slices: u32, volum
     Level { l: Layout { mode: m, bpp, pitch, height, depth, swizzle: 0 }, size: (pitch as u64 * height as u64 * n as u64 * bpp as u64 / 8) as u32, align: ba, w: lw.div_ceil(block), h: lh.div_ceil(block) }
 }
 
-/// Copie d'une image entre la mémoire (rangée selon `l`) et un tableau linéaire de `w` × `h` éléments.
+/// Copie d’une image entre la mémoire (rangée selon `l`) et un tableau linéaire de `w` × `h` éléments.
 pub fn copy(mem: *mut u8, room: u32, l: &Layout, slice: u32, w: u32, h: u32, lin: &mut [u8], to_mem: bool) {
-    let n = (l.bpp / 8) as usize;
-    let row = w as usize * n;
+    match l.bpp {
+        8 => copy_n::<1>(mem, room, l, slice, w, h, lin, to_mem),
+        16 => copy_n::<2>(mem, room, l, slice, w, h, lin, to_mem),
+        32 => copy_n::<4>(mem, room, l, slice, w, h, lin, to_mem),
+        64 => copy_n::<8>(mem, room, l, slice, w, h, lin, to_mem),
+        _ => copy_n::<16>(mem, room, l, slice, w, h, lin, to_mem),
+    }
+}
+#[allow(clippy::too_many_arguments)]
+fn copy_n<const N: usize>(mem: *mut u8, room: u32, l: &Layout, slice: u32, w: u32, h: u32, lin: &mut [u8], to_mem: bool) {
+    let room = room as usize;
+    let row = w as usize * N;
+    let linear = matches!(l.mode, 0 | 1 | 16);
+    let t = thickness(l.mode);
+    // Microtuile contiguë : base commune, décalages qui ne dépendent que de la position dans la tuile.
+    let whole = l.mode < 4 || l.bpp * 64 * t <= 2048;
+    let mut bases: Vec<usize> = Vec::new();
     for y in 0..h {
         let line = &mut lin[y as usize * row..][..row];
-        let linear = matches!(l.mode, 0 | 1 | 16);
         if linear {
-            let o = offset(l, 0, y, slice);
-            if o as usize + row <= room as usize {
+            let o = offset(l, 0, y, slice) as usize;
+            if o + row <= room {
                 // SAFETY : borné par `room`.
-                let m = unsafe { std::slice::from_raw_parts_mut(mem.add(o as usize), row) };
+                let m = unsafe { std::slice::from_raw_parts_mut(mem.add(o), row) };
                 if to_mem {
                     m.copy_from_slice(line);
                 } else {
@@ -203,46 +217,35 @@ pub fn copy(mem: *mut u8, room: u32, l: &Layout, slice: u32, w: u32, h: u32, lin
             }
             continue;
         }
-        // Une ligne de microtuile : 8 éléments dont les décalages relatifs ne dépendent que de y et de la tuile.
-        let t = thickness(l.mode);
-        let idx: [usize; 8] = std::array::from_fn(|x| pixel_index(x as u32, y & 7, slice & (t - 1), l) as usize * n);
-        let mut x = 0;
-        while x < w {
-            let k = 8.min(w - x) as usize;
-            if l.mode < 4 || l.bpp * 64 * t <= 2048 {
-                // La microtuile tient dans 256 octets contigus ou est contiguë : base commune.
-                let base = offset(l, x & !7, y & !7, slice & !(t - 1)) as usize - pixel_index(0, 0, 0, l) as usize * n;
-                for (i, &o) in idx.iter().enumerate().take(k) {
-                    let a = base + o;
-                    if a + n <= room as usize {
-                        let p = &mut line[(x as usize + i) * n..][..n];
-                        // SAFETY : borné par `room`.
-                        unsafe {
-                            if to_mem {
-                                std::ptr::copy_nonoverlapping(p.as_ptr(), mem.add(a), n);
-                            } else {
-                                std::ptr::copy_nonoverlapping(mem.add(a), p.as_mut_ptr(), n);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for i in 0..k {
-                    let a = offset(l, x + i as u32, y, slice) as usize;
-                    if a + n <= room as usize {
-                        let p = &mut line[(x as usize + i) * n..][..n];
-                        // SAFETY : borné par `room`.
-                        unsafe {
-                            if to_mem {
-                                std::ptr::copy_nonoverlapping(p.as_ptr(), mem.add(a), n);
-                            } else {
-                                std::ptr::copy_nonoverlapping(mem.add(a), p.as_mut_ptr(), n);
-                            }
-                        }
+        let one = |a: usize, p: *mut u8| {
+            if a + N <= room {
+                // SAFETY : borné par `room` ; `p` désigne un élément de la ligne.
+                unsafe {
+                    let m = mem.add(a) as *mut [u8; N];
+                    if to_mem {
+                        *m = *(p as *const [u8; N]);
+                    } else {
+                        *(p as *mut [u8; N]) = *m;
                     }
                 }
             }
-            x += 8;
+        };
+        if whole {
+            if y & 7 == 0 || bases.is_empty() {
+                let first = pixel_index(0, 0, 0, l) as usize * N;
+                bases.clear();
+                bases.extend((0..w).step_by(8).map(|x| offset(l, x, y & !7, slice & !(t - 1)) as usize - first));
+            }
+            let idx: [usize; 8] = std::array::from_fn(|x| pixel_index(x as u32, y & 7, slice & (t - 1), l) as usize * N);
+            for (b, e) in bases.iter().zip(line.chunks_mut(8 * N)) {
+                for (p, i) in e.chunks_exact_mut(N).zip(idx) {
+                    one(b + i, p.as_mut_ptr());
+                }
+            }
+        } else {
+            for (x, p) in line.chunks_exact_mut(N).enumerate() {
+                one(offset(l, x as u32, y, slice) as usize, p.as_mut_ptr());
+            }
         }
     }
 }
