@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::super::render::{List, Poly, Scene, Vertex};
+use super::super::render::{List, Poly, Scene, Vertex, FAR};
 use super::super::tex::Tex;
 
 /// Mots d'un sommet.
@@ -176,8 +176,11 @@ fn samp(tsp: u32) -> u8 {
     ((tsp >> 13 & 3 != 0) as u32 | (tsp >> 15 & 15) << 1) as u8
 }
 
+/// Au-delà de cette distance de l'image, les triangles sont coupés ici (le rasteriseur y perd en précision).
+const GUARD: f64 = 3072.0;
+
 fn fix(v: f32) -> f32 {
-    ((v.clamp(-32768.0, 32767.0) as f64 * 16.0).round_ties_even() / 16.0) as f32
+    ((v.clamp(-FAR, FAR) as f64 * 16.0).round_ties_even() / 16.0) as f32
 }
 
 /// Mélange du seul texel « source × 1, image × 0 », première image pour les deux.
@@ -374,6 +377,11 @@ impl Prep {
             }
         }
         let first = (self.verts.len() / VW) as u32;
+        let far = |v: &Vertex| v.x.abs() as f64 > GUARD + 1000.0 || v.y.abs() as f64 > GUARD + 1000.0;
+        if t.fourth == NONE && p.iter().any(|v| far(v)) {
+            let n = self.clipped(&words[..3], p.map(|v| [fix(v.x) as f64 + shift as f64, fix(v.y) as f64 + shift as f64]));
+            return (n > 0).then_some((first, n));
+        }
         if t.fourth == NONE {
             words[..3].iter().for_each(|w| self.verts.extend_from_slice(w));
             return Some((first, 3));
@@ -403,6 +411,63 @@ impl Prep {
             self.verts.extend_from_slice(&words[i]);
         }
         Some((first, 6))
+    }
+
+    /// Triangle coupé au bord de la zone où le rasteriseur est précis ; rend le nombre de sommets écrits. Les
+    /// points de coupe sont calculés dans un sens propre à l'arête : deux triangles voisins ont les mêmes.
+    fn clipped(&mut self, w: &[[u32; VW]], at: [[f64; 2]; 3]) -> u32 {
+        #[derive(Clone, Copy)]
+        struct P {
+            p: [f64; 2],
+            /// Parts des trois sommets.
+            g: [f64; 3],
+        }
+        let mut poly: Vec<P> = (0..3).map(|i| P { p: at[i], g: std::array::from_fn(|k| (k == i) as u32 as f64) }).collect();
+        for (axis, sign) in [(0, 1.0), (0, -1.0), (1, 1.0), (1, -1.0)] {
+            // Image de 2048 au plus : même marge des deux côtés.
+            let lim = if sign > 0.0 { GUARD } else { GUARD + 2048.0 };
+            let d = |p: &P| p.p[axis] * sign + lim;
+            let src = std::mem::take(&mut poly);
+            for i in 0..src.len() {
+                let (a, b) = (&src[i], &src[(i + 1) % src.len()]);
+                if d(a) >= 0.0 {
+                    poly.push(*a);
+                }
+                if (d(a) >= 0.0) != (d(b) >= 0.0) {
+                    let (a, b) = if (a.p[0], a.p[1]) < (b.p[0], b.p[1]) { (a, b) } else { (b, a) };
+                    let k = d(a) / (d(a) - d(b));
+                    poly.push(P { p: std::array::from_fn(|j| a.p[j] + (b.p[j] - a.p[j]) * k), g: std::array::from_fn(|j| a.g[j] + (b.g[j] - a.g[j]) * k) });
+                }
+            }
+        }
+        let f = f32::from_bits;
+        let out: Vec<[u32; VW]> = poly
+            .iter()
+            .map(|p| {
+                if let Some(i) = (0..3).find(|&i| p.g[i] == 1.0) {
+                    return w[i];
+                }
+                let mut o = w[2];
+                let mix = |v: &dyn Fn(usize) -> f64| (0..3).map(|i| v(i) * p.g[i]).sum::<f64>();
+                let z = mix(&|i| f(w[i][2]) as f64);
+                (o[0], o[1], o[2]) = ((p.p[0] as f32).to_bits(), (p.p[1] as f32).to_bits(), (z as f32).to_bits());
+                for k in [3, 4, 7, 8] {
+                    o[k] = ((mix(&|i| f(w[i][k]) as f64 * f(w[i][2]) as f64) / z) as f32).to_bits();
+                }
+                for k in [5, 6, 9, 10] {
+                    o[k] = (0..4).fold(0, |c, b| c | ((mix(&|i| (w[i][k] >> (8 * b) & 255) as f64 * f(w[i][2]) as f64) / z + 0.5).clamp(0.0, 255.0) as u32) << (8 * b));
+                }
+                o
+            })
+            .collect();
+        let mut n = 0;
+        for i in 2..out.len() {
+            for k in [0, i - 1, i] {
+                self.verts.extend_from_slice(&out[k]);
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Rectangle de tuiles (fond, fin d'un volume), à la profondeur `z`.

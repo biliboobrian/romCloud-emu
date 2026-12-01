@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::tex::Tex;
 
 pub const TILE: usize = 32;
+/// Coordonnées des sommets bornées là : au-delà, les produits des arêtes ne tiendraient plus sur 64 bits.
+pub const FAR: f32 = 16_777_216.0;
 
 /// Paramètres d'un objet (ISP, TSP, texture), et ceux de l'autre volume s'il en a deux.
 #[derive(Clone)]
@@ -133,7 +135,7 @@ pub fn setup(poly: u32, v: [u32; 3], verts: &[Vertex], fourth: Option<u32>, cull
     if p.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
-    let fix = |f: f32| (f.clamp(-32768.0, 32767.0) as f64 * 16.0).round_ties_even() as i64;
+    let fix = |f: f32| (f.clamp(-FAR, FAR) as f64 * 16.0).round_ties_even() as i64;
     let q: [(i64, i64); 3] = std::array::from_fn(|i| (fix(p[i].x), fix(p[i].y)));
     // Aire en virgule flottante : signe pour l'élimination.
     let (ax, ay, bx, by) = ((p[1].x - p[0].x) as f64, (p[1].y - p[0].y) as f64, (p[2].x - p[0].x) as f64, (p[2].y - p[0].y) as f64);
