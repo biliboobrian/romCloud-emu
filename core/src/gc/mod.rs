@@ -4,6 +4,7 @@ pub mod boot;
 pub mod disc;
 pub mod dsp;
 pub mod dsp_lle;
+pub mod dsp_ops;
 pub mod dtk;
 pub mod exi;
 pub mod font;

@@ -955,6 +955,9 @@ impl Em<'_> {
         if op >> 26 == 19 && Op(op).xo10() == 150 {
             return self.goto(self.pc.wrapping_add(4));
         }
+        if op >> 26 == 19 && Op(op).xo10() == 50 {
+            return self.rfi(op);
+        }
         self.flush();
         let (c, o, p) = (self.ctx, self.k(op), self.k(self.pc));
         self.call(self.sig_interp, H_INTERP, &[c, o, p]);
@@ -1795,16 +1798,7 @@ impl Em<'_> {
         let v = self.r(o.d());
         let old = self.ld(I32, O_MSR);
         let x = self.b.ins().bxor(v, old);
-        let x = self.b.ins().band_imm_u(x, !MSR_EE as i64);
-        let pr = self.b.ins().band_imm_u(old, MSR_PR as i64);
-        let x = self.b.ins().bor(x, pr);
-        let (e, d) = (self.ld(I8, O_EXT), self.ld(I8, O_DECP));
-        let p = self.b.ins().bor(e, d);
-        let p = self.b.ins().uextend(I32, p);
-        let ee = self.b.ins().band_imm_u(v, MSR_EE as i64);
-        let z = self.k(0);
-        let p = self.b.ins().select(ee, p, z);
-        let x = self.b.ins().bor(x, p);
+        let x = self.msr_slow(v, old, x);
         let (slow, fast) = (self.cold(), self.b.create_block());
         self.b.ins().brif(x, slow, &[], fast, &[]);
         self.b.switch_to_block(slow);
@@ -1814,6 +1808,44 @@ impl Em<'_> {
         self.b.ins().return_(&[]);
         self.b.switch_to_block(fast);
         self.st(v, O_MSR);
+        self.fp_ok = false;
+    }
+    /// Non nul si le changement de MSR (x : bits changés) demande le répartiteur : traduction d'adresses ou privilège
+    /// changés, ou interruption en attente désormais permise.
+    fn msr_slow(&mut self, v: Value, old: Value, x: Value) -> Value {
+        let x = self.b.ins().band_imm_u(x, !(MSR_EE | MSR_FP | MSR_FE | 0x1002) as i64);
+        let pr = self.b.ins().band_imm_u(old, MSR_PR as i64);
+        let x = self.b.ins().bor(x, pr);
+        let (e, d) = (self.ld(I8, O_EXT), self.ld(I8, O_DECP));
+        let p = self.b.ins().bor(e, d);
+        let p = self.b.ins().uextend(I32, p);
+        let ee = self.b.ins().band_imm_u(v, MSR_EE as i64);
+        let z = self.k(0);
+        let p = self.b.ins().select(ee, p, z);
+        self.b.ins().bor(x, p)
+    }
+    /// rfi : même règle, suite à l'adresse de SRR0.
+    fn rfi(&mut self, op: u32) {
+        let old = self.ld(I32, O_MSR);
+        let s1 = self.read_plain(SPR_SRR1);
+        const M: u32 = 0x87C0_FF73;
+        let a = self.b.ins().band_imm_u(old, !(M | 0x4_0000) as i64);
+        let n = self.b.ins().band_imm_u(s1, (M & !0x4_0000) as i64);
+        let v = self.b.ins().bor(a, n);
+        let x = self.b.ins().bxor(v, old);
+        let x = self.msr_slow(v, old, x);
+        let (slow, fast) = (self.cold(), self.b.create_block());
+        self.b.ins().brif(x, slow, &[], fast, &[]);
+        self.b.switch_to_block(slow);
+        self.flush();
+        let (c, w, pc) = (self.ctx, self.k(op), self.k(self.pc));
+        self.call(self.sig_interp, H_INTERP, &[c, w, pc]);
+        self.b.ins().return_(&[]);
+        self.b.switch_to_block(fast);
+        self.st(v, O_MSR);
+        let t = self.read_plain(SPR_SRR0);
+        let t = self.b.ins().band_imm_u(t, 0xFFFF_FFFC);
+        self.goto_dyn(t);
     }
 
     /// dcbz, dcbz_l : 32 octets à zéro.
