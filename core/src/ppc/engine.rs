@@ -69,6 +69,9 @@ unsafe extern "C" fn h_store(c: *mut Cpu, ea: u32, n: u32, v: u64) {
 unsafe extern "C" fn h_interp(c: *mut Cpu, op: u32, pc: u32) -> u32 {
     let c = unsafe { &mut *c };
     c.slow_ops += 1;
+    if let Some(m) = &mut c.slow_map {
+        *m.entry(op).or_default() += 1;
+    }
     c.s.pc = pc;
     c.npc = pc.wrapping_add(4);
     let _ = c.exec(op);
@@ -248,7 +251,8 @@ impl Engine {
         unsafe { std::mem::transmute::<usize, RegionFn>(self.tramp)(c, f) }
         let log = c.log.take().unwrap();
         let (after, ev, left, end) = (c.s.clone(), c.event, c.left, c.end);
-        let (sprs2, gqr2, sr2) = (std::mem::replace(&mut c.sprs, sprs), c.gqr, c.sr);
+        let (sprs2, gqr2, sr2) = (c.sprs.clone(), c.gqr, c.sr);
+        c.sprs.copy_from_slice(&sprs);
         c.gqr = gqr;
         c.sr = sr;
         let rd = |l: &Log| match l {
@@ -300,7 +304,7 @@ impl Engine {
             }
         }
         c.s = after;
-        c.sprs = sprs2;
+        c.sprs.copy_from_slice(&sprs2);
         c.gqr = gqr2;
         c.sr = sr2;
         c.event = ev;

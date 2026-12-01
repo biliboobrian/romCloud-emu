@@ -58,6 +58,9 @@ const O_EVENT: i32 = offset_of!(Cpu, event) as i32;
 const O_DTAB: i32 = offset_of!(Cpu, dtab) as i32;
 const O_CTAB: i32 = offset_of!(Cpu, ctab) as i32;
 const O_HELPERS: i32 = offset_of!(Cpu, helpers) as i32;
+const O_SPRS: i32 = offset_of!(Cpu, sprs_ptr) as i32;
+const O_EXT: i32 = offset_of!(Cpu, ext) as i32;
+const O_DECP: i32 = offset_of!(Cpu, dec_pending) as i32;
 const O_GQR: i32 = offset_of!(Cpu, gqr) as i32;
 
 /// Variables SSA : 0-31 r, 32-95 f (deux moitiés), 96-103 cr, puis CA, SO, OV, LR, CTR.
@@ -88,6 +91,11 @@ fn vty(i: usize) -> Type {
         96..=103 => I64,
         _ => I32,
     }
+}
+
+/// Registre spécial sans effet de bord (superviseur).
+fn is_plain(s: usize) -> bool {
+    matches!(s, 18 | 19 | 26 | 27 | 272..=275 | 912..=919)
 }
 
 pub const MODES: usize = 32;
@@ -163,7 +171,7 @@ fn is_end(op: u32) -> bool {
         17 => true,
         19 => matches!(o.xo10(), 50 | 150),
         31 => match o.xo10() {
-            146 | 210 | 242 => true,
+            210 | 242 => true,
             467 => matches!(o.spr(), SPR_HID2 | SPR_HID0 | SPR_WPAR | SPR_SDR1 | 528..=543 | 560..=575),
             _ => false,
         },
@@ -1684,6 +1692,28 @@ impl Em<'_> {
             }
             54 | 86 | 246 | 278 | 566 | 598 | 854 | 758 => {}
             1014 => self.zero_line(o),
+            470 => self.supervisor(op),
+            83 => {
+                self.supervisor_if(op, |e| {
+                    let v = e.ld(I32, O_MSR);
+                    e.set(d, v);
+                });
+            }
+            146 => self.mtmsr(o),
+            339 if is_plain(o.spr()) => {
+                let s = o.spr();
+                self.supervisor_if(op, |e| {
+                    let v = e.read_plain(s);
+                    e.set(d, v);
+                });
+            }
+            467 if is_plain(o.spr()) => {
+                let s = o.spr();
+                self.supervisor_if(op, |e| {
+                    let v = e.r(d);
+                    e.write_plain(s, v);
+                });
+            }
             339 if matches!(o.spr(), 1 | 8 | 9) => {
                 let v = match o.spr() {
                     8 => self.var(V_LR),
@@ -1722,6 +1752,67 @@ impl Em<'_> {
             }
             _ => self.slow(op),
         }
+    }
+
+    /// Mode superviseur (MSR[PR] nul) : corps en ligne ; sinon l'interpréteur lève l'exception.
+    fn supervisor_if(&mut self, op: u32, f: impl FnOnce(&mut Self)) {
+        let m = self.ld(I32, O_MSR);
+        let m = self.b.ins().band_imm_u(m, MSR_PR as i64);
+        let (slow, fast, join) = (self.cold(), self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(m, slow, &[], fast, &[]);
+        self.b.switch_to_block(slow);
+        let before = self.dirty;
+        self.slow(op);
+        self.b.ins().jump(join, &[]);
+        let after = self.dirty;
+        self.dirty = before;
+        self.b.switch_to_block(fast);
+        f(self);
+        self.b.ins().jump(join, &[]);
+        self.dirty |= after;
+        self.b.switch_to_block(join);
+    }
+    fn supervisor(&mut self, op: u32) {
+        self.supervisor_if(op, |_| {});
+    }
+    fn read_plain(&mut self, s: usize) -> Value {
+        if (912..920).contains(&s) {
+            return self.ld(I32, O_GQR + 4 * (s as i32 - 912));
+        }
+        let p = self.ld(I64, O_SPRS);
+        self.b.ins().load(I32, Self::fl(), p, 4 * s as i32)
+    }
+    fn write_plain(&mut self, s: usize, v: Value) {
+        if (912..920).contains(&s) {
+            return self.st(v, O_GQR + 4 * (s as i32 - 912));
+        }
+        let p = self.ld(I64, O_SPRS);
+        self.b.ins().store(Self::fl(), v, p, 4 * s as i32);
+    }
+    /// mtmsr : seul EE change et rien n'attend → suite de la région ; sinon retour au répartiteur.
+    fn mtmsr(&mut self, o: Op) {
+        let v = self.r(o.d());
+        let old = self.ld(I32, O_MSR);
+        let x = self.b.ins().bxor(v, old);
+        let x = self.b.ins().band_imm_u(x, !MSR_EE as i64);
+        let pr = self.b.ins().band_imm_u(old, MSR_PR as i64);
+        let x = self.b.ins().bor(x, pr);
+        let (e, d) = (self.ld(I8, O_EXT), self.ld(I8, O_DECP));
+        let p = self.b.ins().bor(e, d);
+        let p = self.b.ins().uextend(I32, p);
+        let ee = self.b.ins().band_imm_u(v, MSR_EE as i64);
+        let z = self.k(0);
+        let p = self.b.ins().select(ee, p, z);
+        let x = self.b.ins().bor(x, p);
+        let (slow, fast) = (self.cold(), self.b.create_block());
+        self.b.ins().brif(x, slow, &[], fast, &[]);
+        self.b.switch_to_block(slow);
+        self.flush();
+        let (c, w, pc) = (self.ctx, self.k(o.0), self.k(self.pc));
+        self.call(self.sig_interp, H_INTERP, &[c, w, pc]);
+        self.b.ins().return_(&[]);
+        self.b.switch_to_block(fast);
+        self.st(v, O_MSR);
     }
 
     /// dcbz, dcbz_l : 32 octets à zéro.

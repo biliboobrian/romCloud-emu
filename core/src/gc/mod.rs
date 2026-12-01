@@ -6,6 +6,7 @@ pub mod dsp;
 pub mod dsp_lle;
 pub mod dtk;
 pub mod exi;
+pub mod font;
 pub mod gx;
 pub mod hw;
 pub mod si;
@@ -197,6 +198,16 @@ impl Machine for GameCube {
         }
         if let dsp::Ucode::Ax(a) = &h.dsp.ucode {
             o += &format!("\nAX : {} ms de voix, commandes inconnues {:?}", a.voices, a.unknown);
+        }
+        if std::env::var("GC_VI").is_ok() {
+            o += &format!(" VI {:04x?} xfb {:x?}", &h.vi.r[..0x40], h.gx.xfb);
+        }
+        if let Some(m) = &e.cpu.slow_map {
+            let mut v: Vec<_> = m.iter().collect();
+            v.sort_by_key(|x| std::cmp::Reverse(*x.1));
+            for (k, n) in v.iter().take(25) {
+                o += &format!(" {k:08x}({}/{}):{n}", *k >> 26, *k >> 1 & 1023);
+            }
         }
         if !e.cpu.bad.is_empty() {
             o += &format!("\naccès invalides (pc, adresse) : {:x?}", &e.cpu.bad[..e.cpu.bad.len().min(6)]);

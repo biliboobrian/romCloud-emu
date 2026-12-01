@@ -295,6 +295,8 @@ pub struct Cpu {
     pub ctab: *const *mut usize,
     pub helpers: [usize; 24],
     pub tmp: [u64; 4],
+    /// Adresse de `sprs` (registres spéciaux sans effet, lus et écrits directement).
+    pub sprs_ptr: *mut u32,
     pub gqr: [u32; 8],
     /// Page physique de la file d'écriture (WPAR) si elle est permise ; u32::MAX sinon.
     pub gather_ea: u32,
@@ -331,6 +333,8 @@ pub struct Cpu {
     pub unknown: Vec<(u32, u32)>,
     /// Instructions passées par l'interpréteur depuis le code traduit (statistique).
     pub slow_ops: u64,
+    /// Essais (PPC_SLOW) : instructions passées par l'interpréteur.
+    pub slow_map: Option<HashMap<u32, u64>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -360,6 +364,7 @@ impl Cpu {
             ctab,
             helpers: [0; 24],
             tmp: [0; 4],
+            sprs_ptr: sprs.as_mut_ptr(),
             gqr: [0; 8],
             gather_ea: u32::MAX,
             gather_n: 0,
@@ -388,6 +393,7 @@ impl Cpu {
             bad: Vec::new(),
             unknown: Vec::new(),
             slow_ops: 0,
+            slow_map: std::env::var("PPC_SLOW").is_ok().then(HashMap::new),
         };
         c.rebuild(true);
         c

@@ -72,6 +72,9 @@ pub struct Gx {
     /// Image affichée la plus récente copiée : adresse et taille.
     pub xfb: Option<(u32, u32, u32)>,
     pub log: Vec<String>,
+    /// Essais (GC_DRAWS) : dessins écrits après tant de copies.
+    dump: Option<u64>,
+    dump_dir: Option<String>,
 }
 
 fn rd16(b: &[u8], o: usize) -> u32 {
@@ -104,6 +107,8 @@ impl Gx {
             verts: Vec::new(),
             xfb: None,
             log: Vec::new(),
+            dump_dir: std::env::var("GC_EFB").ok(),
+            dump: std::env::var("GC_DRAWS").ok().and_then(|v| v.parse().ok()),
         };
         g.bp[0x53] = 0x59_5000;
         g.bp[0x54] = 0x000015;
@@ -374,6 +379,14 @@ impl Gx {
         let mut verts = std::mem::take(&mut self.verts);
         verts.clear();
         vertex::process(l, &self.cp, &mut self.xf, data, n, ram, (self.bp[0] & 15) as usize, &mut verts);
+        if self.dump == Some(self.stats.copies) {
+            let b = &self.bp;
+            let v = &verts[0];
+            eprintln!(
+                "dessin prim {prim} n {n} vp {:?} clip {:?} {:?} {:?} col {:?} tex {:?} proj {:?} | gen {:x} c0 {:x} c1 {:x} z {:x} pe {:x} alpha {:x} sc {:x} {:x} {:x} tev {:x} {:x} {:x} {:x} tref {:x} tex0 {:x} {:x} {:x} | {:?} {:?} | chan {:x} {:x} {:x} mat {:x} vcd {:x} {:x}",
+                &self.xf.f[0x101A..0x1020], v.clip, verts[n.min(2) - 1].clip, verts[n - 1].clip, v.col[0], v.tex[0], &self.xf.f[0x1020..0x1026], b[0], b[0x41], b[0x42], b[0x40], b[0x43], b[0xF3], b[0x20], b[0x21], b[0x59], b[0xC0], b[0xC1], b[0xC2], b[0xC3], b[0x28], b[0x80], b[0x88], b[0x94], self.tev_color, self.tev_konst, self.xf.u[0x1009], self.xf.u[0x100E], self.xf.u[0x1010], self.xf.u[0x100C], self.cp.vcd[0], self.cp.vcd[1]
+            );
+        }
         let state = self.draw_state(ram);
         self.batch.add(&state, prim, &verts, &self.xf);
         self.verts = verts;
@@ -403,6 +416,16 @@ impl Gx {
         self.flush();
         let t = std::time::Instant::now();
         self.stats.copies += 1;
+        if self.dump.is_some_and(|d| d + 1 >= self.stats.copies && d <= self.stats.copies) {
+            eprintln!("copie {:x} src {:x} {:x} dst {:x} pas {:x} pe {:x} effacement {:x} {:x} {:x} échelle {:x}", self.bp[0x52], self.bp[0x49], self.bp[0x4A], self.bp[0x4B], self.bp[0x4D], self.bp[0x43], self.bp[0x4F], self.bp[0x50], self.bp[0x51], self.bp[0x4E]);
+        }
+        if let Some(d) = &self.dump_dir {
+            // Essais : EFB avant chaque copie.
+            let e = self.back.efb();
+            let mut o = format!("P6 {EFB_W} {EFB_H} 255{}", 10u8 as char).into_bytes();
+            o.extend(e.color.iter().flat_map(|c| [*c as u8, (*c >> 8) as u8, (*c >> 16) as u8]));
+            let _ = std::fs::write(format!("{d}/{:05}_{:x}.ppm", self.stats.copies, self.bp[0x52]), o);
+        }
         copy::run(self, ram);
         self.state = None;
         self.stats.t_copy += t.elapsed().as_secs_f64();

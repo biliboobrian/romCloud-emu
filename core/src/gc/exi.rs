@@ -34,6 +34,7 @@ pub struct Exi {
     pub sram: [u8; 64],
     /// Secondes depuis 2000 au démarrage.
     pub rtc: u32,
+    font: Vec<u8>,
 }
 
 fn sums(b: &[u8]) -> (u16, u16) {
@@ -170,7 +171,7 @@ impl Exi {
         // 1er décembre 2025 par défaut, pour des essais reproductibles ; l'application donne l'heure.
         let rtc = std::env::var("EMU_CLOCK").ok().and_then(|v| v.parse().ok()).unwrap_or(817_862_400);
         let card = Card { data: blank_card(), cmd: 0, n: 0, addr: 0, status: 0x41, int_on: false, page: Vec::new(), dirty: false, irq: false };
-        Exi { ch: Default::default(), card, ipl_cmd: 0, ipl_n: 0, sram, rtc }
+        Exi { ch: Default::default(), card, ipl_cmd: 0, ipl_n: 0, sram, rtc, font: Vec::new() }
     }
 }
 
@@ -225,8 +226,14 @@ impl Hw {
                 }
                 0
             }
-            // ROM de l'IPL (polices) : absente.
-            _ => 0,
+            // ROM de l'IPL absente : seule une police de remplacement y est visible.
+            _ => {
+                let a = (cmd >> 6 & 0x1FF_FFFF) + i;
+                if self.exi.font.is_empty() {
+                    self.exi.font = super::font::rom();
+                }
+                self.exi.font.get(a.wrapping_sub(super::font::ADDR) as usize).copied().unwrap_or(0)
+            }
         }
     }
     pub fn exi_read(&mut self, o: u32) -> u32 {
