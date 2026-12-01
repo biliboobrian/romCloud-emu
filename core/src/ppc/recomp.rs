@@ -487,7 +487,8 @@ pub fn discover(code_at: &mut dyn FnMut(u32) -> Option<u32>, start: u32, mode: M
         let last = b.pc.wrapping_add(4 * (b.n - 1));
         if b.branch {
             let op = code[&last];
-            if let Some(&t) = static_target(op, last).and_then(|t| index.get(&t)) {
+            // Un appel vers un bloc de la région y saute aussi directement.
+            if let Some(&t) = static_target(op & !1, last).and_then(|t| index.get(&t)) {
                 s.push(t);
             }
             if !always(op) {

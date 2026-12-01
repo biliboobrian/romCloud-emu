@@ -29,6 +29,8 @@ pub struct Engine {
     pub translated: u64,
     pub loaded: u64,
     pub compile_time: f64,
+    /// Essais (PPC_TRACE) : registres écrits à chaque passage à cette adresse.
+    trace_pc: u32,
 }
 
 /// Faute d'accès hors du mode `faults` : l'accès est ignoré, l'état d'exception remis.
@@ -137,6 +139,7 @@ impl Engine {
             translated: 0,
             loaded: 0,
             compile_time: 0.0,
+            trace_pc: std::env::var("PPC_TRACE").ok().and_then(|v| u32::from_str_radix(&v, 16).ok()).unwrap_or(1),
         };
         e.load_cache();
         Ok(e)
@@ -175,7 +178,9 @@ impl Engine {
         if self.verify {
             self.counts.insert(f, region.instructions as u32);
         }
-        self.cpu.code.set(index, pc, f, &region.lines);
+        if self.trace_pc != pc {
+            self.cpu.code.set(index, pc, f, &region.lines);
+        }
         self.compile_time += t.elapsed().as_secs_f64();
         Ok(f)
     }
@@ -217,6 +222,10 @@ impl Engine {
 
     fn dispatch(&mut self) -> Result<(), String> {
         let pc = self.cpu.s.pc;
+        if pc == self.trace_pc {
+            let s = &self.cpu.s;
+            eprintln!("passage {pc:08x} à {} M lr {:08x} r3-10 {:x?} r1 {:x} r13 {:x}", self.cpu.now() / 1_000_000, s.lr, &s.r[3..11], s.r[1], s.r[13]);
+        }
         let m = recomp::mode_index(&self.cpu);
         let mut f = self.cpu.code.get(m, pc);
         if f == 0 {

@@ -65,7 +65,7 @@ pub struct Config {
 }
 
 impl Config {
-    pub const GEKKO: Config = Config { pvr: 0x0008_3214, paired: true, bats8: false, core: 0, cores: 1, tb_div: 12, cpi: 2, extra_sprs: &[] };
+    pub const GEKKO: Config = Config { pvr: 0x0008_3214, paired: true, bats8: false, core: 0, cores: 1, tb_div: 12, cpi: 1, extra_sprs: &[] };
 }
 
 /// Zone de mémoire vive (ou de cache verrouillé) vue du processeur, gros-boutiste ; `ptr` reste valable.
@@ -615,6 +615,12 @@ impl Cpu {
                     let (next, lr) = unsafe { (rd_be(p, 4) as u32, rd_be(p.add(4), 4)) };
                     chain += &format!(" {lr:08x}");
                     sp = next;
+                }
+                if let (Ok(f), true) = (std::env::var("PPC_BAD_DUMP"), ea < 0x100) {
+                    let a = self.areas[0];
+                    let _ = std::fs::write(f, unsafe { std::slice::from_raw_parts(a.ptr, a.len as usize) });
+                    eprintln!("regs {:x?}", self.s.r);
+                    std::process::exit(3);
                 }
                 eprintln!("accès invalide {ea:08x} en {:08x} lr {:08x} à {} M, r1{chain}", self.s.pc, self.s.lr, self.now() / 1_000_000);
             }

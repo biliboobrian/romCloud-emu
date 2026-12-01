@@ -458,7 +458,9 @@ impl Hw {
             }
             1 => {
                 ax.state = 2;
-                ax.run(m, &mut self.ram, &self.aram);
+                if std::env::var("GC_NOAX").is_err() {
+                    ax.run(m, &mut self.ram, &self.aram);
+                }
                 // Durée minimale d'une liste (2500 cycles d'après les mesures publiées).
                 self.dsp_push(DSP_YIELD, true, 60_000);
             }

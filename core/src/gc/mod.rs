@@ -55,6 +55,13 @@ impl GameCube {
         let mut m = GameCube::machine(Some(disc), pal, dir)?;
         m.title = String::from_utf8_lossy(&h[0x20..0x60]).trim_end_matches('\0').to_string();
         m.boot_disc()?;
+        if let Ok(v) = std::env::var("GC_DISC") {
+            let f: Vec<&str> = v.split(',').collect();
+            let n = |i: usize| usize::from_str_radix(f[i], 16).unwrap();
+            let mut b = vec![0; n(1)];
+            m.hw.disc.as_mut().unwrap().read(n(0) as u64, &mut b)?;
+            let _ = std::fs::write(f[2], b);
+        }
         Ok(m)
     }
 
