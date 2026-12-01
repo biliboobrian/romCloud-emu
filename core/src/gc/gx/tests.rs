@@ -233,3 +233,26 @@ fn bords_partages() {
     let bad = e.color.iter().filter(|&&p| p & 0xFF != 16).count();
     assert_eq!(bad, 0);
 }
+
+/// Combineurs et lecteurs traduits pour l'ARM64, sans relocalisation.
+#[test]
+fn traduction_arm64() {
+    use cranelift_codegen::settings;
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(settings::Flags::new(settings::builder())).unwrap();
+    let mut r = Rng(4242);
+    let check = |f: cranelift_codegen::ir::Function| {
+        let mut ctx = cranelift_codegen::Context::for_function(f);
+        let c = ctx.compile(&*isa, &mut Default::default()).map_err(|e| format!("{:?}", e.inner)).unwrap();
+        assert!(c.buffer.relocs().is_empty());
+    };
+    for _ in 0..200 {
+        let mut k = Key { n: (r.next() % 16 + 1) as u8, ..Default::default() };
+        for s in k.s.iter_mut() {
+            *s = Stage { color: r.next() & 0xFF_FFFF, alpha: r.next() & 0xFF_FFF0, chan: [0, 1, 5, 6, 7][(r.next() % 5) as usize], kc: (r.next() & 31) as u8, ka: (r.next() & 31) as u8, rs: r.next() as u8, ts: r.next() as u8 };
+        }
+        k.alpha = ((r.next() & 7) as u8, (r.next() & 7) as u8, (r.next() & 3) as u8);
+        check(tev::build(&k, &*isa));
+        let cp = random_cp(|| r.next());
+        check(vertex::build_for(&cp, (r.next() & 7) as usize, &*isa));
+    }
+}

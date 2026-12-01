@@ -654,3 +654,32 @@ fn pages_et_fautes() {
     eprintln!("pages : {ok} suites sans faute, {faults} avec");
     assert!(ok > 500 && faults > 500);
 }
+
+/// Le même code se traduit pour l'ARM64 (téléphone), sans relocalisation.
+#[test]
+fn traduction_arm64() {
+    use super::recomp::{build, discover, trampoline, Mode};
+    use cranelift_codegen::settings::{self, Configurable};
+    let mut flags = settings::builder();
+    for (k, v) in [("opt_level", "speed"), ("enable_probestack", "false"), ("preserve_frame_pointers", "true")] {
+        flags.set(k, v).unwrap();
+    }
+    let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(settings::Flags::new(flags)).unwrap();
+    let check = |f: cranelift_codegen::ir::Function| {
+        let mut ctx = cranelift_codegen::Context::for_function(f);
+        let c = ctx.compile(&*isa, &mut Default::default()).map_err(|e| format!("{:?}", e.inner)).unwrap();
+        assert!(c.buffer.relocs().is_empty());
+        c.code_buffer().len()
+    };
+    check(trampoline(&*isa));
+    let mut r = Rng(0xA64);
+    let (mut n, mut bytes) = (0, 0);
+    for round in 0..300 {
+        let words: Vec<u32> = (0..24).map(|_| { let k = r.below(13); random_op(&mut r, k) }).chain([0x7C60_0124, 0x7C60_00A6, 0x4C00_0064]).collect();
+        let mode = Mode { index: (round * 7) % super::recomp::MODES, verify: round % 5 == 0, faults: round % 3 == 0, cpi: 1, paired: true, yield_idle: true, gqr: [0, 0x0707_0707, 0x0404_0404, 0x0505_0505, 0x0606_0606, 7, 4, 0] };
+        let g = discover(&mut |a| words.get(a.wrapping_sub(0x1_0000) as usize / 4).copied(), 0x1_0000, mode);
+        bytes += check(build(&*isa, &g, mode));
+        n += g.instructions;
+    }
+    eprintln!("ARM64 : {n} instructions, {bytes} octets");
+}

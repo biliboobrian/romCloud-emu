@@ -507,12 +507,14 @@ pub struct Lle {
     ends: Vec<bool>,
     running: bool,
     pub dead: bool,
+    /// Dossier de la mémoire exécutable.
+    pub dir: Option<std::path::PathBuf>,
     pub executed: u64,
 }
 
 impl Default for Lle {
     fn default() -> Lle {
-        Lle { c: Box::new(Ctx::new()), jit: None, blocks: Vec::new(), ends: Vec::new(), running: false, dead: false, executed: 0 }
+        Lle { c: Box::new(Ctx::new()), jit: None, blocks: Vec::new(), ends: Vec::new(), running: false, dead: false, dir: None, executed: 0 }
     }
 }
 
@@ -658,7 +660,7 @@ impl Lle {
             return Some((b.f, b.n));
         }
         if self.jit.is_none() {
-            self.jit = Jit::new(None, 0).ok();
+            self.jit = Jit::new(self.dir.as_deref(), 0).ok();
         }
         let jit = self.jit.as_mut()?;
         let (func, n) = Self::build(&self.c, &self.ends, pc, &*jit.isa);
@@ -852,6 +854,22 @@ mod tests {
             assert!(c.dram == d.dram && c.ifx == d.ifx && c.acc == d.acc && c.mbox == d.mbox, "{op:04x} : mémoire");
         }
         eprintln!("{n} instructions, {} codes principaux", seen.len());
+    }
+
+    /// Toutes les instructions se traduisent pour l'ARM64, sans relocalisation.
+    #[test]
+    fn traduction_arm64() {
+        use cranelift_codegen::settings;
+        let isa = cranelift_codegen::isa::lookup_by_name("aarch64-linux-android").unwrap().finish(settings::Flags::new(settings::builder())).unwrap();
+        let all = vec![true; 0x1000];
+        for op in (0..=0xFFFFu32).step_by(13) {
+            let mut c = Ctx::new();
+            c.iram[0] = op as u16;
+            let (f, _) = Lle::build(&c, &all, 0, &*isa);
+            let mut ctx = cranelift_codegen::Context::for_function(f);
+            let code = ctx.compile(&*isa, &mut Default::default()).map_err(|e| format!("{:?}", e.inner)).unwrap();
+            assert!(code.buffer.relocs().is_empty());
+        }
     }
 
     /// Valeurs calculées à la main (multiplications, retenues, repli des adresses, piles, boucles).

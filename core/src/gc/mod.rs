@@ -76,6 +76,7 @@ impl GameCube {
         hw.cpu = &mut *engine.cpu;
         hw.next = *hw.when.iter().min().unwrap();
         hw.gx.cache_dir(dir);
+        hw.dsp.lle.dir = dir.map(Path::to_path_buf);
         if let Some(d) = dir.and_then(|d| std::fs::read(d.join("carte_a.raw")).ok()) {
             if d.len() == exi::CARD_SIZE {
                 hw.exi.card.data = d;

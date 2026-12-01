@@ -719,3 +719,11 @@ pub fn random_cp(mut r: impl FnMut() -> u32) -> CpRegs {
     cp.mtx = [r(), r()];
     cp
 }
+
+/// Essais : fonction d'une description, pour une autre architecture.
+#[cfg(test)]
+pub fn build_for(cp: &CpRegs, vat: usize, isa: &dyn TargetIsa) -> Function {
+    let at = attrs(cp, vat);
+    let size = at.iter().map(Attr::stream_size).sum();
+    Loader::build(&at, size, isa)
+}
