@@ -145,6 +145,7 @@ impl Gpu {
         }
         let want = want & adapter.features();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("dreamcast"), required_limits: limits.clone(), required_features: want, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
+        device.set_device_lost_callback(|r, m| eprintln!("Dreamcast : processeur graphique perdu ({r:?} : {m})"));
         let info = adapter.get_info();
         let name = format!("{} ({:?}){}{}", info.name, info.backend, if want.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) { "" } else { ", sans stencil" }, if want.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST) { "" } else { ", sans test anticipé" });
         let cache_path = match (want.contains(wgpu::Features::PIPELINE_CACHE), dir, wgpu::util::pipeline_cache_key(&info)) {
