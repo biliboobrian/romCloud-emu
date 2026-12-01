@@ -625,9 +625,7 @@ fn copies() {
     for i in 0..12u32 {
         let pf = r.of(&[1, 3]);
         scene(&mut p, &mut r, &Mix { fmt: Some(pf), fog: false, ind: false, ..STRICT });
-        let mut d = Diff::new();
-        p.diff(&mut d);
-        assert_eq!(d.over(0), 0);
+        // Pas de relecture avant : les dessins doivent encore attendre leur passe quand la copie est demandée.
         let at = 0x30_0000u32;
         for (a, v) in [(0x43u32, pf), (0x40, 0x17), (0x41, 0x18), (0x49, 0), (0x4A, 639 | 527 << 10), (0x4B, at >> 5), (0x4D, 160 * 32 / 32), (0x4F, 0x1234), (0x50, 0x5678), (0x51, 0x12_3456), (0x52, 4 << 4 | 1 << 11)] {
             p.bp(a, v);
