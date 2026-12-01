@@ -38,6 +38,9 @@ pub struct Sh2 {
     pub onchip: OnChip,
     pub data_array: Box<[u8; 4104]>,
     pub addr_array: Box<[u32; 256]>,
+    /// Rangs de 32 octets du tableau de données qui portent du code traduit, et ses blocs.
+    pub own_lines: [bool; 128],
+    pub own_blocks: Vec<u32>,
 }
 
 pub mod offsets {
@@ -220,6 +223,8 @@ impl Sh2 {
             onchip: OnChip::default(),
             data_array: Box::new([0; 4104]),
             addr_array: Box::new([0; 256]),
+            own_lines: [false; 128],
+            own_blocks: Vec::new(),
         });
         c.read_map = c.reads.as_ptr() as usize;
         c.write_map = c.writes.as_ptr() as usize;
@@ -232,6 +237,31 @@ impl Sh2 {
         }
         c.reset_chip();
         c
+    }
+    /// Code placé dans le tableau de données : écritures surveillées.
+    pub fn own_code(&mut self, pc: u32, ranges: &[(u32, u32)]) {
+        for &(a, b) in ranges {
+            for k in (a & 0xFFF) >> 5..=((a & 0xFFF) + (b - a).max(1) - 1) >> 5 {
+                self.own_lines[(k & 127) as usize] = true;
+            }
+        }
+        if self.own_blocks.is_empty() {
+            self.writes[0xC_0000..0xC_0010].fill(0);
+        }
+        self.own_blocks.push(pc);
+    }
+    fn own_changed(&mut self) {
+        for pc in self.own_blocks.drain(..) {
+            let s = (pc >> 1 ^ pc >> 17) as usize & (TABLE - 1);
+            if self.table[s].0 == pc {
+                self.table[s] = (1, None);
+            }
+        }
+        self.own_lines = [false; 128];
+        self.limit = 0;
+        for page in 0xC_0000..0xC_0010usize {
+            self.writes[page] = self.reads[page];
+        }
     }
     fn reset_chip(&mut self) {
         let t = self.time;
@@ -510,6 +540,9 @@ impl Sh2 {
             6 => {
                 for i in 0..n {
                     self.data_array[(a + i & 0xFFF) as usize] = (v >> (8 * (n - 1 - i))) as u8;
+                }
+                if self.own_lines[((a & 0xFFF) >> 5) as usize] {
+                    self.own_changed();
                 }
             }
             3 => {

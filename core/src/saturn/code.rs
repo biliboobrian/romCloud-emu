@@ -139,7 +139,7 @@ impl Sys {
     /// Bloc à exécuter en `c.pc` : repris d'après son contenu, ou traduit.
     pub fn block(&mut self, c: &mut Sh2) -> BlockFn {
         let pc = c.pc;
-        // Code privé du processeur (tableau de données du cache) ou mémoire non surveillée : jamais dans la table.
+        // Mémoire non surveillée : jamais dans la table, le contenu est vérifié à chaque passage.
         let rom = pc & 0x07FF_FFFF < 0x10_0000 && pc >> 29 <= 1;
         let tracked = rom || pc >> 29 <= 1 && zone(pc).is_some();
         if tracked {
@@ -181,10 +181,16 @@ impl Sys {
             c.table[Sh2::slot(pc)] = (pc, Some(f));
             if !rom {
                 self.watch(pc, pc, end);
-                for (a, n) in literals {
+                for &(a, n) in &literals {
                     self.watch(pc, a, a.wrapping_add(n));
                 }
             }
+        }
+        if pc >> 12 >= 0xC_0000 && pc >> 12 < 0xC_0010 {
+            let mut r = vec![(pc, end)];
+            r.extend(literals.iter().filter(|l| l.0 >> 29 == 6).map(|l| (l.0, l.0.wrapping_add(l.1))));
+            c.own_code(pc, &r);
+            c.table[Sh2::slot(pc)] = (pc, Some(f));
         }
         f
     }

@@ -131,6 +131,7 @@ struct Tr<'a, 'c> {
     looped: bool,
     /// Boucle d'attente possible : ni écriture, ni registre modifié qui est lu au tour suivant.
     pure: bool,
+    waits: bool,
     /// Registres lus avant d'être écrits.
     live_in: u32,
     set_any: u32,
@@ -184,7 +185,7 @@ fn build_pass(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u16, start: u32, limit:
         b.seal_block(header);
     }
     let dirty = if pass2 { mask & (1 << REGS) - 1 } else { 0 };
-    let mut t = Tr { b, code, ctx, regs, cyc, base: 0, dirty, written: 0, sig_read, sig_write, sig_mac, rmap, wmap, start, pc: start, end: start, literals: Vec::new(), header, looped: false, pure: true, live_in: 0, set_any: 0, pass2, ended: false, sr_written: false, idle: mask & IDLE_MARK != 0 };
+    let mut t = Tr { b, code, ctx, regs, cyc, base: 0, dirty, written: 0, sig_read, sig_write, sig_mac, rmap, wmap, start, pc: start, end: start, literals: Vec::new(), header, looped: false, pure: true, waits: true, live_in: 0, set_any: 0, pass2, ended: false, sr_written: false, idle: mask & IDLE_MARK != 0 };
     let mut count = 0;
     loop {
         let after_sr = t.sr_written;
@@ -208,7 +209,7 @@ fn build_pass(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u16, start: u32, limit:
     let looped = t.looped;
     // Au moins un bit, pour distinguer le second passage.
     let mut mask = t.written | 1 << T;
-    if t.pure && t.live_in & t.set_any == 0 {
+    if t.waits {
         mask |= IDLE_MARK;
     }
     let (end, literals) = (t.end, std::mem::take(&mut t.literals));
@@ -457,6 +458,8 @@ impl Tr<'_, '_> {
             return;
         }
         self.looped = true;
+        // Seul le code jusqu'à ce saut est dans la boucle.
+        self.waits &= self.pure && self.live_in & self.set_any == 0;
         if !self.pass2 {
             self.exit_with(p, false);
             return;
