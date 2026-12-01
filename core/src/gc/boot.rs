@@ -49,7 +49,7 @@ impl GameCube {
         for (i, a) in args.iter().enumerate() {
             c.s.r[3 + i] = *a;
         }
-        c.s.r[1] = 0x817F_E000;
+        c.s.r[1] = 0x816F_FFF0;
         c.s.lr = STUB + 4;
         c.s.pc = pc;
         for _ in 0..4000 {

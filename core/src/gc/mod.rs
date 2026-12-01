@@ -153,6 +153,9 @@ impl Machine for GameCube {
     }
     fn run_frame(&mut self, buttons: u32) {
         self.hw.si.buttons = buttons;
+        if std::env::var("GC_TRACE_FROM").ok().and_then(|v| v.parse().ok()) == Some(self.frames) {
+            self.hw.trace = true;
+        }
         if std::env::var("GC_VERIFY_FROM").ok().and_then(|v| v.parse().ok()) == Some(self.frames) {
             self.engine.set_verify(true);
         }
