@@ -13,25 +13,26 @@ pub fn stub() -> Vec<u8> {
     // Interruption : appelle le gestionnaire du jeu (03007FFC).
     w[0x40..0x47].copy_from_slice(&[0xE92D_500F, 0xE3A0_0301, 0xE28F_E000, 0xE510_F004, 0xE8BD_500F, 0xE25E_F004, 0xE1B0_F00E]);
     // IntrWait : r0 = 1 oublie les anciens drapeaux, r1 = interruptions attendues (drapeaux en 03007FF8).
+    // r12 = 04000000 pendant l'attente, comme dans le BIOS : des jeux s'en servent (Bubble Bobble).
     w[0x50..0x69].copy_from_slice(&[
         0xE92D_500C, // stmfd sp!, {r2, r3, r12, lr}
         0xE14F_2000, // mrs r2, spsr
         0xE92D_0004, // stmfd sp!, {r2}
-        0xE3A0_3301, // mov r3, #0x4000000
+        0xE3A0_C301, // mov r12, #0x4000000
         0xE321_F01F, // msr cpsr_c, #0x1F
         0xE92D_4010, // stmfd sp!, {r4, lr}
         0xE3A0_4000, // mov r4, #0
         0xE350_0000, // cmp r0, #0
         0x0A00_0000, // beq suite
-        0xE5C3_4301, // boucle : strb r4, [r3, #0x301] (arrêt)
-        0xE5C3_4208, // suite : strb r4, [r3, #0x208]
-        0xE153_20B8, // ldrh r2, [r3, #-8]
-        0xE012_C001, // ands r12, r2, r1
-        0x1022_200C, // eorne r2, r2, r12
-        0x1143_20B8, // strneh r2, [r3, #-8]
+        0xE5CC_4301, // boucle : strb r4, [r12, #0x301] (arrêt)
+        0xE5CC_4208, // suite : strb r4, [r12, #0x208]
+        0xE15C_20B8, // ldrh r2, [r12, #-8]
+        0xE012_3001, // ands r3, r2, r1
+        0x1022_2003, // eorne r2, r2, r3
+        0x114C_20B8, // strneh r2, [r12, #-8]
         0xE3A0_2001, // mov r2, #1
-        0xE5C3_2208, // strb r2, [r3, #0x208]
-        0xE35C_0000, // cmp r12, #0
+        0xE5CC_2208, // strb r2, [r12, #0x208]
+        0xE353_0000, // cmp r3, #0
         0x0AFF_FFF5, // beq boucle
         0xE8BD_4010, // ldmfd sp!, {r4, lr}
         0xE321_F093, // msr cpsr_c, #0x93
@@ -128,6 +129,9 @@ impl Gba {
             self.sys.read(pc.wrapping_sub(4), 4) >> 16 & 0xFF
         };
         let r: [u32; 4] = self.cpu.r[..4].try_into().unwrap();
+        if self.trace {
+            eprintln!("SWI {n:02X} {r:08X?} en {pc:08X}");
+        }
         // Entrée et sortie du BIOS, à peu près.
         self.sys.t += 60;
         match n {
