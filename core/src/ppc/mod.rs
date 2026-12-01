@@ -39,6 +39,9 @@ pub const SPR_WPAR: usize = 921;
 pub const SPR_DMAU: usize = 922;
 pub const SPR_DMAL: usize = 923;
 pub const SPR_HID0: usize = 1008;
+/// Espresso : interruptions entre cœurs (bits 0x4_0000 >> cœur), numéro du cœur.
+pub const SPR_SCR: usize = 947;
+pub const SPR_UPIR: usize = 1007;
 
 pub const HID2_LSQE: u32 = 1 << 31;
 pub const HID2_WPE: u32 = 1 << 30;
@@ -64,10 +67,14 @@ pub struct Config {
     pub yield_idle: bool,
     /// Registres spéciaux propres au modèle, tenus par la machine (lecture ou écriture rapportée à `Bus::spr`).
     pub extra_sprs: &'static [u16],
+    /// Noyau simulé : le code d'opération primaire 1 appelle la machine (`Bus::hle`), une exception arrête le cœur.
+    pub hle: bool,
 }
 
 impl Config {
-    pub const GEKKO: Config = Config { pvr: 0x0008_3214, paired: true, bats8: false, core: 0, cores: 1, tb_div: 12, cpi: 1, yield_idle: true, extra_sprs: &[] };
+    pub const GEKKO: Config = Config { pvr: 0x0008_3214, paired: true, bats8: false, core: 0, cores: 1, tb_div: 12, cpi: 1, yield_idle: true, extra_sprs: &[], hle: false };
+    /// Espresso (Wii U) : trois cœurs, BAT 4 à 7, copies des registres spéciaux pour le mode utilisateur (896 à 907).
+    pub const ESPRESSO: Config = Config { pvr: 0x7001_0201, paired: true, bats8: true, core: 0, cores: 3, tb_div: 20, cpi: 1, yield_idle: false, extra_sprs: &[SPR_SCR as u16], hle: false };
 }
 
 /// Zone de mémoire vive (ou de cache verrouillé) vue du processeur, gros-boutiste ; `ptr` reste valable.
@@ -88,6 +95,8 @@ pub struct Bus {
     pub gather: unsafe fn(*mut c_void, u32, *const u8, u32),
     /// (registre, valeur, écriture) → valeur.
     pub spr: unsafe fn(*mut c_void, u32, u32, u32) -> u32,
+    /// Appel de la machine (`Config::hle`) : l'instruction. Les registres sont à jour ; `npc` : suite (LR par défaut).
+    pub hle: unsafe fn(*mut c_void, u32),
 }
 
 unsafe fn no_read(_: *mut c_void, _: u32, _: u32) -> u64 {
@@ -98,9 +107,10 @@ unsafe fn no_gather(_: *mut c_void, _: u32, _: *const u8, _: u32) {}
 unsafe fn no_spr(_: *mut c_void, _: u32, v: u32, _: u32) -> u32 {
     v
 }
+unsafe fn no_hle(_: *mut c_void, _: u32) {}
 impl Default for Bus {
     fn default() -> Bus {
-        Bus { ctx: std::ptr::null_mut(), read: no_read, write: no_write, gather: no_gather, spr: no_spr }
+        Bus { ctx: std::ptr::null_mut(), read: no_read, write: no_write, gather: no_gather, spr: no_spr, hle: no_hle }
     }
 }
 
@@ -324,6 +334,10 @@ pub struct Cpu {
     pub dec_pending: bool,
     /// Ligne d'interruption externe.
     pub ext: bool,
+    /// Interruption venue d'un autre cœur (Espresso).
+    pub ici: bool,
+    /// Exception levée en mode `hle` : (vecteur, adresse, SRR1).
+    pub fault: Option<(u32, u32, u32)>,
     /// La machine veut reprendre la main (événement plus proche que prévu).
     pub stop: bool,
     /// Traductions par pages possibles : le code traduit surveille les fautes d'accès.
@@ -393,6 +407,8 @@ impl Cpu {
             dec_set: 0xFFFF_FFFF,
             dec_pending: false,
             ext: false,
+            ici: false,
+            fault: None,
             stop: false,
             faults: false,
             exact: false,
@@ -784,6 +800,15 @@ impl Cpu {
 
     /// Entre dans une exception ; `srr0` : adresse de retour ; `bits` : ajoutés à SRR1.
     pub fn exception(&mut self, vector: u32, srr0: u32, bits: u32) {
+        if self.cfg.hle {
+            if self.fault.is_none() && (self.faults || vector != 0x300) {
+                self.fault = Some((vector, srr0, bits));
+                self.stop = true;
+                self.yield_now();
+            }
+            self.event |= EV_EXC;
+            return;
+        }
         self.sprs[SPR_SRR0] = srr0;
         self.sprs[SPR_SRR1] = self.s.msr & 0x87C0_FFFF | bits;
         let m = self.s.msr;
@@ -792,6 +817,16 @@ impl Cpu {
         self.s.pc = self.npc;
         self.event |= EV_EXC;
         self.mode_changed();
+    }
+
+    /// Numéro canonique d'un registre spécial (Espresso : copies pour le mode utilisateur).
+    #[inline]
+    pub fn spr_alias(&self, s: usize) -> usize {
+        if self.cfg.cores > 1 && (896..=907).contains(&s) {
+            s + 16
+        } else {
+            s
+        }
     }
 
     /// Quelque chose a pu changer pour les fils qui attendent.
@@ -826,11 +861,14 @@ impl Cpu {
         if self.s.msr & MSR_EE == 0 {
             return;
         }
-        if self.ext || self.dec_pending {
+        if self.ext || self.ici || self.dec_pending {
             self.activity();
         }
         if self.ext {
             self.exception(0x500, self.s.pc, 0);
+        } else if self.ici {
+            self.ici = false;
+            self.exception(0x1700, self.s.pc, 0);
         } else if self.dec_pending {
             self.dec_pending = false;
             self.exception(0x900, self.s.pc, 0);

@@ -249,7 +249,7 @@ impl Engine {
             }
         }
         self.cpu.event = 0;
-        if self.verify {
+        if self.verify && !(self.cpu.cfg.hle && self.cpu.fetch(pc).is_ok_and(|o| o >> 26 == 1)) {
             self.run_verified(f);
         } else {
             // SAFETY : code produit par le traducteur pour cet état.
