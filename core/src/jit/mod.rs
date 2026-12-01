@@ -49,12 +49,16 @@ pub fn make_isa() -> Result<OwnedTargetIsa, String> {
 pub fn make_isa_opt(opt: &str) -> Result<OwnedTargetIsa, String> {
     let mut flags = settings::builder();
     let opt = std::env::var("JIT_OPT").unwrap_or_else(|_| opt.to_string());
+    // « fast » : sans optimisation, registres placés en une passe (traduction deux fois plus courte).
+    let (opt, fast) = if opt == "fast" { ("none".to_string(), true) } else { (opt, false) };
     flags.set("opt_level", &opt).map_err(|e| e.to_string())?;
     flags.set("enable_probestack", "false").map_err(|e| e.to_string())?;
     // Appels terminaux (blocs du RSP enchaînés) : Cranelift les veut avec pointeur de cadre.
     flags.set("preserve_frame_pointers", "true").map_err(|e| e.to_string())?;
     if let Ok(ra) = std::env::var("JIT_REGALLOC") {
         flags.set("regalloc_algorithm", &ra).map_err(|e| e.to_string())?;
+    } else if fast {
+        flags.set("regalloc_algorithm", "single_pass").map_err(|e| e.to_string())?;
     }
     flags.set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" }).map_err(|e| e.to_string())?;
     let builder = cranelift_native::builder().map_err(|e| format!("processeur non géré : {e}"))?;

@@ -54,6 +54,9 @@ mod off {
     pub const ARENA: i32 = offset_of!(Arm, arena) as i32;
     pub const CODE_MAP: i32 = offset_of!(Arm, code_map) as i32;
     pub const HELPERS: i32 = offset_of!(Arm, helpers) as i32;
+    pub const LEAD: i32 = offset_of!(Arm, lead) as i32;
+    pub const AT: i32 = offset_of!(Arm, at) as i32;
+    pub const WAIT: i32 = offset_of!(Arm, wait) as i32;
 }
 
 pub struct Built {
@@ -61,10 +64,48 @@ pub struct Built {
     pub instructions: usize,
     /// Adresse qui suit la dernière instruction lue.
     pub end: u32,
+    /// Cycles d'un passage sans détour (temps d'attente seulement, voir `Timing`).
+    pub est: u32,
+}
+
+/// Temps d'attente de la région du code (GBA) : le bloc compte alors les vrais cycles du bus, préchargement
+/// de la cartouche compris, au lieu de `decode::cost`. Les accès aux données lisent `Arm::wait`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Timing {
+    /// Mot de code lu hors suite, puis à la suite.
+    pub n: u32,
+    pub s: u32,
+    /// Mot de 32 bits lu dans la région (littéraux).
+    pub word: u32,
+    /// Code en cartouche.
+    pub rom: bool,
+    /// Tampon de préchargement de la cartouche en service.
+    pub prefetch: bool,
+    /// Bloc valable à toute adresse (celle donnée à `build_timed` doit être multiple de 4).
+    pub rel: bool,
+}
+impl Timing {
+    /// Avance la plus grande du préchargement (tampon de 8 demi-mots).
+    pub fn cap(&self, thumb: bool) -> i32 {
+        if thumb {
+            7 * self.s as i32
+        } else {
+            3 * self.s as i32
+        }
+    }
+}
+
+/// Avance du préchargement : cycles écoulés depuis que le prochain mot de code est prêt (négatif : il
+/// manque autant de cycles). Sans préchargement : 1 si le prochain mot est lu hors suite.
+#[derive(Clone, Copy, PartialEq)]
+enum Lead {
+    Var,
+    Known(i32),
 }
 
 #[derive(Clone, Copy)]
 enum CSrc {
+
     Var,
     Val(Value),
     Const(u32),
@@ -318,16 +359,34 @@ struct Emitter<'a> {
     code_map: Value,
     thumb: bool,
     v5: bool,
+    start: u32,
     pc: u32,
     next: u32,
     lit: Literals,
     labels: Vec<(u32, Block)>,
     /// Le bloc Cranelift courant est déjà terminé.
     ended: bool,
+    tm: Option<Timing>,
+    /// Bloc valable à toute adresse : r15 à l'entrée.
+    rel: Option<Value>,
+    lead_var: Variable,
+    lead: Lead,
+    /// Mots de code pas encore comptés (préchargement).
+    pend: u32,
+    est: u32,
 }
 
 pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32, thumb: bool, v5: bool, lit: Literals, limit: usize) -> Built {
-    let scan = scan(code, start, thumb, v5, limit);
+    build_timed(isa, code, start, thumb, v5, lit, limit, None)
+}
+
+/// Comme `build`, avec les temps d'attente de la région du code.
+#[allow(clippy::too_many_arguments)]
+pub fn build_timed(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32, thumb: bool, v5: bool, lit: Literals, limit: usize, tm: Option<Timing>) -> Built {
+    let mut scan = scan(code, start, thumb, v5, limit);
+    if tm.is_some_and(|t| t.rel) {
+        scan.labels.clear();
+    }
     let call_conv = isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(I64));
@@ -349,6 +408,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
     }
     let regs: [Variable; 15] = std::array::from_fn(|_| b.declare_var(I32));
     let fv: [Variable; 6] = std::array::from_fn(|_| b.declare_var(I32));
+    let lead_var = b.declare_var(I32);
     let t = MemFlagsData::trusted();
     let ro = MemFlagsData::trusted().with_readonly();
     let used = (u.read | u.written) & 0x7FFF;
@@ -368,6 +428,10 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
     }
     let z = b.ins().iconst(I32, 0);
     b.def_var(fv[5], z);
+    if tm.is_some() {
+        let x = b.ins().load(I32, t, ctx, off::LEAD);
+        b.def_var(lead_var, x);
+    }
     let read_map = u.load.then(|| b.ins().load(I64, ro, ctx, off::READ_MAP));
     let write_map = u.store.then(|| b.ins().load(I64, ro, ctx, off::WRITE_MAP));
     let write8_map = u.store8.then(|| b.ins().load(I64, ro, ctx, off::WRITE8_MAP));
@@ -378,6 +442,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
     b.append_block_param(epilogue, I32); // T
     b.append_block_param(epilogue, I32); // cycles
     let labels: Vec<(u32, Block)> = scan.labels.iter().map(|&a| (a, b.create_block())).collect();
+    let rel = tm.filter(|t| t.rel).map(|_| b.ins().load(I32, t, ctx, off::R + 60));
     let mut e = Emitter {
         b,
         ctx,
@@ -400,11 +465,18 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         code_map,
         thumb,
         v5,
+        start,
         pc: start,
         next: start,
         lit,
         labels,
         ended: false,
+        tm,
+        rel,
+        lead_var,
+        lead: Lead::Var,
+        pend: 0,
+        est: 0,
     };
     let size = if thumb { 2 } else { 4 };
     let n = scan.list.len();
@@ -414,9 +486,13 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         if let Some(l) = e.label(pc) {
             if !e.ended {
                 e.materialize();
+                e.sync_time();
+                e.store_lead();
                 e.sync_cycles(0);
                 e.b.ins().jump(l, &[]);
             }
+            e.lead = Lead::Var;
+            e.pend = 0;
             e.b.switch_to_block(l);
             e.ended = false;
             e.fl = ALL_VAR;
@@ -428,29 +504,33 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
             continue;
         }
         e.at(pc, size);
+        e.est += e.estimate(&i.kind);
         if i.cond == 14 {
-            e.cyc += decode::cost(&i.kind, v5);
+            e.begin(&i.kind);
             e.instr(&i.kind);
             k += 1;
             continue;
         }
         if i.cond == 15 {
-            e.cyc += decode::cost(&i.kind, v5);
+            e.begin(&Kind::Nop);
             k += 1;
             continue;
         }
         // Saut conditionnel : directement vers sa cible.
         if let Kind::B { off, link: false } = i.kind {
-            e.cyc += 1;
+            e.begin(&Kind::Nop);
+            e.sync_time();
             let c = e.cond(i.cond);
             let target = pc.wrapping_add(size * 2).wrapping_add(off as u32);
             let taken = e.b.create_block();
             let cont = e.b.create_block();
             e.b.ins().brif(c, taken, &[], cont, &[]);
             e.b.switch_to_block(taken);
+            let kept = e.lead;
             e.goto(target);
             e.b.switch_to_block(cont);
             e.ended = false;
+            e.lead = kept;
             k += 1;
             continue;
         }
@@ -468,6 +548,11 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         let c = e.cond(i.cond);
         if sets {
             e.materialize();
+        }
+        if tm.is_some() {
+            e.conditional(&scan.list[k..m], c, sets, size);
+            k = m;
+            continue;
         }
         let body = e.b.create_block();
         let skip = e.b.create_block();
@@ -495,7 +580,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         k = m;
     }
     if !e.ended {
-        let p = e.k(scan.end);
+        let p = e.kp(scan.end);
         let t = e.k(thumb as u32);
         e.exit(p, t, 0);
     }
@@ -520,11 +605,16 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
         let x = e.b.use_var(e.qf);
         e.b.ins().store(t, x, ctx, off::Q);
     }
+    if tm.is_some() {
+        let x = e.b.use_var(e.lead_var);
+        e.b.ins().store(t, x, ctx, off::LEAD);
+    }
     e.b.ins().return_(&[cy]);
+    let est = e.est;
     let Emitter { mut b, .. } = e;
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
-    Built { func, instructions: n, end: scan.end }
+    Built { func, instructions: n, end: scan.end, est }
 }
 
 impl Emitter<'_> {
@@ -537,6 +627,26 @@ impl Emitter<'_> {
     }
     fn k(&mut self, v: u32) -> Value {
         self.b.ins().iconst(I32, v as i64)
+    }
+    /// Adresse de code : constante, ou relative à l'entrée du bloc.
+    fn kp(&mut self, v: u32) -> Value {
+        match self.rel {
+            Some(b) => {
+                let d = v.wrapping_sub(self.start) as i32;
+                self.b.ins().iadd_imm_s(b, d as i64)
+            }
+            None => self.k(v),
+        }
+    }
+    /// PC aligné sur un mot, plus `imm` (Thumb).
+    fn kp_word(&mut self, imm: u32) -> Value {
+        if self.rel.is_none() {
+            let v = (self.pipeline() & !3).wrapping_add(imm);
+            return self.k(v);
+        }
+        let p = self.kp(self.pipeline());
+        let p = self.and(p, !3);
+        self.b.ins().iadd_imm_u(p, imm as i64)
     }
     fn and(&mut self, v: Value, m: u32) -> Value {
         self.b.ins().band_imm_u(v, m as i64)
@@ -554,7 +664,7 @@ impl Emitter<'_> {
     fn reg_pc(&mut self, r: u8, extra: u32) -> Value {
         if r == 15 {
             let v = self.pipeline().wrapping_add(extra);
-            self.k(v)
+            self.kp(v)
         } else {
             self.b.use_var(self.regs[r as usize])
         }
@@ -757,12 +867,13 @@ impl Emitter<'_> {
     }
     fn exit(&mut self, pc: Value, t: Value, extra: u32) {
         self.store_flags();
+        let extra = self.exit_time(extra);
         let c = self.total(extra);
         self.b.ins().jump(self.epilogue, &[BlockArg::Value(pc), BlockArg::Value(t), BlockArg::Value(c)]);
         self.ended = true;
     }
     fn exit_const(&mut self, pc: u32, extra: u32) {
-        let p = self.k(pc);
+        let p = self.kp(pc);
         let t = self.k(self.thumb as u32);
         self.exit(p, t, extra);
     }
@@ -802,6 +913,7 @@ impl Emitter<'_> {
         let c = self.k(code);
         self.b.ins().store(MemFlagsData::trusted(), c, self.ctx, off::PENDING);
         self.store_flags();
+        let extra = self.exit_time(extra);
         let t = self.k(self.thumb as u32);
         let c = self.total(extra);
         let c = self.b.ins().bor_imm_u(c, PENDING_BIT as i64);
@@ -815,6 +927,10 @@ impl Emitter<'_> {
             return;
         };
         self.store_flags();
+        if self.tm.is_some() {
+            self.goto_timed(target, l);
+            return;
+        }
         if target <= self.pc {
             let total = self.total(TAKEN);
             let budget = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, off::BUDGET);
@@ -839,6 +955,10 @@ impl Emitter<'_> {
     fn call(&mut self, h: usize, a: Value, b: Value, c: Value) -> Value {
         let now = self.total(0);
         self.b.ins().store(MemFlagsData::trusted(), now, self.ctx, off::NOW);
+        if self.tm.is_some() {
+            let pc = self.kp(self.pc);
+            self.b.ins().store(MemFlagsData::trusted(), pc, self.ctx, off::AT);
+        }
         let p = self.b.ins().load(I64, MemFlagsData::trusted().with_readonly(), self.ctx, off::HELPERS + 8 * h as i32);
         let i = self.b.ins().call_indirect(self.sig, p, &[self.ctx, a, b, c]);
         self.b.inst_results(i)[0]
@@ -875,7 +995,7 @@ impl Emitter<'_> {
         self.b.ins().brif(c, slow, &[], fast, &[]);
         self.b.switch_to_block(slow);
         self.b.set_cold_block(slow);
-        let al = if size > 1 { self.and(a, !(size - 1)) } else { a };
+        let al = if size > 1 && self.tm.is_none() { self.and(a, !(size - 1)) } else { a };
         let s = self.k(size);
         let v = self.call(H_READ, al, s, s);
         self.b.ins().jump(done, &[BlockArg::Value(v)]);
@@ -918,7 +1038,7 @@ impl Emitter<'_> {
         self.b.ins().jump(done, &[]);
         self.b.switch_to_block(slow);
         self.b.set_cold_block(slow);
-        let al = if size > 1 { self.and(a, !(size - 1)) } else { a };
+        let al = if size > 1 && self.tm.is_none() { self.and(a, !(size - 1)) } else { a };
         let s = self.k(size);
         let w = if size < 4 { self.and(v, (1u32 << (8 * size)) - 1) } else { v };
         let c = self.call(H_WRITE, al, s, w);
@@ -946,7 +1066,7 @@ impl Emitter<'_> {
         let t = MemFlagsData::trusted();
         self.b.switch_to_block(slow);
         self.b.set_cold_block(slow);
-        let al = self.and(a, !3);
+        let al = if self.tm.is_none() { self.and(a, !3) } else { a };
         let cnt = self.k(n);
         self.call(H_LDM, al, cnt, cnt);
         let vals: Vec<BlockArg> = (0..n).map(|i| BlockArg::Value(self.b.ins().load(I32, t, self.ctx, off::TMP + 4 * i as i32))).collect();
@@ -990,7 +1110,7 @@ impl Emitter<'_> {
         for (i, &v) in vals.iter().enumerate() {
             self.b.ins().store(t, v, self.ctx, off::TMP + 4 * i as i32);
         }
-        let al = self.and(a, !3);
+        let al = if self.tm.is_none() { self.and(a, !3) } else { a };
         let cnt = self.k(n);
         let c = self.call(H_STM, al, cnt, cnt);
         self.exit_if(c, done);
@@ -1189,7 +1309,7 @@ impl Emitter<'_> {
         let t = MemFlagsData::trusted();
         self.b.ins().store(t, v, self.ctx, off::TMP);
         self.b.ins().store(t, m, self.ctx, off::TMP + 4);
-        let p = self.k(self.next);
+        let p = self.kp(self.next);
         self.exit_pending(P_MSR, p, 0);
     }
     fn half(&mut self, v: Value, top: bool) -> Value {
@@ -1247,11 +1367,12 @@ impl Emitter<'_> {
             Kind::Nop => {}
             Kind::Alu { op, s, rd, rn, op2 } => self.alu(op, s, rd, rn, op2),
             Kind::AddPc { rd, imm } => {
-                let v = self.k((self.pipeline() & !3).wrapping_add(imm));
+                let v = self.kp_word(imm);
                 self.set(rd, v);
             }
             Kind::Mul { acc, s, rd, rn, rs, rm } => {
                 let (a, b) = (self.reg(rm), self.reg(rs));
+                self.mul_time(b, true, acc as u32);
                 let mut r = self.b.ins().imul(a, b);
                 if acc {
                     let n = self.reg(rn);
@@ -1264,6 +1385,7 @@ impl Emitter<'_> {
             }
             Kind::MulLong { signed, acc, s, lo, hi, rs, rm } => {
                 let (a, b) = (self.reg(rm), self.reg(rs));
+                self.mul_time(b, signed, 1 + acc as u32);
                 let (a, b) = if signed {
                     (self.b.ins().sextend(I64, a), self.b.ins().sextend(I64, b))
                 } else {
@@ -1337,11 +1459,13 @@ impl Emitter<'_> {
                 let a = self.reg(rn);
                 let src = self.reg_pc(rm, 4);
                 let size = if byte { 1 } else { 4 };
+                self.data_time(a, if byte { 0 } else { 2 }, 1, 0);
                 let v = self.read(a, size);
                 let v = if byte { v } else { self.rotate(v, a) };
                 if rd == 15 {
                     // Destination non documentée : PC, après l'écriture.
                     let next = self.next;
+                    self.data_time(a, if byte { 0 } else { 2 }, 1, 1);
                     self.write(a, size, src);
                     let _ = next;
                     let p = self.and(v, !3);
@@ -1350,6 +1474,7 @@ impl Emitter<'_> {
                     return;
                 }
                 self.set(rd, v);
+                self.data_time(a, if byte { 0 } else { 2 }, 1, 1);
                 self.write(a, size, src);
             }
             Kind::Mrs { spsr, rd } => {
@@ -1378,7 +1503,7 @@ impl Emitter<'_> {
             Kind::B { off, link } => {
                 let target = self.pipeline().wrapping_add(off as u32);
                 if link {
-                    let l = self.k(self.next);
+                    let l = self.kp(self.next);
                     self.set(14, l);
                     self.exit_const(target, TAKEN);
                 } else {
@@ -1386,28 +1511,28 @@ impl Emitter<'_> {
                 }
             }
             Kind::BlxImm { off } => {
-                let l = self.k(self.next);
+                let l = self.kp(self.next);
                 self.set(14, l);
-                let p = self.k(self.pipeline().wrapping_add(off as u32));
+                let p = self.kp(self.pipeline().wrapping_add(off as u32));
                 let t = self.k(1);
                 self.exit(p, t, TAKEN);
             }
             Kind::Bx { rm, link } => {
                 let v = self.reg(rm);
                 if link {
-                    let l = self.k(self.next | self.thumb as u32);
+                    let l = self.kp(self.next | self.thumb as u32);
                     self.set(14, l);
                 }
                 self.exit_bx(v);
             }
             Kind::BlHi { off } => {
-                let v = self.k(self.pipeline().wrapping_add(off as u32));
+                let v = self.kp(self.pipeline().wrapping_add(off as u32));
                 self.set(14, v);
             }
             Kind::BlLo { off, blx } => {
                 let l = self.reg(14);
                 let v = self.b.ins().iadd_imm_u(l, off as i64);
-                let l = self.k(self.next | 1);
+                let l = self.kp(self.next | 1);
                 self.set(14, l);
                 let p = self.and(v, if blx { !3 } else { !1 });
                 let t = self.k(!blx as u32);
@@ -1419,7 +1544,7 @@ impl Emitter<'_> {
                     Kind::Undef => P_UNDEF,
                     _ => P_PABT,
                 };
-                let p = self.k(self.next);
+                let p = self.kp(self.next);
                 self.exit_pending(code, p, TAKEN);
             }
             Kind::Mrc { rd, reg } => {
@@ -1480,6 +1605,7 @@ impl Emitter<'_> {
             let base = if self.thumb { self.pipeline() & !3 } else { self.pipeline() };
             let a = if up { base.wrapping_add(o) } else { base.wrapping_sub(o) };
             if a & 3 == 0 && a >> PAGE_BITS == page >> PAGE_BITS {
+                self.literal_time();
                 let v = self.b.ins().load(I32, t, self.arena, (at + (a & 0x3FFF)) as i32);
                 if rd == 15 {
                     self.exit_load(v);
@@ -1489,7 +1615,7 @@ impl Emitter<'_> {
                 return;
             }
         }
-        let base = if self.thumb && rn == 15 { self.k(self.pipeline() & !3) } else { self.reg(rn) };
+        let base = if self.thumb && rn == 15 { self.kp_word(0) } else { self.reg(rn) };
         let moved = match off {
             Op2::Imm(0, _) => base,
             Op2::Imm(o, _) => self.b.ins().iadd_imm_s(base, if up { o as i64 } else { -(o as i64) }),
@@ -1503,6 +1629,7 @@ impl Emitter<'_> {
             }
         };
         let a = if pre { moved } else { base };
+        self.data_time(a, if size == Size::W { 2 } else { 0 }, 1, load as u32);
         if load {
             let v = match size {
                 Size::B => self.read(a, 1),
@@ -1619,6 +1746,7 @@ impl Emitter<'_> {
         };
         let inlist = list >> rn & 1 != 0;
         let user = s && !(load && list & 0x8000 != 0);
+        self.data_time(a, 2, list.count_ones(), load as u32);
         if load {
             let after = self.v5 && inlist && !self.thumb && (list == 1 << rn || list >> rn > 1);
             let vals = if list == 0 { Vec::new() } else { self.read_multi(a, list.count_ones()) };
@@ -1669,7 +1797,7 @@ impl Emitter<'_> {
             }
             vals.push(if r == 15 {
                 let p = self.pipeline().wrapping_add(if self.thumb { 2 } else { 4 });
-                self.k(p)
+                self.kp(p)
             } else if r == rn && !self.v5 && wb && list & ((1 << r) - 1) != 0 {
                 end
             } else if user {
@@ -1688,6 +1816,318 @@ impl Emitter<'_> {
     }
 }
 
+
+// --- Temps d'attente (GBA) ---
+impl Emitter<'_> {
+    /// Début d'une instruction : ses cycles, ou la lecture de son mot de code.
+    fn begin(&mut self, k: &Kind) {
+        let Some(tm) = self.tm else {
+            self.cyc += decode::cost(k, self.v5);
+            return;
+        };
+        if tm.rom && tm.prefetch {
+            self.pend += 1;
+        } else if tm.rom {
+            match self.lead {
+                Lead::Known(0) => self.cyc += tm.s,
+                Lead::Known(_) => self.cyc += tm.n,
+                Lead::Var => {
+                    let l = self.b.use_var(self.lead_var);
+                    let x = self.b.ins().imul_imm_s(l, tm.n as i64 - tm.s as i64);
+                    self.add_time(x);
+                    self.cyc += tm.s;
+                }
+            }
+            self.lead = Lead::Known(0);
+        } else {
+            self.cyc += tm.s;
+        }
+        if let Kind::Alu { op2: Op2::RegSh(..), .. } = k {
+            self.idle(1);
+        }
+    }
+    fn add_time(&mut self, v: Value) {
+        let a = self.b.use_var(self.acc);
+        let a = self.b.ins().iadd(a, v);
+        self.b.def_var(self.acc, a);
+    }
+    /// Cycles sans accès au bus.
+    fn idle(&mut self, n: u32) {
+        let tm = self.tm.unwrap();
+        self.sync_time();
+        self.cyc += n;
+        if tm.rom && tm.prefetch {
+            match self.lead {
+                Lead::Known(l) => self.lead = Lead::Known((l + n as i32).min(tm.cap(self.thumb))),
+                Lead::Var => {
+                    let n = self.k(n);
+                    self.advance(n);
+                }
+            }
+        } else if tm.rom {
+            self.lead = Lead::Known(1);
+        }
+    }
+    /// Le préchargement continue pendant `n` cycles.
+    fn advance(&mut self, n: Value) {
+        let cap = self.k(self.tm.unwrap().cap(self.thumb) as u32);
+        let l = self.lead_val();
+        let l = self.b.ins().iadd(l, n);
+        let l = self.b.ins().smin(l, cap);
+        self.b.def_var(self.lead_var, l);
+        self.lead = Lead::Var;
+    }
+    fn lead_val(&mut self) -> Value {
+        match self.lead {
+            Lead::Var => self.b.use_var(self.lead_var),
+            Lead::Known(n) => self.k(n as u32),
+        }
+    }
+    /// Mots de code en attente comptés. n mots à suivre : le dernier est prêt (n-1) × w après le premier,
+    /// et le processeur en prend un par cycle au plus.
+    fn sync_time(&mut self) {
+        let Some(tm) = self.tm else { return };
+        let n = std::mem::take(&mut self.pend) as i32;
+        if n == 0 {
+            return;
+        }
+        let w = tm.s as i32;
+        match self.lead {
+            Lead::Known(l) => {
+                let t = n.max((n - 1) * w - l);
+                self.cyc += t as u32;
+                self.lead = Lead::Known(l + t - n * w);
+            }
+            Lead::Var => {
+                let l = self.b.use_var(self.lead_var);
+                let k = self.k(((n - 1) * w) as u32);
+                let x = self.b.ins().isub(k, l);
+                let k = self.k(n as u32);
+                let t = self.b.ins().smax(k, x);
+                self.add_time(t);
+                let l = self.b.ins().iadd(l, t);
+                let l = self.b.ins().iadd_imm_s(l, -(n * w) as i64);
+                self.b.def_var(self.lead_var, l);
+            }
+        }
+    }
+    /// Avance rangée dans sa variable, sans l'oublier.
+    fn store_lead(&mut self) {
+        if let Lead::Known(n) = self.lead {
+            let v = self.k(n as u32);
+            self.b.def_var(self.lead_var, v);
+        }
+    }
+    /// Sortie du bloc ; rend les cycles à ajouter. Un saut est payé par la machine (région d'arrivée).
+    fn exit_time(&mut self, extra: u32) -> u32 {
+        if self.tm.is_none() {
+            return extra;
+        }
+        self.sync_time();
+        if extra == TAKEN {
+            let v = self.k(LEAD_JUMP);
+            self.b.def_var(self.lead_var, v);
+            // BIOS : dernière instruction exécutée (valeur relue ensuite sur le bus).
+            if self.pc < 0x4000 || self.rel.is_some() {
+                let pc = self.kp(self.pc);
+                self.b.ins().store(MemFlagsData::trusted(), pc, self.ctx, off::AT);
+            }
+        } else {
+            self.store_lead();
+        }
+        0
+    }
+    /// Saut dans le bloc.
+    fn goto_timed(&mut self, target: u32, l: Block) {
+        let tm = self.tm.unwrap();
+        self.sync_time();
+        if target <= self.pc {
+            let total = self.total(0);
+            let budget = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, off::BUDGET);
+            let c = self.b.ins().icmp(IntCC::SignedLessThan, total, budget);
+            let out = self.b.create_block();
+            let back = self.b.create_block();
+            self.b.ins().brif(c, back, &[], out, &[]);
+            self.b.switch_to_block(out);
+            self.exit_const(target, TAKEN);
+            self.b.switch_to_block(back);
+        }
+        let extra = tm.n + tm.s;
+        self.sync_cycles(extra);
+        let lead = self.k(if tm.rom && tm.prefetch { -(tm.s as i32) as u32 } else { 0 });
+        self.b.def_var(self.lead_var, lead);
+        self.b.ins().jump(l, &[]);
+        self.ended = true;
+    }
+    /// Instructions de même condition : exécutées, ou seulement lues.
+    fn conditional(&mut self, list: &[(u32, Instr)], c: Value, sets: bool, size: u32) {
+        self.sync_time();
+        self.sync_cycles(0);
+        self.cyc = 0;
+        self.store_lead();
+        let start = self.lead;
+        if sets {
+            self.materialize();
+        }
+        let flags = self.fl;
+        let body = self.b.create_block();
+        let skip = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().brif(c, body, &[], skip, &[]);
+        self.b.switch_to_block(body);
+        for (j, (pc, i)) in list.iter().enumerate() {
+            if j > 0 {
+                self.est += self.estimate(&i.kind);
+            }
+            if !self.ended {
+                self.at(*pc, size);
+                self.begin(&i.kind);
+                self.instr(&i.kind);
+            }
+        }
+        if !self.ended {
+            if sets {
+                self.materialize();
+            }
+            self.sync_time();
+            self.store_lead();
+            self.sync_cycles(0);
+            self.b.ins().jump(done, &[]);
+        }
+        self.b.switch_to_block(skip);
+        self.ended = false;
+        self.cyc = 0;
+        self.pend = 0;
+        self.lead = start;
+        for (pc, _) in list {
+            self.at(*pc, size);
+            self.begin(&Kind::Nop);
+        }
+        self.sync_time();
+        self.store_lead();
+        self.sync_cycles(0);
+        self.b.ins().jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.cyc = 0;
+        self.lead = Lead::Var;
+        self.fl = if sets { ALL_VAR } else { flags };
+    }
+    /// Accès aux données : `n` mots depuis `a` (`w` : 0 pour 8 et 16 bits, 2 pour 32), puis `idle` cycles
+    /// internes.
+    fn data_time(&mut self, a: Value, w: i32, n: u32, idle: u32) {
+        let Some(tm) = self.tm else { return };
+        self.sync_time();
+        let t = MemFlagsData::trusted();
+        let region = self.b.ins().ushr_imm_u(a, 24);
+        let o = self.b.ins().ishl_imm_u(region, 2);
+        let o = self.b.ins().uextend(I64, o);
+        let p = self.b.ins().iadd(self.ctx, o);
+        let mut d = self.b.ins().uload8(I32, t, p, off::WAIT + w);
+        if n > 1 {
+            let s = self.b.ins().uload8(I32, t, p, off::WAIT + w + 1);
+            let s = self.b.ins().imul_imm_u(s, (n - 1) as i64);
+            d = self.b.ins().iadd(d, s);
+        }
+        if tm.rom && tm.prefetch {
+            let cart = self.b.ins().iadd_imm_s(region, -8);
+            let cart = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, cart, 8);
+            let l = self.lead_val();
+            let pen = self.penalty(l);
+            let pen = self.b.ins().band(pen, cart);
+            let pen = self.b32(pen);
+            let x = self.b.ins().iadd(d, pen);
+            self.add_time(x);
+            let y = self.b.ins().iadd_imm_u(d, idle as i64);
+            self.advance(y);
+            let kept = self.b.use_var(self.lead_var);
+            let reset = self.k(self.reset());
+            let l = self.b.ins().select(cart, reset, kept);
+            self.b.def_var(self.lead_var, l);
+        } else {
+            self.add_time(d);
+            if tm.rom {
+                self.lead = Lead::Known(1);
+            }
+        }
+        self.cyc += idle;
+    }
+    /// Le préchargement est coupé : prochain mot lu hors suite.
+    fn reset(&self) -> u32 {
+        -(self.tm.unwrap().n as i32) as u32
+    }
+    /// Coupure pendant le dernier cycle d'un demi-mot préchargé : un cycle de plus.
+    fn penalty(&mut self, l: Value) -> Value {
+        let tm = self.tm.unwrap();
+        let h = if self.thumb { tm.s } else { tm.s / 2 };
+        // (l + 1) multiple de h, avec l dans [-N, cap).
+        let x = self.b.ins().iadd_imm_s(l, 1 + 64 * h as i64);
+        let q = self.b.ins().imul_imm_u(x, (65536 / h + 1) as i64);
+        let q = self.b.ins().ushr_imm_u(q, 16);
+        let q = self.b.ins().imul_imm_u(q, h as i64);
+        let z = self.b.ins().icmp(IntCC::Equal, q, x);
+        let cap = tm.cap(self.thumb);
+        let f = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, l, cap as i64);
+        self.b.ins().band(z, f)
+    }
+    /// Littéral de la même page que le code.
+    fn literal_time(&mut self) {
+        let Some(tm) = self.tm else { return };
+        self.sync_time();
+        if tm.rom && tm.prefetch {
+            match self.lead {
+                Lead::Known(l) => {
+                    let h = if self.thumb { tm.s as i32 } else { tm.s as i32 / 2 };
+                    self.cyc += (l < tm.cap(self.thumb) && (l + 1).rem_euclid(h) == 0) as u32;
+                }
+                Lead::Var => {
+                    let l = self.b.use_var(self.lead_var);
+                    let p = self.penalty(l);
+                    let p = self.b32(p);
+                    self.add_time(p);
+                }
+            }
+            self.lead = Lead::Known(self.reset() as i32);
+        } else if tm.rom {
+            self.lead = Lead::Known(1);
+        }
+        self.cyc += tm.word + 1;
+    }
+    /// Multiplication : 1 à 4 cycles selon le multiplieur, plus `extra`.
+    fn mul_time(&mut self, rs: Value, signed: bool, extra: u32) {
+        let Some(tm) = self.tm else { return };
+        self.sync_time();
+        let x = if signed {
+            let s = self.b.ins().sshr_imm_u(rs, 31);
+            self.b.ins().bxor(rs, s)
+        } else {
+            rs
+        };
+        let x = self.b.ins().bor_imm_u(x, 1);
+        let z = self.b.ins().clz(x);
+        let m = self.b.ins().ushr_imm_u(z, 3);
+        let four = self.k(4 + extra);
+        let m = self.b.ins().isub(four, m);
+        self.add_time(m);
+        if tm.rom && tm.prefetch {
+            self.advance(m);
+        } else if tm.rom {
+            self.lead = Lead::Known(1);
+        }
+    }
+    /// Durée habituelle d'une instruction (choix du bloc avant un événement).
+    fn estimate(&self, k: &Kind) -> u32 {
+        let Some(tm) = self.tm else { return 0 };
+        let d = match *k {
+            Kind::Mem { .. } => 7,
+            Kind::Multi { list, .. } => 4 * list.count_ones().max(1),
+            Kind::Swp { .. } => 13,
+            Kind::Mul { .. } | Kind::MulLong { .. } => 6,
+            Kind::B { .. } | Kind::Bx { .. } | Kind::BlLo { .. } | Kind::Swi => tm.n + tm.s,
+            _ => 0,
+        };
+        d + tm.s
+    }
+}
 
 /// Routines communes à toutes les machines (H_PSR et H_USER).
 pub extern "C" fn h_psr(c: *mut Arm, what: u32, v: u32, mask: u32) -> u32 {

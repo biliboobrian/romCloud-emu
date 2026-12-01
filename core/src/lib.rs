@@ -13,6 +13,7 @@ pub mod gpu_view;
 pub mod jit;
 pub mod md;
 pub mod n64;
+pub mod gba;
 pub mod nds;
 pub mod nes;
 pub mod psp;
