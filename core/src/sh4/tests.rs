@@ -214,7 +214,7 @@ fn sst() {
                 e
             };
             // Adresses non alignées dans les files d'attente : propres à la mémoire plate de la référence.
-            if writes.iter().any(|w| w.0 >> 26 == 0x38 && w.0 & 3 != 0) {
+            if writes.iter().any(|w| w.0 >> 26 == 0x38 && w.0 & (w.1 - 1) != 0) {
                 clashes += 1;
                 k += 1;
                 continue;
