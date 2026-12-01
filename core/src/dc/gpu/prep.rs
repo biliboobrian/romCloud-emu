@@ -121,12 +121,16 @@ pub struct Band {
     pub y0: u32,
     pub x1: u32,
     pub y1: u32,
+    /// Table des débuts de tuiles dans le tampon des listes.
+    pub bases: usize,
 }
 
 #[derive(Default)]
 pub struct PassOut {
     pub draws: Vec<Draw>,
     pub bands: Vec<Band>,
+    /// Par bande : premier élément de chaque tuile (64 par ligne).
+    pub bases: Vec<u32>,
     pub lists: bool,
     /// Passage entier en listes (chemin long).
     pub slow: bool,
@@ -830,7 +834,20 @@ impl Prep {
     fn bands(&self, o: &Opts, out: &mut PassOut) {
         let (tw, th) = ((o.w / 32) as usize, (o.h / 32) as usize);
         let row = |y: usize| self.cost[y * 64..y * 64 + tw].iter().sum::<u64>();
-        let band = |x0: usize, y0: usize, x1: usize, y1: usize| Band { x0: x0 as u32 * 32, y0: y0 as u32 * 32, x1: x1 as u32 * 32, y1: y1 as u32 * 32 };
+        let mut bases: Vec<u32> = Vec::new();
+        let mut band = |x0: usize, y0: usize, x1: usize, y1: usize| {
+            let at = bases.len();
+            bases.resize(at + 4096, u32::MAX >> 1);
+            // L'élément 0 veut dire « fin de liste ».
+            let mut n = 1u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    bases[at + y * 64 + x] = n.min((u32::MAX >> 1) as u64) as u32;
+                    n += self.cost[y * 64 + x];
+                }
+            }
+            Band { x0: x0 as u32 * 32, y0: y0 as u32 * 32, x1: x1 as u32 * 32, y1: y1 as u32 * 32, bases: at }
+        };
         let mut max = 0;
         let mut y = 0;
         while y < th {
@@ -862,6 +879,7 @@ impl Prep {
             out.bands.push(band(0, y0, tw, y));
         }
         out.nodes = max;
+        out.bases = bases;
     }
 }
 

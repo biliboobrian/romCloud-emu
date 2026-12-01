@@ -307,6 +307,7 @@ struct Worker {
     info: (wgpu::Buffer, u64),
     rects: (wgpu::Buffer, u64),
     tiles: wgpu::Buffer,
+    bases: (wgpu::Buffer, u64),
     nodes: (wgpu::Buffer, u64),
     cap: u64,
     targets: Vec<Target>,
@@ -445,6 +446,7 @@ impl Worker {
         let info = (buffer(1 << 16, B::STORAGE), 1 << 16);
         let rects = (buffer(1 << 14, B::UNIFORM), 1 << 14);
         let tiles = buffer(64 * 64 * 4 * 8, B::STORAGE);
+        let bases = (buffer(1 << 14, B::COPY_SRC), 1 << 14);
         let n0 = cap.min(1 << 20).max(1024);
         let nodes = (buffer(n0 * 16, B::STORAGE), n0);
         let dummy_buf = buffer(16, B::STORAGE);
@@ -472,6 +474,7 @@ impl Worker {
             info,
             rects,
             tiles,
+            bases,
             nodes,
             cap,
             targets: Vec::new(),
@@ -782,7 +785,7 @@ impl Worker {
         let d = tex(self.depth_format, T::RENDER_ATTACHMENT | T::TEXTURE_BINDING);
         let depth = d.create_view(&Default::default());
         let depth_only = d.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
-        let heads = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h + 1) as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let heads = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (w * h + 4096) as u64 * 4, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         self.targets.push(Target { w, h, color, depth, depth_only, heads, aux: None, used: n });
         self.targets.len() - 1
     }
@@ -793,12 +796,12 @@ impl Worker {
         // Finesse : celle demandée, ou moins si l'image ne tient pas.
         let (sw, sh) = (s.width as u32, s.height as u32);
         let mut k = self.k;
-        while k > 1 && (sw.max(sh) * k > self.max_dim || (sw * sh * k * k + 1) as u64 * 4 > self.max_bind) {
+        while k > 1 && (sw.max(sh) * k > self.max_dim || (sw * sh * k * k + 4096) as u64 * 4 > self.max_bind) {
             k -= 1;
         }
         let (w, h) = (sw * k, sh * k);
         let mut prep = std::mem::take(&mut self.prep);
-        prep.run(s, &Opts { k, stencil: self.stencil, cap: self.cap - 2, force_slow: self.slow, w: sw, h: sh });
+        prep.run(s, &Opts { k, stencil: self.stencil, cap: self.cap - 4, force_slow: self.slow, w: sw, h: sh });
         self.st.prep += t0.elapsed().as_secs_f64();
         let t1 = std::time::Instant::now();
         self.st.scenes += 1;
@@ -807,7 +810,7 @@ impl Worker {
         use wgpu::BufferUsages as B;
         Self::grow(&self.device, &mut self.verts, prep.verts.len() as u64 * 4, B::VERTEX);
         Self::grow(&self.device, &mut self.info, (prep.info.len() as u64 * 4).max(16), B::STORAGE);
-        let need = prep.passes.iter().map(|p| p.nodes).max().unwrap_or(0) + 2;
+        let need = prep.passes.iter().map(|p| p.nodes).max().unwrap_or(0) + 4;
         self.st.max_nodes = self.st.max_nodes.max(need);
         if need > self.cap {
             self.st.over += 1;
@@ -892,10 +895,13 @@ impl Worker {
         if prep.passes.len() as u64 * tile_bytes > self.tiles.size() {
             self.tiles = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: prep.passes.len() as u64 * tile_bytes, usage: B::STORAGE | B::COPY_DST, mapped_at_creation: false });
         }
+        Self::grow(&self.device, &mut self.bases, prep.passes.iter().map(|p| p.bases.len() as u64 * 4).sum(), B::COPY_SRC);
         let t = &self.targets[ti];
+        let mut bases_at = 0;
         let mut at = 0u32;
         for (i, p) in prep.passes.iter().enumerate() {
             if p.lists {
+                self.queue.write_buffer(&self.bases.0, bases_at, bytemuck::cast_slice(&p.bases));
                 self.queue.write_buffer(&self.tiles, i as u64 * tile_bytes, bytemuck::cast_slice(&p.tiles));
             }
             let res_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -931,7 +937,7 @@ impl Worker {
                 let first = bi == 0;
                 let last_band = bi + 1 == p.bands.len();
                 if p.lists {
-                    enc.clear_buffer(&t.heads, 0, Some(4));
+                    enc.copy_buffer_to_buffer(&self.bases.0, bases_at + b.bases as u64 * 4, &t.heads, 0, 4096 * 4);
                 }
                 self.st.passes += 1;
                 let timed = self.query.as_ref().filter(|_| i == 0 && first);
@@ -1006,6 +1012,7 @@ impl Worker {
                 cp.dispatch_workgroups(((b.x1 - b.x0) * k).div_ceil(8), ((b.y1 - b.y0) * k).div_ceil(8), 1);
                 at += 1;
             }
+            bases_at += p.bases.len() as u64 * 4;
         }
         if let Some((q, a, b)) = &self.query {
             enc.resolve_query_set(q, 0..4, a, 0);
@@ -1038,7 +1045,7 @@ impl Worker {
     fn write_frame(&self, s: &Scene, prep: &Prep, k: u32, w: u32) {
         let mut u = vec![0u32; FRAME as usize / 4];
         let f = f32::to_bits;
-        u[..14].copy_from_slice(&[
+        u[..15].copy_from_slice(&[
             f(s.width as f32),
             f(s.height as f32),
             f(prep.zscale),
@@ -1053,6 +1060,7 @@ impl Worker {
             s.fog_col[1],
             f(s.fog_density),
             f(s.background_d * prep.zscale),
+            32 * k,
         ]);
         u[16..144].copy_from_slice(&s.fog_table);
         for (i, v) in prep.bg.iter().flatten().enumerate() {

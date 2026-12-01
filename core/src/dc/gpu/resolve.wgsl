@@ -222,7 +222,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let p = vec2<u32>(r.x0 + g.x, r.y0 + g.y);
     let at = p.y * r.width + p.x;
-    head = heads[1u + at];
+    head = heads[4096u + at];
     c0 = word(textureLoad(color, p, 0));
     if head == 0u && (r.flags & 4u) == 0u {
         out[at] = c0;
@@ -233,7 +233,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         c1 = aux[at * 2u + 1u];
     }
     if head != 0u {
-        heads[1u + at] = 0u;
+        heads[4096u + at] = 0u;
         let t = p / (32u * r.k);
         presort = (tiles[t.y * 64u + t.x] & 1u) != 0u;
         gather();

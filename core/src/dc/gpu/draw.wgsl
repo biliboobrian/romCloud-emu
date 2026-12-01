@@ -18,7 +18,7 @@ struct Frame {
     fog_vert: u32,
     fog_density: f32,
     bd: f32,
-    pad0: u32,
+    tile: u32,
     pad1: u32,
     fog: array<vec4<u32>, 32>,
     // Plans du fond : w, puis par volume u, v, couleur (3), couleur ajoutée (3).
@@ -399,6 +399,14 @@ fn packed(c: vec4<f32>) -> u32 {
     return (v.a << 24u) | (v.r << 16u) | (v.g << 8u) | v.b;
 }
 
+// Place pour `n` éléments : chaque tuile a son compteur, parti du début de sa part du tampon (un seul compteur
+// pour toute l'image ferait attendre tous les pixels les uns après les autres).
+const TILES = 4096u;
+fn take(p: vec2<f32>, n: u32) -> u32 {
+    let t = vec2<u32>(p) / f.tile;
+    return atomicAdd(&heads[t.y * 64u + t.x], n);
+}
+
 // Fragment ajouté à la liste de son pixel : suivant, profondeur, primitive, couleur ; dans un volume
 // modificateur, la couleur de dedans occupe l'élément d'après.
 /*TOT*/
@@ -409,12 +417,12 @@ fn fs_list(i: Two) {
         discard;
     }
     let pair = (i.d.z & F_PAIR) != 0u;
-    let n = atomicAdd(&heads[0], select(1u, 2u, pair)) + 1u;
+    let n = take(i.pos.xy, select(1u, 2u, pair));
     if n + 1u >= f.max_nodes {
         return;
     }
     let p = vec2<u32>(i.pos.xy);
-    let old = atomicExchange(&heads[1u + p.y * f.width + p.x], n);
+    let old = atomicExchange(&heads[TILES + p.y * f.width + p.x], n);
     let z = select(i.pos.z, f.bd, BG);
     nodes[n * 4u] = old;
     nodes[n * 4u + 1u] = bitcast<u32>(z);
@@ -437,12 +445,12 @@ fn vs_mark(@location(0) p: vec3<f32>, @location(7) d: vec4<u32>) -> Mark {
 /*TOT*/
 @fragment
 fn fs_mark(i: Mark) {
-    let n = atomicAdd(&heads[0], 1u) + 1u;
+    let n = take(i.pos.xy, 1u);
     if n + 1u >= f.max_nodes {
         return;
     }
     let p = vec2<u32>(i.pos.xy);
-    let old = atomicExchange(&heads[1u + p.y * f.width + p.x], n);
+    let old = atomicExchange(&heads[TILES + p.y * f.width + p.x], n);
     nodes[n * 4u] = old;
     nodes[n * 4u + 1u] = bitcast<u32>(i.pos.z);
     nodes[n * 4u + 2u] = i.n;
