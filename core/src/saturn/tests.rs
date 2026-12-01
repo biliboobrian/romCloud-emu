@@ -425,3 +425,25 @@ fn arm64() {
         }
     }
 }
+
+/// Musique du disque retrouvée dans le son produit. SATURN_CDDA : « image;secteur;son.wav ».
+#[test]
+fn cd_audio() {
+    let Ok(v) = std::env::var("SATURN_CDDA") else { return };
+    let p: Vec<&str> = v.split(';').collect();
+    let mut d = crate::psx::disc::Disc::open(p[0].as_ref()).unwrap();
+    let lba: i32 = p[1].parse().unwrap();
+    let mono = |b: &[u8]| -> Vec<f64> { b.chunks_exact(4).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64 + i16::from_le_bytes([c[2], c[3]]) as f64).collect() };
+    // Une seconde, quatre secondes après le début du morceau.
+    let mut want = Vec::new();
+    for i in 300..375 {
+        want.extend(mono(&d.read(lba + i)[..]));
+    }
+    let wav = mono(&std::fs::read(p[2]).unwrap()[44..]);
+    let energy = |s: &[f64]| s.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let dot = |at: usize, step: usize| want.iter().zip(&wav[at..]).step_by(step).map(|(a, b)| a * b).sum::<f64>();
+    let n = wav.len() - want.len();
+    let best = (0..n).map(|k| (dot(k, 37).abs(), k)).fold((0.0, 0), |a, b| if b.0 > a.0 { b } else { a }).1;
+    let c = dot(best, 1) / (energy(&want) * energy(&wav[best..best + want.len()]));
+    println!("musique retrouvée à {:.2} s, corrélation {c:.3}", best as f64 / 44100.0);
+}
