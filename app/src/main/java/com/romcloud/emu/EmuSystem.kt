@@ -673,7 +673,71 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN)
+    /**
+     * GameCube (bits de core/src/gc/si.rs). La croix de la manette virtuelle pousse le stick gauche à fond
+     * (octets signés, sans bit commun entre deux sens opposés) ; la croix de la console est à part.
+     */
+    val GC = EmuSystem(
+        id = "gc",
+        name = "GameCube",
+        shortName = "GC",
+        extensions = listOf("iso", "gcm", "rvz", "wia", "ciso", "dol", "elf"),
+        buttons = listOf(
+            PadButton("A", "A", 1),
+            PadButton("B", "B", 2),
+            PadButton("X", "X", 4),
+            PadButton("Y", "Y", 8),
+            PadButton("START", "START", 16),
+            PadButton("DUP", "D↑", 32),
+            PadButton("DDOWN", "D↓", 64),
+            PadButton("DLEFT", "D←", 128),
+            PadButton("DRIGHT", "D→", 256),
+            PadButton("L", "L", 512),
+            PadButton("R", "R", 1024),
+            PadButton("Z", "Z", 2048),
+            PadButton("CU", "C↑", 4096),
+            PadButton("CD", "C↓", 8192),
+            PadButton("CL", "C←", 16384),
+            PadButton("CR", "C→", 32768),
+            PadButton("RIGHT", "→", 0x7E shl 16),
+            PadButton("LEFT", "←", 0x80 shl 16),
+            PadButton("DOWN", "↓", 0x7E shl 24),
+            PadButton("UP", "↑", 0x80 shl 24),
+        ),
+        pad = PadLayout(face = listOf("B", "A", "Y", "X"), center = listOf("START"), shoulders = listOf("L", "R", "Z")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_X to "B",
+            KeyEvent.KEYCODE_BUTTON_B to "X",
+            KeyEvent.KEYCODE_BUTTON_Y to "Y",
+            KeyEvent.KEYCODE_BUTTON_L1 to "Z",
+            KeyEvent.KEYCODE_BUTTON_R1 to "Z",
+            KeyEvent.KEYCODE_BUTTON_L2 to "L",
+            KeyEvent.KEYCODE_BUTTON_R2 to "R",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_X to "A",
+            KeyEvent.KEYCODE_Z to "B",
+            KeyEvent.KEYCODE_S to "X",
+            KeyEvent.KEYCODE_A to "Y",
+            KeyEvent.KEYCODE_Q to "L",
+            KeyEvent.KEYCODE_W to "R",
+            KeyEvent.KEYCODE_D to "Z",
+            KeyEvent.KEYCODE_I to "CU",
+            KeyEvent.KEYCODE_K to "CD",
+            KeyEvent.KEYCODE_J to "CL",
+            KeyEvent.KEYCODE_L to "CR",
+            KeyEvent.KEYCODE_ENTER to "START",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+        analog = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 
