@@ -284,6 +284,9 @@ impl Dc {
                 }
             }
             0x70_0000..=0x70_7FFF => {
+                if self.log_aica {
+                    println!("[aica] {} pc {:08x} reg {:04x} <- {v:x} ({size})", self.frames, self.e.cpu.s.pc, p & 0x7FFF);
+                }
                 // Accès de 32 bits : un registre de 16 bits par mot.
                 self.aica.write_reg(p & 0x7FFF, size.min(2), v);
                 self.aica_irq();
@@ -621,6 +624,9 @@ impl Dc {
         let b = (0x800 + 0x20 * k) as usize / 4;
         let (g2, sys, len, dir) = (self.g[b] & 0x1FFF_FFE0, self.g[b + 1] & 0x1FFF_FFE0, self.g[b + 2], self.g[b + 3]);
         let n = (len & 0x1FF_FFE0) as usize;
+        if self.log_aica {
+            println!("[aica] {} dma {k} g2 {g2:08x} sys {sys:08x} len {len:x} dir {dir}", self.frames);
+        }
         if dir & 1 == 0 {
             let d = self.take(sys, n);
             self.put(g2, &d);

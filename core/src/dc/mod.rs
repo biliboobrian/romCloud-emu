@@ -6,7 +6,7 @@
 //! - `hle` : démarrage et appels système sans le programme de la console.
 //!
 //! Programme de la console (dc_boot.bin, dc_nvmem.bin) : dossier des BIOS, DC_BIOS, ou dossier du jeu.
-//! DC_HLE=1 l'écarte.
+//! Il n'est exécuté qu'avec DC_BOOT=1 ; sinon seuls ses réglages et sa police servent. DC_HLE=1 l'écarte.
 use std::path::{Path, PathBuf};
 
 use crate::sh4::Engine;
@@ -92,6 +92,7 @@ pub struct Dc {
     reset_wanted: bool,
     halted: bool,
     echo: bool,
+    log_aica: bool,
     /// Essais : compteur de tranches, affiché de temps en temps (DC_TRACE).
     trace: u64,
     fatal: Option<String>,
@@ -203,6 +204,7 @@ impl Dc {
             reset_wanted: false,
             halted: false,
             trace: std::env::var_os("DC_TRACE").is_some() as u64,
+            log_aica: std::env::var_os("DC_AICALOG").is_some(),
             echo: std::env::var_os("DC_SERIAL").is_some(),
             fatal: None,
             dir: dir.map(Path::to_path_buf),
@@ -262,7 +264,9 @@ impl Dc {
                 let (region, pal) = if area.contains('U') { (b'1', false) } else if area.contains('E') { (b'2', true) } else { (b'0', false) };
                 let vga = per & 0x10 != 0 && std::env::var_os("DC_TV").is_none();
                 d.prepare(region, pal, vga);
-                if d.bios.is_empty() {
+                // Par le programme de la console : seulement à la demande (il s'arrête au contrôle du disque par le
+                // lecteur, dont la réponse n'est pas imitée).
+                if d.bios.is_empty() || std::env::var_os("DC_BOOT").is_none() {
                     d.hle_boot()?;
                 }
                 d

@@ -27,11 +27,12 @@ pub struct Hle {
     pub log: bool,
     callback: u32,
     callback_arg: u32,
+    mode: [u32; 4],
 }
 
 impl Hle {
     pub fn new() -> Hle {
-        Hle { log: std::env::var_os("DC_HLELOG").is_some(), ..Default::default() }
+        Hle { log: std::env::var_os("DC_HLELOG").is_some(), mode: [0, 0xB4, 0x19, 8], ..Default::default() }
     }
 }
 
@@ -153,6 +154,8 @@ impl Dc {
         s.pc = pc;
         c.mmu.ccr = 0x8000_0101 & 0x89AF;
         let _ = (SR_BL, SR_MD, SR_RB);
+        // L'ARM boucle sur place jusqu'à ce qu'un pilote soit chargé.
+        self.aica.ram_write(0, 4, 0xEAFF_FFFE);
         // Réglages vidéo et interruptions du programme de la console.
         let (load, vblank, ctl) = if self.cable == 0 { (0x020C_0359, 0x0208_0028, 0x100) } else { (0x020C_0359, 0x0103_0012, 0x150) };
         for (a, v) in [(0xD8u32, load), (0xDC, vblank), (0xD0, ctl), (0xCC, 0x0015_0208), (0xC8, 0x031D_0000), (0xE8, 0x0016_0000), (0xEC, 0xA4), (0x44, 0x0080_000D), (0x5C, 0x1413_BD3F), (0x50, 0), (0x54, 0x280)] {
@@ -212,9 +215,13 @@ impl Dc {
                 }
             }
             4 => {
-                // Retour au menu : le programme s'arrête.
-                self.halted = true;
-                self.break_slice();
+                // 0 : préparation (rend la couleur du bord) ; 1 : retour au menu, le programme s'arrête.
+                if r4 == 0 {
+                    ret = 0x00C0_BEBC;
+                } else {
+                    self.halted = true;
+                    self.break_slice();
+                }
             }
             _ => {}
         }
@@ -414,6 +421,17 @@ impl Dc {
             }
             40 => self.ram_put(p[0], b"GDC Version 1.10 1999-03-31\x02"),
             24 | 27 => {}
+            // Réglages du lecteur : vitesse, veille, options et reprises de lecture.
+            30 => {
+                for (i, v) in self.hle.mode.into_iter().enumerate() {
+                    self.set_mem32(p[0] + 4 * i as u32, v);
+                }
+                self.hle.bytes = 10;
+            }
+            31 => {
+                self.hle.mode = p;
+                self.hle.bytes = 10;
+            }
             k => {
                 if self.hle.log {
                     println!("[bios] commande du lecteur {k} inconnue");
