@@ -671,3 +671,89 @@ fn arm64() {
     }
     println!("{n} traductions ARM64");
 }
+
+/// Valeurs limites sur toutes les instructions entières à un ou deux registres (drapeaux compris).
+#[test]
+fn limites() {
+    let mut g = rig();
+    const V: [u32; 14] = [0, 1, 2, 31, 32, 0x7F, 0x80, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001, 0xFFFF_FFE0, 0xFFFF_FFFE, 0xFFFF_FFFF];
+    let mut ops: Vec<u16> = Vec::new();
+    for w in 0..=0xFFFFu32 {
+        // Rn = r1, Rm = r2 ou r1.
+        let two = matches!(w >> 12, 2 | 3 | 6) || (w >> 12 == 0 && w & 15 == 7) || (w >> 12 == 4 && matches!(w & 15, 12 | 13));
+        let one = w >> 12 == 4 && w & 0xF00 == 0x100 && w & 15 <= 9 && !matches!(w & 15, 2 | 3 | 6 | 7);
+        if (two && w & 0xF00 == 0x100 && matches!(w >> 4 & 15, 1 | 2)) || one {
+            let i = decode(w as u16);
+            if i.op != super::decode::Op::Illegal && !matches!(i.op, super::decode::Op::Load(_) | super::decode::Op::LoadInc(_) | super::decode::Op::Store(_) | super::decode::Op::StoreDec(_)) {
+                ops.push(w as u16);
+            }
+        }
+    }
+    let (mut n, mut first) = (0u32, true);
+    for &w in &ops {
+        g.e.forget_all();
+        for (i, x) in [w, 0x001B].iter().enumerate() {
+            g.ram[0x1_0000 + 2 * i..0x1_0002 + 2 * i].copy_from_slice(&x.to_le_bytes());
+        }
+        for &a in &V {
+            for &b in &V {
+                for f in 0..8 {
+                    let mut out = Vec::new();
+                    for pass in 0..2 {
+                        let c = &mut g.e.cpu;
+                        if first {
+                            c.reset();
+                            first = false;
+                        }
+                        let s = &mut c.s;
+                        (s.r[1], s.r[2], s.t, s.m, s.q, s.mach, s.macl) = (a, b, f & 1, f >> 1 & 1, f >> 2, 5, 7);
+                        s.pc = CODE;
+                        c.sleeping = 0;
+                        c.left = 100;
+                        g.e.interp = pass == 1;
+                        g.e.run().unwrap();
+                        out.push(g.e.cpu.s.clone());
+                    }
+                    n += 1;
+                    if let Some(d) = diff(&out[0], &out[1]) {
+                        panic!("{w:04x} {a:08x} {b:08x} TMQ {f} : {d}");
+                    }
+                }
+            }
+        }
+    }
+    println!("{} instructions, {n} cas", ops.len());
+}
+
+/// RTE : le créneau s'exécute avec le SR restauré (banque de registres, T, M, Q).
+#[test]
+fn retour_exception() {
+    let mut g = rig();
+    let mut r = Rng(77);
+    for round in 0..600u32 {
+        let slot = [0x301Cu16, 0x0012, 0x0029, 0x300E, 0x0002, 0xE105, 0x0082][round as usize % 7];
+        for (i, w) in [0x312Cu16, 0x002B, slot, 0x0009].iter().enumerate() {
+            g.ram[0x1_0000 + 2 * i..0x1_0002 + 2 * i].copy_from_slice(&w.to_le_bytes());
+        }
+        g.ram[0x8000..0x8002].copy_from_slice(&0x001Bu16.to_le_bytes());
+        let mut s = g.e.cpu.s.clone();
+        (0..16).for_each(|i| s.r[i] = r.next());
+        (0..8).for_each(|i| s.rb[i] = r.next());
+        (s.ssr, s.spc, s.pc, s.vbr) = (r.next() & 0x3000_03F3 | SR_MD, STOP, CODE, STOP);
+        s.sr = SR_MD | r.next() & 0x2000_00F2;
+        let mut out = Vec::new();
+        for pass in 0..2 {
+            g.e.forget_all();
+            let c = &mut g.e.cpu;
+            c.s = s.clone();
+            (c.sleeping, c.left) = (0, 100);
+            c.update_special();
+            g.e.interp = pass == 1;
+            g.e.run().unwrap();
+            out.push(g.e.cpu.s.clone());
+        }
+        if let Some(d) = diff(&out[0], &out[1]) {
+            panic!("tour {round} créneau {slot:04x} : {d}");
+        }
+    }
+}
