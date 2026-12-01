@@ -70,7 +70,8 @@ fn bili2(t: texture_2d<f32>, st: vec2<i32>, l: i32, unit: i32) -> vec4<i32> {
     return mix16(a, bili(t, st, (l >> 4u) + 1, unit), l & 15);
 }
 fn filt(t: texture_2d<f32>, s: sampler, st: vec2<i32>, l: i32, unit: i32) -> vec4<i32> {
-    return byte4(textureSampleLevel(t, s, vec2<f32>(st) / (u.texi[unit].xy * 128.0), f32(l) * 0.0625));
+    // Tronqué, comme le filtre de la console (la marge rend les texels exacts).
+    return vec4<i32>(textureSampleLevel(t, s, vec2<f32>(st) / (u.texi[unit].xy * 128.0), f32(l) * 0.0625) * 255.0 + 0.03);
 }
 fn wrapf(v: i32, w: u32) -> i32 {
     if w == 0u { return v; }

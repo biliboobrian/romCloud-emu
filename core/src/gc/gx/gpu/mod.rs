@@ -477,7 +477,7 @@ impl Front {
         }
         zone.hash = zone.compute(ram);
         let lum = v >> 15 & 1 != 0 && !depth && fmt < 4;
-        let p = CopyParams { x0, y0, w, h, fmt, half, lum, depth, alpha: pf == 1 };
+        let p = CopyParams { x0, y0, w, h, fmt, half, lum, depth, pf };
         self.pkt.cmds.push(Cmd::Copy(id, p, clear));
         self.copies.push(CopyEnt { id, zone, w: ow, h: oh, fmt: tf, stamp: cache.stamp(), in_ram: false });
         if self.ram_mode {

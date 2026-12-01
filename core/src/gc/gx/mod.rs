@@ -531,6 +531,7 @@ impl Gx {
         }
         if let Some(g) = &mut self.gpu {
             let c = g.peek(x, y, z);
+            let c = if z { c } else { raster::quant(self.bp[0x43] & 7, c) };
             return if z { c } else { c & 0xFF00_FF00 | c >> 16 & 0xFF | (c & 0xFF) << 16 };
         }
         let e = self.back.efb();

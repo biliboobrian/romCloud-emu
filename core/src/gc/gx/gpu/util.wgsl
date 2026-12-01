@@ -43,9 +43,15 @@ fn raw(x: u32, y: u32) -> vec4<i32> {
         return vec4<i32>(i32(z >> 16u), i32((z >> 8u) & 255u), i32(z & 255u), 255);
     }
     if out { return bytes(unpack4x8unorm(p.b.z)); }
-    return bytes(textureLoad(col, q, 0));
+    let c = bytes(textureLoad(col, q, 0));
+    // Précision du format de l'EFB (le mélange matériel garde 8 bits).
+    let f = (p.b.y >> 4u) & 3u;
+    if f == 1u { return (c & vec4<i32>(252)) | (c >> vec4<u32>(6u)); }
+    if f == 2u { return vec4<i32>((c.r & 248) | (c.r >> 5u), (c.g & 252) | (c.g >> 6u), (c.b & 248) | (c.b >> 5u), 255); }
+    return c;
 }
-// Copie vers une texture : a = origine, bornes ; b = format, drapeaux (moitié, luminance, profondeur, alpha lu ; bits 4-5 format de l'EFB), valeurs d'effacement.
+// Copie vers une texture : a = origine, bornes ; b = format, drapeaux (moitié, luminance, profondeur, alpha lu ; bits 4
+// et 5 : format de l'EFB), valeurs d'effacement.
 @fragment fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let o = vec2<u32>(pos.xy);
     var c: vec4<i32>;

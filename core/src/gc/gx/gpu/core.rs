@@ -92,7 +92,8 @@ pub struct CopyParams {
     pub half: bool,
     pub lum: bool,
     pub depth: bool,
-    pub alpha: bool,
+    /// Format de l'EFB (1 : RGBA6, 2 : RGB565).
+    pub pf: u32,
 }
 pub struct XfbParams {
     pub x0: u32,
@@ -1029,7 +1030,7 @@ impl Core {
         let k = self.k;
         let (w, h) = if c.half { (c.w / 2, c.h / 2) } else { (c.w, c.h) };
         let view = self.image(id, w, h);
-        let flags = c.half as u32 | (c.lum as u32) << 1 | (c.depth as u32) << 2 | (c.alpha as u32) << 3;
+        let flags = c.half as u32 | (c.lum as u32) << 1 | (c.depth as u32) << 2 | ((c.pf == 1) as u32) << 3 | if c.pf < 3 { c.pf << 4 } else { 0 };
         let p = [c.x0 * k, c.y0 * k, EFB_W as u32 * k - 1, EFB_H as u32 * k - 1, c.fmt, flags, self.bg_val.0, self.bg_val.1, 0, 0, 0, 0, 0, 0, 0, 0];
         self.full_pass(self.util.copy.clone(), &view, p);
     }
