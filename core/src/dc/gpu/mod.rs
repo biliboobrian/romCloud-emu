@@ -78,10 +78,33 @@ pub struct Gpu {
     max_dim: u32,
 }
 
+/// Choix des essais ; le reste du temps, ceux de l'environnement (aucun).
+#[derive(Clone, Default, Debug)]
+pub struct Choices {
+    /// « vulkan », « dx12 », « 0 » (aucun) ou rien.
+    pub backend: String,
+    /// Capacités facultatives écartées : « stencil », « early ».
+    pub without: String,
+    /// Chemin long partout.
+    pub slow: bool,
+    /// Éléments de listes au plus.
+    pub nodes: Option<u64>,
+}
+
+impl Choices {
+    fn env() -> Choices {
+        let v = |n: &str| std::env::var(n).unwrap_or_default();
+        Choices { backend: v("DC_GPU"), without: v("DC_GPU_WITHOUT"), slow: !v("DC_GPU_SLOW").is_empty(), nodes: v("DC_GPU_NODES").parse().ok() }
+    }
+}
+
 impl Gpu {
     /// Err (avec la raison) si aucun processeur graphique utilisable.
     pub fn new(dir: Option<&Path>) -> Result<Gpu, String> {
-        let on = std::env::var("DC_GPU").unwrap_or_default();
+        Self::with(dir, Choices::env())
+    }
+    pub fn with(dir: Option<&Path>, choices: Choices) -> Result<Gpu, String> {
+        let on = choices.backend.clone();
         if on == "0" {
             return Err("écarté (DC_GPU=0)".into());
         }
@@ -110,10 +133,9 @@ impl Gpu {
             return Err("tampons trop petits ou trop peu nombreux".into());
         }
         // Facultatif : sans l'un ou l'autre, un autre chemin donne la même image.
-        let off = std::env::var("DC_GPU_WITHOUT").unwrap_or_default();
         let mut want = wgpu::Features::PIPELINE_CACHE;
         for (n, f) in [("stencil", wgpu::Features::DEPTH32FLOAT_STENCIL8), ("early", wgpu::Features::SHADER_EARLY_DEPTH_TEST)] {
-            if !off.contains(n) {
+            if !choices.without.contains(n) {
                 want |= f;
             }
         }
@@ -135,7 +157,7 @@ impl Gpu {
         let max_dim = limits.max_texture_dimension_2d;
         let thread = std::thread::Builder::new()
             .name("dessin dreamcast".into())
-            .spawn(move || Worker::new(d, q, limits, want, cache_path, v).run(rx))
+            .spawn(move || Worker::new(d, q, limits, want, cache_path, v, choices).run(rx))
             .map_err(|e| e.to_string())?;
         Ok(Gpu { tx: Some(tx), thread: Some(thread), view, parts: (instance, adapter, device, queue), name, next: 1, k: 1, max_dim })
     }
@@ -325,7 +347,7 @@ fn whole(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 const FRAME: u64 = 64 + 512 + 17 * 16;
 
 impl Worker {
-    fn new(device: wgpu::Device, queue: wgpu::Queue, limits: wgpu::Limits, feat: wgpu::Features, cache_path: Option<PathBuf>, view: Arc<Mutex<Option<Arc<GpuView>>>>) -> Worker {
+    fn new(device: wgpu::Device, queue: wgpu::Queue, limits: wgpu::Limits, feat: wgpu::Features, cache_path: Option<PathBuf>, view: Arc<Mutex<Option<Arc<GpuView>>>>, choices: Choices) -> Worker {
         let t0 = std::time::Instant::now();
         use wgpu::ShaderStages as S;
         let stencil = feat.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8);
@@ -359,8 +381,6 @@ impl Worker {
         ]);
         let cf = S::COMPUTE | S::FRAGMENT;
         let util_bgl = group(&[uniform(0, cf, false), storage(1, cf, true), storage(2, cf, true), storage(3, S::COMPUTE, false)]);
-        let back_bgl = group(&[uniform(0, cf, false), storage(1, cf, true), storage(2, cf, true)]);
-        let _ = &back_bgl;
         let dst_bgl = group(&[wgpu::BindGroupLayoutEntry { binding: 0, visibility: S::COMPUTE, ty: wgpu::BindingType::StorageTexture { access: wgpu::StorageTextureAccess::WriteOnly, format: COLOR, view_dimension: wgpu::TextureViewDimension::D2 }, count: None }]);
         let layout = |g: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: g, ..Default::default() });
         let draw_l = layout(&[Some(&frame_bgl), Some(&tex_bgl)]);
@@ -399,8 +419,8 @@ impl Worker {
             })
             .collect();
         let max_bind = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
-        // Listes : 128 Mo au plus (le quart sur un téléphone aux petits tampons) ; DC_GPU_NODES pour les essais.
-        let cap = std::env::var("DC_GPU_NODES").ok().and_then(|v| v.parse().ok()).unwrap_or((max_bind / 16).min(8 << 20));
+        // Listes : 128 Mo au plus (moins si l'appareil ne permet pas de tampons si grands) .
+        let cap = choices.nodes.unwrap_or((max_bind / 16).min(8 << 20));
         let buffer = |size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         use wgpu::BufferUsages as B;
         let dummy_tex = device
@@ -427,10 +447,9 @@ impl Worker {
         let n0 = cap.min(1 << 20).max(1024);
         let nodes = (buffer(n0 * 16, B::STORAGE), n0);
         let dummy_buf = buffer(16, B::STORAGE);
-        let dummy2 = dummy_buf.clone();
         let mut w = Worker {
             stencil,
-            slow: std::env::var_os("DC_GPU_SLOW").is_some(),
+            slow: choices.slow,
             depth_format,
             frame_bgl,
             tex_bgl,
@@ -446,7 +465,7 @@ impl Worker {
             cache_path,
             samplers,
             dummy_tex,
-            dummy_buf: dummy2,
+            dummy_buf,
             frame,
             verts,
             info,
@@ -769,7 +788,6 @@ impl Worker {
     fn scene(&mut self, s: &Scene, id: u64, take: Take) {
         let t0 = std::time::Instant::now();
         self.n += 1;
-        let n = self.n;
         // Finesse : celle demandée, ou moins si l'image ne tient pas.
         let (sw, sh) = (s.width as u32, s.height as u32);
         let mut k = self.k;
@@ -990,7 +1008,6 @@ impl Worker {
             self.timing();
         }
         self.trim();
-        let _ = n;
         self.st.encode += t1.elapsed().as_secs_f64();
     }
 

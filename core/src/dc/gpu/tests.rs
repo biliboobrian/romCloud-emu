@@ -1,8 +1,8 @@
 //! Scènes au hasard dessinées par les deux dessinateurs et comparées pixel par pixel.
 //!
 //! Tolérance : écart de 4 au plus par composante (filtrage : 8 bits de fraction arrondis ici, tronqués en
-//! logiciel ; puis mélanges), et une part bornée de pixels au-delà, donnée pour chaque famille (texel voisin
-//! à la limite de deux, intersections de triangles à un pixel près).
+//! logiciel ; puis mélanges), et une part bornée de pixels au-delà, `TOL` (texel voisin à la limite de deux,
+//! intersections de triangles à un pixel près).
 use super::*;
 use crate::dc::render::{self, List, Out, Pass, Poly, Pool, Scene, TileJob, Tri, Vertex};
 
@@ -329,38 +329,42 @@ fn scene(seed: u64, k: &Kind) -> Scene {
     m.s
 }
 
-fn families() -> Vec<(&'static str, Kind, f64)> {
+fn families() -> Vec<(&'static str, Kind)> {
     let o = Kind { opaque: 12, ..Default::default() };
     vec![
-        ("opaques unis", Kind { ..o }, 0.0005),
-        ("modes de profondeur", Kind { modes: true, ..o }, 0.002),
-        ("textures", Kind { tex: true, ..o }, 0.004),
-        ("brouillard, ajout, bornes", Kind { tex: true, fog: true, ..o }, 0.004),
-        ("relief", Kind { tex: true, bump: true, ..o }, 0.006),
-        ("perforés", Kind { tex: true, punch: 6, ..o }, 0.008),
-        ("perforés mélangés", Kind { tex: true, punch: 6, punch_blend: true, trans: 3, ..o }, 0.01),
-        ("transparents triés", Kind { trans: 8, ..o }, 0.002),
-        ("transparents texturés", Kind { tex: true, trans: 8, ..o }, 0.02),
-        ("transparents déjà triés", Kind { trans: 8, presort: true, ..o }, 0.002),
-        ("déjà triés, tous modes", Kind { trans: 8, presort: true, modes_tr: true, ..o }, 0.003),
-        ("seconde image", Kind { trans: 8, second: true, ..o }, 0.002),
-        ("volumes, ombre", Kind { vols: 3, ..o }, 0.002),
-        ("volumes, deux paramètres", Kind { vols: 3, two: true, tex: true, ..o }, 0.006),
-        ("volumes, modes rares", Kind { vols: 3, modes: true, ..o }, 0.003),
-        ("volumes et perforés", Kind { vols: 3, punch: 5, tex: true, ..o }, 0.008),
-        ("volumes et perforés mélangés", Kind { vols: 3, punch: 5, punch_blend: true, tex: true, two: true, ..o }, 0.012),
-        ("volumes des transparents", Kind { vols_tr: 3, trans: 6, ..o }, 0.003),
-        ("volumes des deux sortes", Kind { vols: 2, vols_tr: 2, trans: 6, two: true, tex: true, ..o }, 0.02),
-        ("opaques mélangés", Kind { opaque_blend: true, ..o }, 0.002),
-        ("opaques, seconde image", Kind { opaque_blend: true, second: true, trans: 4, ..o }, 0.003),
-        ("plusieurs passages", Kind { passes: 3, trans: 4, opaque: 6, ..o }, 0.003),
-        ("passages, tout", Kind { passes: 2, trans: 4, opaque: 6, presort: true, modes_tr: true, modes: true, second: true, opaque_blend: true, vols: 1, punch: 2, tex: true, ..o }, 0.02),
-        ("découpe, quadrilatères", Kind { clip: true, quads: true, tex: true, trans: 4, ..o }, 0.012),
-        ("fond à plan", Kind { bg: true, tex: true, fog: true, opaque: 2, ..o }, 0.006),
-        ("beaucoup de couches", Kind { trans: 60, opaque: 3, ..o }, 0.006),
-        ("tout", Kind { tex: true, bump: true, fog: true, punch: 3, trans: 5, vols: 2, vols_tr: 2, quads: true, clip: true, bg: true, ..o }, 0.03),
+        ("opaques unis", Kind { ..o }),
+        ("modes de profondeur", Kind { modes: true, ..o }),
+        ("textures", Kind { tex: true, ..o }),
+        ("brouillard, ajout, bornes", Kind { tex: true, fog: true, ..o }),
+        ("relief", Kind { tex: true, bump: true, ..o }),
+        ("perforés", Kind { tex: true, punch: 6, ..o }),
+        ("perforés mélangés", Kind { tex: true, punch: 6, punch_blend: true, trans: 3, ..o }),
+        ("transparents triés", Kind { trans: 8, ..o }),
+        ("transparents texturés", Kind { tex: true, trans: 8, ..o }),
+        ("transparents déjà triés", Kind { trans: 8, presort: true, ..o }),
+        ("déjà triés, tous modes", Kind { trans: 8, presort: true, modes_tr: true, ..o }),
+        ("seconde image", Kind { trans: 8, second: true, ..o }),
+        ("volumes, ombre", Kind { vols: 3, ..o }),
+        ("volumes, deux paramètres", Kind { vols: 3, two: true, tex: true, ..o }),
+        ("volumes, modes rares", Kind { vols: 3, modes: true, ..o }),
+        ("volumes et perforés", Kind { vols: 3, punch: 5, tex: true, ..o }),
+        ("volumes et perforés mélangés", Kind { vols: 3, punch: 5, punch_blend: true, tex: true, two: true, ..o }),
+        ("volumes des transparents", Kind { vols_tr: 3, trans: 6, ..o }),
+        ("volumes des deux sortes", Kind { vols: 2, vols_tr: 2, trans: 6, two: true, tex: true, ..o }),
+        ("opaques mélangés", Kind { opaque_blend: true, ..o }),
+        ("opaques, seconde image", Kind { opaque_blend: true, second: true, trans: 4, ..o }),
+        ("plusieurs passages", Kind { passes: 3, trans: 4, opaque: 6, ..o }),
+        ("passages, tout", Kind { passes: 2, trans: 4, opaque: 6, presort: true, modes_tr: true, modes: true, second: true, opaque_blend: true, vols: 1, punch: 2, tex: true, ..o }),
+        ("découpe, quadrilatères", Kind { clip: true, quads: true, tex: true, trans: 4, ..o }),
+        ("fond à plan", Kind { bg: true, tex: true, fog: true, opaque: 2, ..o }),
+        ("beaucoup de couches", Kind { trans: 60, opaque: 3, ..o }),
+        ("tout", Kind { tex: true, bump: true, fog: true, punch: 3, trans: 5, vols: 2, vols_tr: 2, quads: true, clip: true, bg: true, ..o }),
     ]
 }
+
+/// Parts permises des pixels au-delà de 4 : d'une famille, d'une scène.
+const TOL: f64 = 0.000_15;
+const TOL_SCENE: f64 = 0.005;
 
 fn soft(pool: &mut Pool, s: &Arc<Scene>) -> Vec<u32> {
     let out = Arc::new(Out::new(s.width, s.height, false));
@@ -387,8 +391,8 @@ fn compare(a: &[u32], b: &[u32]) -> Diff {
     d
 }
 
-fn gpu() -> Option<Gpu> {
-    match Gpu::new(None) {
+fn gpu(c: Choices) -> Option<Gpu> {
+    match Gpu::with(None, c) {
         Ok(g) => Some(g),
         Err(e) => {
             println!("pas de processeur graphique : {e}");
@@ -407,7 +411,7 @@ fn dump(name: &str, w: usize, h: usize, px: &[u32]) {
 fn run_all(g: &mut Gpu, per: u64) -> Vec<String> {
     let mut pool = Pool::new();
     let mut bad = Vec::new();
-    for (i, (name, k, tol)) in families().into_iter().enumerate() {
+    for (i, (name, k)) in families().into_iter().enumerate() {
         let mut t = Diff { exact: 0, over: 0, n: 0, max: 0 };
         let mut worst = (0.0, 0);
         for j in 0..per {
@@ -431,8 +435,8 @@ fn run_all(g: &mut Gpu, per: u64) -> Vec<String> {
             (t.exact, t.over, t.n, t.max) = (t.exact + d.exact, t.over + d.over, t.n + d.n, t.max.max(d.max));
         }
         let part = t.over as f64 / t.n as f64;
-        println!("{name:30} {:8} pixels, identiques {:7.3} %, au-delà de 4 : {:.4} % (pire scène {} : {:.2} %), permis {:.2} %", t.n, t.exact as f64 * 100.0 / t.n as f64, part * 100.0, worst.1, worst.0 * 100.0, tol * 100.0);
-        if part > tol {
+        println!("{name:30} {:8} pixels, identiques {:7.3} %, au-delà de 4 : {:.4} % (pire scène {} : {:.2} %)", t.n, t.exact as f64 * 100.0 / t.n as f64, part * 100.0, worst.1, worst.0 * 100.0);
+        if part > TOL || worst.0 > TOL_SCENE {
             bad.push(format!("{name} : {:.4} % au-delà de 4", part * 100.0));
         }
     }
@@ -443,11 +447,42 @@ fn count(n: u64) -> u64 {
     std::env::var("DC_GPU_TESTS").ok().and_then(|v| v.parse().ok()).unwrap_or(n)
 }
 
-#[test]
-fn scenes_au_hasard() {
-    let Some(mut g) = gpu() else { return };
+fn check(c: Choices, n: u64) {
+    println!("{c:?}");
+    let Some(mut g) = gpu(c) else { return };
     println!("{}", g.name);
-    let bad = run_all(&mut g, count(60));
+    let bad = run_all(&mut g, count(n));
     println!("{}", g.sync());
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn scenes_au_hasard() {
+    check(Choices::env(), 60);
+}
+/// Sans test de profondeur anticipé : les listes gardent les fragments cachés, écartés à la fin.
+#[test]
+fn scenes_sans_test_anticipe() {
+    check(Choices { without: "early".into(), ..Default::default() }, 15);
+}
+/// Sans stencil : les volumes passent par le chemin long.
+#[test]
+fn scenes_sans_stencil() {
+    check(Choices { without: "stencil early".into(), ..Default::default() }, 15);
+}
+/// Tout par le chemin long.
+#[test]
+fn scenes_chemin_long() {
+    check(Choices { slow: true, ..Default::default() }, 15);
+}
+/// Petit tampon de listes : image coupée en bandes.
+#[test]
+fn scenes_en_bandes() {
+    check(Choices { nodes: Some(70_000), ..Default::default() }, 15);
+}
+/// Direct3D 12 (ni cache de programmes, ni test anticipé).
+#[cfg(windows)]
+#[test]
+fn scenes_dx12() {
+    check(Choices { backend: "dx12".into(), ..Default::default() }, 15);
 }

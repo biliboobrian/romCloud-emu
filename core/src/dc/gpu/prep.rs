@@ -312,7 +312,9 @@ impl Prep {
             let b = l.b.map(|v| v as i32);
             let listed = ((b[2] - b[0] + 1) * (b[3] - b[1] + 1)) as u32 == l.n;
             let full = listed && b[0] <= (x0 >> 5).max(0) && b[1] <= (y0 >> 5).max(0) && b[2] >= (x1 >> 5).min(tw - 1) && b[3] >= (y1 >> 5).min(th - 1);
-            if full {
+            // Fin d'un volume : elle vaut dans toutes les tuiles qui la citent, même où le triangle ne va pas.
+            let end = list == 1 && matches!(s.polys[t.poly as usize].isp >> 29, 1 | 2);
+            if full && !end {
                 out.push((l.tri, None));
             } else if listed {
                 out.push((l.tri, Some(l.b)));
@@ -346,8 +348,30 @@ impl Prep {
             let f = |x: f32| x.to_bits();
             [f(fix(v.x) + shift), f(fix(v.y) + shift), f(v.z), f(v.uv[0][0]), f(v.uv[0][1]), c.col[0], c.off[0], f(v.uv[1][0]), f(v.uv[1][1]), c.col[1], c.off[1], poly.tsp[0], poly.tsp[1], flags, info]
         };
+        let (ax, ay, bx, by) = ((p[1].x - p[0].x) as f64, (p[1].y - p[0].y) as f64, (p[2].x - p[0].x) as f64, (p[2].y - p[0].y) as f64);
+        let det = ax * by - ay * bx;
+        let inv = 1.0 / det;
         for i in 0..3 {
             words[i] = set(p[i], p[2]);
+            // Sommet déplacé par l'arrondi au seizième de pixel : 1/w et coordonnées de texture prises dans le
+            // plan des sommets d'origine, là où il est arrivé (comme le dessinateur logiciel).
+            let (sx, sy) = ((fix(p[i].x) as f64 - p[0].x as f64), (fix(p[i].y) as f64 - p[0].y as f64));
+            let (g1, g2) = ((sx * by - sy * bx) * inv, (ax * sy - ay * sx) * inv);
+            let at = |a: f64, b: f64, c: f64| a + (b - a) * g1 + (c - a) * g2;
+            let z = at(p[0].z as f64, p[1].z as f64, p[2].z as f64);
+            // Triangle trop mince pour que le plan y ait un sens.
+            if !(z > 0.5 * p[i].z as f64 && z < 2.0 * p[i].z as f64) {
+                continue;
+            }
+            words[i][2] = (z as f32).to_bits();
+            for k in 0..1 + poly.two as usize {
+                if poly.tex[k].is_some() {
+                    for j in 0..2 {
+                        let w = at(p[0].uv[k][j] as f64 * p[0].z as f64, p[1].uv[k][j] as f64 * p[1].z as f64, p[2].uv[k][j] as f64 * p[2].z as f64);
+                        words[i][3 + 4 * k + j] = ((w / z) as f32).to_bits();
+                    }
+                }
+            }
         }
         let first = (self.verts.len() / VW) as u32;
         if t.fourth == NONE {
@@ -356,9 +380,7 @@ impl Prep {
         }
         // Quatrième sommet : dans le plan des trois premiers.
         let v = &s.verts[t.fourth as usize];
-        let (ax, ay, bx, by) = ((p[1].x - p[0].x) as f64, (p[1].y - p[0].y) as f64, (p[2].x - p[0].x) as f64, (p[2].y - p[0].y) as f64);
-        let det = ax * by - ay * bx;
-        let (px, py) = ((v.x - p[0].x) as f64, (v.y - p[0].y) as f64);
+        let (px, py) = ((fix(v.x) - p[0].x) as f64, (fix(v.y) - p[0].y) as f64);
         let (g1, g2) = ((px * by - py * bx) / det, (ax * py - ay * px) / det);
         let at = |f: &dyn Fn(&Vertex) -> f64| f(p[0]) + (f(p[1]) - f(p[0])) * g1 + (f(p[2]) - f(p[0])) * g2;
         let z = at(&|v| v.z as f64);
