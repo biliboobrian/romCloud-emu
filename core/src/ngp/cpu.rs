@@ -19,6 +19,7 @@ pub trait Board: Host {
     fn hle(&mut self, st: &mut State, n: u32);
 }
 
+const VOLATILE: u32 = 0x8000_0000;
 const TABLE: usize = 1 << 13;
 
 #[repr(C)]
@@ -94,11 +95,18 @@ impl<B: Board> Core<B> {
     /// Blocs non gardés oubliés (code réécrit, ou mémoire changée sous eux).
     pub fn forget(&mut self) {
         for k in self.volatile.drain(..) {
-            self.jit.remove(k);
+            self.jit.remove(k | VOLATILE);
             self.table[Self::slot(k)].0 = u32::MAX;
         }
         for (p, w) in self.suspended.drain(..) {
             self.write_map[p] = w;
+        }
+    }
+
+    /// Cartouche reprogrammée : les blocs gardés ne valent que là où elle est intacte.
+    pub fn forget_cart(&mut self) {
+        for e in &mut self.table {
+            e.0 = u32::MAX;
         }
     }
 
@@ -110,13 +118,15 @@ impl<B: Board> Core<B> {
             // SAFETY : adresse d'un bloc rangée ci-dessous.
             return unsafe { std::mem::transmute::<usize, BlockFn>(e.1) };
         }
-        if let Some(f) = self.jit.get(key) {
-            self.table[Self::slot(key)] = (key, f as usize);
-            return f;
-        }
         // SAFETY : voir `new`.
         let bus = unsafe { &mut *self.bus };
         let (constant, end) = bus.span(pc);
+        // Un bloc de code qui peut changer a sa propre clé.
+        let known = if constant { self.jit.get(key) } else { None };
+        if let Some(f) = known.or_else(|| self.jit.get(key | VOLATILE)) {
+            self.table[Self::slot(key)] = (key, f as usize);
+            return f;
+        }
         let make = |n: usize| sem::build(&*self.jit.isa, &|a| bus.code8(a), pc, n, bank as usize);
         let mut n = sem::MAX_INSTRUCTIONS;
         let mut built = make(n);
@@ -135,7 +145,8 @@ impl<B: Board> Core<B> {
             }
             self.volatile.push(key);
         }
-        let f = self.jit.compile_with(key, built.func, keep).unwrap_or_else(|e| panic!("TLCS-900 : bloc {pc:06X} non traduit : {e}"));
+        let jit_key = if keep { key } else { key | VOLATILE };
+        let f = self.jit.compile_with(jit_key, built.func, keep).unwrap_or_else(|e| panic!("TLCS-900 : bloc {pc:06X} non traduit : {e}"));
         self.table[Self::slot(key)] = (key, f as usize);
         f
     }
