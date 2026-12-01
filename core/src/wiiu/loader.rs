@@ -11,7 +11,6 @@ const SHT_EXPORTS: u32 = 0x8000_0001;
 const SHT_IMPORTS: u32 = 0x8000_0002;
 const SHT_CRCS: u32 = 0x8000_0003;
 const SHT_FILEINFO: u32 = 0x8000_0004;
-const SHF_WRITE: u32 = 1;
 const SHF_ALLOC: u32 = 2;
 const SHF_EXEC: u32 = 4;
 const SHF_TLS: u32 = 0x400;
@@ -83,10 +82,10 @@ fn cstr(d: &[u8], o: usize) -> String {
 }
 
 pub fn is_rpl(d: &[u8]) -> bool {
-    d.len() > 0x34 && &d[..4] == b"\x7fELF" && be16(d, 7) == 0xCAFE
+    d.len() >= 0x34 && &d[..4] == b"\x7fELF" && be16(d, 7) == 0xCAFE
 }
 pub fn is_elf(d: &[u8]) -> bool {
-    d.len() > 0x34 && &d[..4] == b"\x7fELF" && d[4] == 1 && d[5] == 2 && be16(d, 0x12) == 20
+    d.len() >= 0x34 && &d[..4] == b"\x7fELF" && d[4] == 1 && d[5] == 2 && be16(d, 0x12) == 20
 }
 
 /// Sections décompressées.
@@ -112,9 +111,6 @@ pub fn sections(d: &[u8]) -> Result<Vec<Section>, String> {
             }
         }
         v.push(Section { name: String::new(), ty, flags, addr: f(3), data, size: len, link: f(6), info: f(7), align: f(8).max(1), at: 0 });
-        if i == strx && false {
-            break;
-        }
         let nm = f(0);
         v[i].name = format!("\u{1}{nm}");
     }

@@ -71,6 +71,9 @@ pub fn set_bios_dir(dir: &Path) {
 
 /// Système d'un disque d'après son contenu (extensions partagées par plusieurs consoles : iso, bin…).
 pub fn detect(path: &Path) -> Option<&'static str> {
+    if crate::wiiu::is_wiiu(path) {
+        return Some("wiiu");
+    }
     if crate::saturn::is_saturn(path) {
         return Some("saturn");
     }

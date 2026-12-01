@@ -584,7 +584,7 @@ pub fn format(os: &Os, f: u32, mut a: Args) -> String {
             }
             i += 1;
         }
-        let mut num = |i: &mut usize, a: &mut Args| -> Option<i32> {
+        let num = |i: &mut usize, a: &mut Args| -> Option<i32> {
             if fmt.get(*i) == Some(&b'*') {
                 *i += 1;
                 return Some(a.int(os) as i32);

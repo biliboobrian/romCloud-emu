@@ -494,7 +494,7 @@ impl T<'_, '_> {
                 self.scale(m, 1)
             }
             _ => {
-                let mut f = |t: &mut Self, l: Value, a: f32| {
+                let f = |t: &mut Self, l: Value, a: f32| {
                     let (p, q) = (t.k((a + 1.0).to_bits()), t.k(a.to_bits()));
                     t.sel(l, p, q)
                 };

@@ -44,6 +44,19 @@ pub struct WiiU {
 // SAFETY : la machine possède tout ce que ses pointeurs désignent.
 unsafe impl Send for WiiU {}
 
+/// Programme ou titre Wii U (fichier rpx, wuhb, elf PowerPC hors du noyau GameCube, dossier de titre déchiffré).
+pub fn is_wiiu(path: &Path) -> bool {
+    use std::io::Read;
+    if path.is_dir() {
+        return path.join("code").is_dir() && path.join("meta").is_dir();
+    }
+    let mut h = [0u8; 0x34];
+    if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut h)).is_err() {
+        return false;
+    }
+    h.starts_with(b"WUHB") || loader::is_rpl(&h) || loader::is_elf(&h) && h[0x18] < 0x80
+}
+
 impl WiiU {
     pub fn open(path: &Path, dir: Option<&Path>) -> Result<Box<WiiU>, String> {
         let content = fs::Content::open(path)?;

@@ -953,7 +953,7 @@ impl Gpu {
         let codes: Vec<u32> = o.pos.iter().map(outcode).collect();
         d.verts = o.pos.iter().map(|p| project(*p)).collect();
         d.params = o.params;
-        let mut tri = |d: &mut Draw, a: u32, b: u32, c: u32, cull: (bool, bool, bool)| {
+        let tri = |d: &mut Draw, a: u32, b: u32, c: u32, cull: (bool, bool, bool)| {
             let i = [a, b, c].map(|x| x as usize);
             if i.iter().any(|&x| x >= codes.len()) {
                 return;
@@ -1060,7 +1060,7 @@ impl Gpu {
             }
             2 | 3 | 18 => {
                 let w = ((self.r(0x2_8A08) & 0xFFFF) as f32 / 8.0).max(1.0) / 2.0;
-                let mut seg = |d: &mut Draw, a: u32, b: u32| {
+                let seg = |d: &mut Draw, a: u32, b: u32| {
                     let (a, b) = (a as usize, b as usize);
                     if a >= pos.len() || b >= pos.len() || pos[a][3] <= 0.0 || pos[b][3] <= 0.0 {
                         return;
