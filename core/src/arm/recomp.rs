@@ -1465,6 +1465,7 @@ impl Emitter<'_> {
                 if rd == 15 {
                     // Destination non documentée : PC, après l'écriture.
                     let next = self.next;
+                    self.data_time(a, if byte { 0 } else { 2 }, 1, 1);
                     self.write(a, size, src);
                     let _ = next;
                     let p = self.and(v, !3);

@@ -89,7 +89,7 @@ fn sqrt(v: u32) -> u32 {
 }
 /// Sinus du BIOS : 256 pas, 14 bits de fraction.
 fn sin(a: u32) -> i32 {
-    ((a & 255) as f64 * std::f64::consts::PI / 128.0).sin().mul_add(16384.0, 0.0).round() as i32
+    (((a & 255) as f64 * std::f64::consts::PI / 128.0).sin() * 16384.0) as i32
 }
 
 impl Gba {
@@ -385,9 +385,6 @@ impl Gba {
                         let v = self.rd8(from) as u8;
                         self.put(&mut d, v, vram, &mut hold);
                         left = left.saturating_sub(1);
-                        if left == 0 {
-                            break;
-                        }
                     }
                 }
                 if left == 0 {
@@ -453,7 +450,7 @@ impl Gba {
             let f = self.rd8(s);
             s += 1;
             let (n, rep) = if f & 0x80 != 0 { ((f & 0x7F) + 3, true) } else { ((f & 0x7F) + 1, false) };
-            for _ in 0..n.min(left) {
+            for _ in 0..n {
                 let v = self.rd8(s) as u8;
                 if !rep {
                     s += 1;

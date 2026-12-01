@@ -201,6 +201,11 @@ impl Replay<'_> {
         }
     }
 }
+impl time::Traced for Replay<'_> {
+    fn data(&mut self) -> &mut Vec<(u32, u32)> {
+        &mut self.data
+    }
+}
 impl Bus for Replay<'_> {
     fn read(&mut self, a: u32, size: u32) -> u32 {
         self.data.push((a, size));

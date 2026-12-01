@@ -1,10 +1,14 @@
 //! Cycles de référence (essais et `--verify`) : l'instruction est refaite par l'interpréteur, puis ses accès
 //! au bus sont joués cycle par cycle, tampon de préchargement compris. Le code traduit calcule les mêmes
 //! cycles par une formule (voir `arm::recomp`).
-use super::Replay;
 use crate::arm::decode::{self, Kind, Op2};
 use crate::arm::recomp::Timing;
 use crate::arm::{Arm, Bus, LEAD_JUMP};
+
+/// Bus qui retient les accès aux données (adresse, taille) de l'instruction en cours.
+pub trait Traced: Bus {
+    fn data(&mut self) -> &mut Vec<(u32, u32)>;
+}
 
 pub struct Clock {
     pub cycles: u32,
@@ -137,7 +141,7 @@ fn mul_cycles(v: u32, signed: bool) -> u32 {
     4
 }
 
-pub fn step(cpu: &mut Arm, bus: &mut Replay, c: &mut Clock) {
+pub fn step<B: Traced>(cpu: &mut Arm, bus: &mut B, c: &mut Clock) {
     if c.jump {
         c.jump = false;
         c.cycles += c.tm.n + c.tm.s;
@@ -151,7 +155,7 @@ pub fn step(cpu: &mut Arm, bus: &mut Replay, c: &mut Clock) {
     let thumb = cpu.t != 0;
     let w = bus.fetch(pc, thumb);
     let i = if thumb { decode::thumb(w, false) } else { decode::arm(w, false) };
-    bus.data.clear();
+    bus.data().clear();
     let done = i.cond == 14 || cpu.cond(i.cond);
     let rs = match i.kind {
         Kind::Mul { rs, .. } | Kind::MulLong { rs, .. } => cpu.r[rs as usize],
@@ -167,16 +171,16 @@ pub fn step(cpu: &mut Arm, bus: &mut Replay, c: &mut Clock) {
         Kind::Mul { acc, .. } => c.idle(mul_cycles(rs, true) + acc as u32),
         Kind::MulLong { signed, acc, .. } => c.idle(mul_cycles(rs, signed) + 1 + acc as u32),
         Kind::Mem { load, .. } => {
-            let (a, s) = bus.data[0];
+            let (a, s) = bus.data()[0];
             c.data(a, s == 4, 1, load as u32);
         }
         Kind::Multi { load, .. } => {
-            let a = bus.data[0].0;
-            let n = bus.data.len() as u32;
+            let a = bus.data()[0].0;
+            let n = bus.data().len() as u32;
             c.data(a, true, n, load as u32);
         }
         Kind::Swp { byte, .. } => {
-            let a = bus.data[0].0;
+            let a = bus.data()[0].0;
             c.data(a, !byte, 1, 0);
             c.data(a, !byte, 1, 1);
         }
