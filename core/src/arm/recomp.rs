@@ -81,6 +81,8 @@ pub struct Timing {
     pub rom: bool,
     /// Tampon de préchargement de la cartouche en service.
     pub prefetch: bool,
+    /// Bloc valable à toute adresse (celle donnée à `build_timed` doit être multiple de 4).
+    pub rel: bool,
 }
 impl Timing {
     /// Avance la plus grande du préchargement (tampon de 8 demi-mots).
@@ -357,6 +359,7 @@ struct Emitter<'a> {
     code_map: Value,
     thumb: bool,
     v5: bool,
+    start: u32,
     pc: u32,
     next: u32,
     lit: Literals,
@@ -364,6 +367,8 @@ struct Emitter<'a> {
     /// Le bloc Cranelift courant est déjà terminé.
     ended: bool,
     tm: Option<Timing>,
+    /// Bloc valable à toute adresse : r15 à l'entrée.
+    rel: Option<Value>,
     lead_var: Variable,
     lead: Lead,
     /// Mots de code pas encore comptés (préchargement).
@@ -378,7 +383,10 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32,
 /// Comme `build`, avec les temps d'attente de la région du code.
 #[allow(clippy::too_many_arguments)]
 pub fn build_timed(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start: u32, thumb: bool, v5: bool, lit: Literals, limit: usize, tm: Option<Timing>) -> Built {
-    let scan = scan(code, start, thumb, v5, limit);
+    let mut scan = scan(code, start, thumb, v5, limit);
+    if tm.is_some_and(|t| t.rel) {
+        scan.labels.clear();
+    }
     let call_conv = isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(I64));
@@ -434,6 +442,7 @@ pub fn build_timed(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start
     b.append_block_param(epilogue, I32); // T
     b.append_block_param(epilogue, I32); // cycles
     let labels: Vec<(u32, Block)> = scan.labels.iter().map(|&a| (a, b.create_block())).collect();
+    let rel = tm.filter(|t| t.rel).map(|_| b.ins().load(I32, t, ctx, off::R + 60));
     let mut e = Emitter {
         b,
         ctx,
@@ -456,12 +465,14 @@ pub fn build_timed(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start
         code_map,
         thumb,
         v5,
+        start,
         pc: start,
         next: start,
         lit,
         labels,
         ended: false,
         tm,
+        rel,
         lead_var,
         lead: Lead::Var,
         pend: 0,
@@ -569,7 +580,7 @@ pub fn build_timed(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start
         k = m;
     }
     if !e.ended {
-        let p = e.k(scan.end);
+        let p = e.kp(scan.end);
         let t = e.k(thumb as u32);
         e.exit(p, t, 0);
     }
@@ -617,6 +628,26 @@ impl Emitter<'_> {
     fn k(&mut self, v: u32) -> Value {
         self.b.ins().iconst(I32, v as i64)
     }
+    /// Adresse de code : constante, ou relative à l'entrée du bloc.
+    fn kp(&mut self, v: u32) -> Value {
+        match self.rel {
+            Some(b) => {
+                let d = v.wrapping_sub(self.start) as i32;
+                self.b.ins().iadd_imm_s(b, d as i64)
+            }
+            None => self.k(v),
+        }
+    }
+    /// PC aligné sur un mot, plus `imm` (Thumb).
+    fn kp_word(&mut self, imm: u32) -> Value {
+        if self.rel.is_none() {
+            let v = (self.pipeline() & !3).wrapping_add(imm);
+            return self.k(v);
+        }
+        let p = self.kp(self.pipeline());
+        let p = self.and(p, !3);
+        self.b.ins().iadd_imm_u(p, imm as i64)
+    }
     fn and(&mut self, v: Value, m: u32) -> Value {
         self.b.ins().band_imm_u(v, m as i64)
     }
@@ -633,7 +664,7 @@ impl Emitter<'_> {
     fn reg_pc(&mut self, r: u8, extra: u32) -> Value {
         if r == 15 {
             let v = self.pipeline().wrapping_add(extra);
-            self.k(v)
+            self.kp(v)
         } else {
             self.b.use_var(self.regs[r as usize])
         }
@@ -842,7 +873,7 @@ impl Emitter<'_> {
         self.ended = true;
     }
     fn exit_const(&mut self, pc: u32, extra: u32) {
-        let p = self.k(pc);
+        let p = self.kp(pc);
         let t = self.k(self.thumb as u32);
         self.exit(p, t, extra);
     }
@@ -925,7 +956,7 @@ impl Emitter<'_> {
         let now = self.total(0);
         self.b.ins().store(MemFlagsData::trusted(), now, self.ctx, off::NOW);
         if self.tm.is_some() {
-            let pc = self.k(self.pc);
+            let pc = self.kp(self.pc);
             self.b.ins().store(MemFlagsData::trusted(), pc, self.ctx, off::AT);
         }
         let p = self.b.ins().load(I64, MemFlagsData::trusted().with_readonly(), self.ctx, off::HELPERS + 8 * h as i32);
@@ -1278,7 +1309,7 @@ impl Emitter<'_> {
         let t = MemFlagsData::trusted();
         self.b.ins().store(t, v, self.ctx, off::TMP);
         self.b.ins().store(t, m, self.ctx, off::TMP + 4);
-        let p = self.k(self.next);
+        let p = self.kp(self.next);
         self.exit_pending(P_MSR, p, 0);
     }
     fn half(&mut self, v: Value, top: bool) -> Value {
@@ -1336,7 +1367,7 @@ impl Emitter<'_> {
             Kind::Nop => {}
             Kind::Alu { op, s, rd, rn, op2 } => self.alu(op, s, rd, rn, op2),
             Kind::AddPc { rd, imm } => {
-                let v = self.k((self.pipeline() & !3).wrapping_add(imm));
+                let v = self.kp_word(imm);
                 self.set(rd, v);
             }
             Kind::Mul { acc, s, rd, rn, rs, rm } => {
@@ -1471,7 +1502,7 @@ impl Emitter<'_> {
             Kind::B { off, link } => {
                 let target = self.pipeline().wrapping_add(off as u32);
                 if link {
-                    let l = self.k(self.next);
+                    let l = self.kp(self.next);
                     self.set(14, l);
                     self.exit_const(target, TAKEN);
                 } else {
@@ -1479,28 +1510,28 @@ impl Emitter<'_> {
                 }
             }
             Kind::BlxImm { off } => {
-                let l = self.k(self.next);
+                let l = self.kp(self.next);
                 self.set(14, l);
-                let p = self.k(self.pipeline().wrapping_add(off as u32));
+                let p = self.kp(self.pipeline().wrapping_add(off as u32));
                 let t = self.k(1);
                 self.exit(p, t, TAKEN);
             }
             Kind::Bx { rm, link } => {
                 let v = self.reg(rm);
                 if link {
-                    let l = self.k(self.next | self.thumb as u32);
+                    let l = self.kp(self.next | self.thumb as u32);
                     self.set(14, l);
                 }
                 self.exit_bx(v);
             }
             Kind::BlHi { off } => {
-                let v = self.k(self.pipeline().wrapping_add(off as u32));
+                let v = self.kp(self.pipeline().wrapping_add(off as u32));
                 self.set(14, v);
             }
             Kind::BlLo { off, blx } => {
                 let l = self.reg(14);
                 let v = self.b.ins().iadd_imm_u(l, off as i64);
-                let l = self.k(self.next | 1);
+                let l = self.kp(self.next | 1);
                 self.set(14, l);
                 let p = self.and(v, if blx { !3 } else { !1 });
                 let t = self.k(!blx as u32);
@@ -1512,7 +1543,7 @@ impl Emitter<'_> {
                     Kind::Undef => P_UNDEF,
                     _ => P_PABT,
                 };
-                let p = self.k(self.next);
+                let p = self.kp(self.next);
                 self.exit_pending(code, p, TAKEN);
             }
             Kind::Mrc { rd, reg } => {
@@ -1583,7 +1614,7 @@ impl Emitter<'_> {
                 return;
             }
         }
-        let base = if self.thumb && rn == 15 { self.k(self.pipeline() & !3) } else { self.reg(rn) };
+        let base = if self.thumb && rn == 15 { self.kp_word(0) } else { self.reg(rn) };
         let moved = match off {
             Op2::Imm(0, _) => base,
             Op2::Imm(o, _) => self.b.ins().iadd_imm_s(base, if up { o as i64 } else { -(o as i64) }),
@@ -1765,7 +1796,7 @@ impl Emitter<'_> {
             }
             vals.push(if r == 15 {
                 let p = self.pipeline().wrapping_add(if self.thumb { 2 } else { 4 });
-                self.k(p)
+                self.kp(p)
             } else if r == rn && !self.v5 && wb && list & ((1 << r) - 1) != 0 {
                 end
             } else if user {
@@ -1896,8 +1927,8 @@ impl Emitter<'_> {
             let v = self.k(LEAD_JUMP);
             self.b.def_var(self.lead_var, v);
             // BIOS : dernière instruction exécutée (valeur relue ensuite sur le bus).
-            if self.pc < 0x4000 {
-                let pc = self.k(self.pc);
+            if self.pc < 0x4000 || self.rel.is_some() {
+                let pc = self.kp(self.pc);
                 self.b.ins().store(MemFlagsData::trusted(), pc, self.ctx, off::AT);
             }
         } else {

@@ -121,6 +121,8 @@ pub struct Sys {
     eeprom_mask: u32,
     log: Option<Vec<u8>>,
     log_on: bool,
+    /// Temps passé à dessiner (GBA_PROFILE).
+    pub prof: u64,
 }
 
 impl Sys {
@@ -186,6 +188,7 @@ impl Sys {
             eeprom_mask,
             log: std::env::var("GBA_LOG").is_ok().then(|| vec![0; 256]),
             log_on: false,
+            prof: 0,
         };
         s.ppu.start_line(0);
         s.map();
@@ -1120,7 +1123,7 @@ impl Sys {
                 let mode = v >> 12 & 3;
                 if rcnt & 0x8000 == 0 && mode < 2 && v & 0x81 == 0x81 && self.sio_at == NEVER {
                     let bits = if mode == 0 { 8 } else { 32 };
-                    self.sio_at = self.t + 9 + bits * if v & 2 != 0 { 8 } else { 64 };
+                    self.sio_at = self.t + 6 + bits * if v & 2 != 0 { 8 } else { 64 };
                 }
                 if v & 0x80 == 0 {
                     self.sio_at = NEVER;
@@ -1156,6 +1159,34 @@ impl Sys {
     pub fn update(&mut self) {
         self.next = self.other_next().min(self.dma_next());
     }
+    /// Prochain événement qui peut agir sur le processeur : interruption permise, DMA autre que celui du son.
+    pub fn hard(&self) -> u64 {
+        let mut h = self.sio_at;
+        for (n, t) in self.timers.iter().enumerate() {
+            if t.at < h && (t.ctl & 0x40 != 0 || n < 3 && self.timers[n + 1].ctl & 4 != 0) {
+                h = t.at;
+            }
+        }
+        for (n, d) in self.dma.iter().enumerate() {
+            if d.at < h && !((n == 1 || n == 2) && d.ctl & 0x7000 == 0x3000) {
+                h = d.at;
+            }
+        }
+        let p = self.ppu_next();
+        if p < h {
+            let when = |w: u16| self.dma.iter().any(|d| d.ctl & 0xB000 == 0x8000 | w << 12);
+            let acts = if !self.in_hblank {
+                self.dispstat & 0x10 != 0 || when(2) || self.dma[3].ctl & 0xB000 == 0xB000
+            } else {
+                let v = (self.vcount + 1) % LINES;
+                self.dispstat & 0x20 != 0 && self.dispstat >> 8 == v || v == H as u16 && (self.dispstat & 8 != 0 || when(1))
+            };
+            if acts {
+                return p;
+            }
+        }
+        h
+    }
     /// Plus ancien événement échu, hors DMA.
     fn other_event(&mut self) {
         let e = self.other_next();
@@ -1190,11 +1221,15 @@ impl Sys {
         if !self.in_hblank {
             self.in_hblank = true;
             let v = self.vcount;
+            let start = std::env::var("GBA_PROFILE").is_ok().then(std::time::Instant::now);
             if v < H as u16 {
                 self.ppu.end_line(vram);
             }
             if v < H as u16 - 1 || v == LINES - 1 {
                 self.ppu.objects(if v == LINES - 1 { 0 } else { v as usize + 1 }, vram);
+            }
+            if let Some(s) = start {
+                self.prof += s.elapsed().as_nanos() as u64;
             }
             if self.dispstat & 0x10 != 0 {
                 self.raise(IRQ_HBLANK);

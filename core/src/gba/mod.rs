@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 
-use crate::arm::recomp::{self, Timing, MAX_INSTRUCTIONS};
-use crate::arm::{Arm, Bus, LEAD_JUMP, PENDING_BIT, P_SWI, SLOW, SVC, SYS};
+use crate::arm::recomp::{self, Timing};
+use crate::arm::{Arm, Bus, LEAD_JUMP, PENDING_BIT, P_RESTORE, P_SWI, SLOW, SVC, SYS};
 use crate::jit::{self, BlockFn, Jit, KeyHasher};
 use crate::system::{Machine, SystemInfo};
 
@@ -34,6 +34,8 @@ const FRAME: f64 = 280_896.0;
 const TABLE: usize = 1 << 14;
 /// Régions de l'arène (1 Ko) pour retrouver les blocs d'une adresse.
 const REGION: u32 = 10;
+/// Instructions par bloc : au-delà, la traduction coûte plus que les entrées de blocs.
+const LIMIT: usize = 12;
 /// Clé : bloc d'une seule instruction.
 const SINGLE: u64 = 1 << 63;
 
@@ -76,13 +78,19 @@ pub struct Gba {
     sys: Sys,
     jit: Jit,
     slots: Vec<Slot>,
-    singles: Vec<Slot>,
+    singles: Vec<(u64, Option<BlockFn>)>,
+    single_map: HashMap<u64, BlockFn, BuildHasherDefault<KeyHasher>>,
     gen: u32,
     blocks: Vec<Block>,
     index: HashMap<u64, u32, BuildHasherDefault<KeyHasher>>,
     regions: Vec<Vec<u32>>,
     saved: HashMap<u64, Vec<Saved>>,
     unsaved: usize,
+    /// Le processeur reprend au milieu d'un bloc ; passages à ces endroits.
+    middle: bool,
+    seen: HashMap<u32, u32, BuildHasherDefault<KeyHasher>>,
+    /// Temps de traduction (GBA_PROFILE).
+    prof: Option<[u64; 3]>,
     /// Instant du début du bloc en cours.
     t0: u64,
     hle: bool,
@@ -247,7 +255,7 @@ impl Gba {
         }
         let title = String::from_utf8_lossy(rom.get(0xA0..0xAC).unwrap_or(&[])).trim_end_matches('\0').to_string();
         let rom_hash = jit::hash_fast(&rom[..rom.len().min(1 << 20)]) ^ rom.len() as u64;
-        let jit = Jit::with_opt(dir.filter(|_| cfg!(unix)), rom_hash, "none")?;
+        let jit = Jit::with_opt(dir.filter(|_| cfg!(unix)), rom_hash, "fast")?;
         let (kind, rtc) = save::detect(&rom);
         let sys = Sys::new(&rom, save::Save::new(kind), rtc);
         let arena_len = sys.bytes().len();
@@ -256,13 +264,17 @@ impl Gba {
             sys,
             jit,
             slots: vec![EMPTY; TABLE],
-            singles: vec![EMPTY; TABLE],
+            singles: vec![(0, None); TABLE],
+            single_map: HashMap::default(),
             gen: 1,
             blocks: Vec::new(),
             index: HashMap::default(),
             regions: vec![Vec::new(); (arena_len >> REGION) + 2],
             saved: HashMap::new(),
             unsaved: 0,
+            middle: false,
+            seen: HashMap::default(),
+            prof: std::env::var("GBA_PROFILE").is_ok().then_some([0; 3]),
             t0: 0,
             hle: bios.is_none(),
             dir: dir.map(Path::to_path_buf),
@@ -349,7 +361,7 @@ impl Gba {
     }
     fn invalidate(&mut self, off: u32, size: u32) {
         let mut dead = Vec::new();
-        for r in off.saturating_sub(4 * MAX_INSTRUCTIONS as u32) >> REGION..=off >> REGION {
+        for r in off.saturating_sub(4 * LIMIT as u32) >> REGION..=off >> REGION {
             for &b in &self.regions[r as usize] {
                 let x = &mut self.blocks[b as usize];
                 if x.alive && x.off < off + size && off < x.off + x.len {
@@ -408,41 +420,114 @@ impl Gba {
         let w = self.sys.wait[region as usize];
         let rom = (8..16).contains(&region);
         let (n, s) = if pct & 1 != 0 { (w[0], w[1]) } else { (w[2], w[3]) };
-        Timing { n: n as u32, s: s as u32, word: w[2] as u32, rom, prefetch: rom && self.sys.prefetch() }
+        Timing { n: n as u32, s: s as u32, word: w[2] as u32, rom, prefetch: rom && self.sys.prefetch(), rel: false }
     }
-    fn key(pct: u32, t: &Timing, single: bool) -> u64 {
-        pct as u64 | (t.n as u64) << 32 | (t.s as u64) << 38 | (t.prefetch as u64) << 44 | if single { SINGLE } else { 0 }
+    fn key(pct: u32, t: &Timing) -> u64 {
+        pct as u64 | (t.n as u64) << 32 | (t.s as u64) << 38 | (t.prefetch as u64) << 44
     }
 
     #[inline]
-    fn find(&mut self, single: bool) -> Option<Slot> {
+    fn find(&mut self) -> Option<Slot> {
         let pct = self.cpu.r[15] | self.cpu.t;
-        let s = if single { &self.singles } else { &self.slots }[(pct >> 1) as usize & (TABLE - 1)];
+        let s = self.slots[(pct >> 1) as usize & (TABLE - 1)];
         if s.pct == pct && s.gen == self.gen {
             return Some(s);
         }
-        self.find_slow(pct, single)
+        self.find_slow(pct)
+    }
+    /// Bloc d'une instruction, valable à toute adresse.
+    fn find_single(&mut self) -> Option<BlockFn> {
+        let (pc, thumb) = (self.cpu.r[15], self.cpu.t != 0);
+        let e = self.sys.maps[3][(pc >> 14) as usize];
+        if e == SLOW {
+            return None;
+        }
+        let word = self.sys.rd((e + (pc & 0x3FFF)) as usize, if thumb { 2 } else { 4 });
+        Some(self.single(word, pc | thumb as u32))
+    }
+    fn single(&mut self, word: u32, pct: u32) -> BlockFn {
+        let mut t = self.timing(pct);
+        t.rel = true;
+        let thumb = pct & 1 != 0;
+        let key = Self::key(word, &t) | (t.rom as u64) << 45 | (thumb as u64) << 46 | (t.word as u64) << 47 | SINGLE;
+        let i = (key ^ key >> 13 ^ key >> 34) as usize & (TABLE - 1);
+        if let (k, Some(f)) = self.singles[i] {
+            if k == key {
+                return f;
+            }
+        }
+        let f = match self.single_map.get(&key) {
+            Some(&f) => f,
+            None => {
+                let start = self.prof.map(|_| std::time::Instant::now());
+                let old = self.saved.get(&key).and_then(|l| l.first()).and_then(|s| self.jit.place(&s.code).ok());
+                let f = match old {
+                    Some(f) => {
+                        self.jit.loaded += 1;
+                        f
+                    }
+                    None => {
+                        let b = recomp::build_timed(&*self.jit.isa, &|_| Some(word), 0x4000_0000, thumb, false, None, 1, Some(t));
+                        let (f, code) = self.jit.compile_code(0, b.func).unwrap_or_else(|e| panic!("instruction {word:08X} non traduite : {e}"));
+                        self.saved.entry(key).or_default().push(Saved { len: 0, est: 0, hash: 0, code, f: Some(f) });
+                        self.unsaved += 1;
+                        f
+                    }
+                };
+                if let (Some(p), Some(s)) = (&mut self.prof, start) {
+                    p[0] += s.elapsed().as_nanos() as u64;
+                    p[1] += 1;
+                }
+                f
+            }
+        };
+        self.single_map.insert(key, f);
+        self.singles[i] = (key, Some(f));
+        f
+    }
+    /// Comme `find` pour un bloc entier, sans le traduire avant le seizième passage.
+    fn find_warm(&mut self) -> Option<Slot> {
+        let pct = self.cpu.r[15] | self.cpu.t;
+        let s = self.slots[(pct >> 1) as usize & (TABLE - 1)];
+        if s.pct == pct && s.gen == self.gen {
+            return Some(s);
+        }
+        let key = Self::key(pct, &self.timing(pct));
+        if !self.index.contains_key(&key) && !self.saved.contains_key(&key) {
+            let n = self.seen.entry(pct).or_insert(0);
+            *n += 1;
+            if *n < 16 {
+                return None;
+            }
+        }
+        self.find_slow(pct)
     }
     #[cold]
-    fn find_slow(&mut self, pct: u32, single: bool) -> Option<Slot> {
+    fn find_slow(&mut self, pct: u32) -> Option<Slot> {
         let pc = pct & !1;
         let e = self.sys.maps[3][(pc >> 14) as usize];
         if e == SLOW {
             return None;
         }
         let t = self.timing(pct);
-        let key = Self::key(pct, &t, single);
+        let key = Self::key(pct, &t);
         let b = match self.index.get(&key) {
             Some(&b) => b,
-            None => self.translate(pct, e + (pc & 0x3FFF), e, key, &t, single),
+            None => {
+                let start = self.prof.map(|_| std::time::Instant::now());
+                let b = self.translate(pct, e + (pc & 0x3FFF), e, key, &t);
+                if let (Some(p), Some(s)) = (&mut self.prof, start) {
+                    p[0] += s.elapsed().as_nanos() as u64;
+                }
+                b
+            }
         };
         let b = &self.blocks[b as usize];
         let s = Slot { pct, gen: self.gen, est: b.est, f: Some(b.f) };
-        let table = if single { &mut self.singles } else { &mut self.slots };
-        table[(pct >> 1) as usize & (TABLE - 1)] = s;
+        self.slots[(pct >> 1) as usize & (TABLE - 1)] = s;
         Some(s)
     }
-    fn translate(&mut self, pct: u32, off: u32, page: u32, key: u64, tm: &Timing, single: bool) -> u32 {
+    fn translate(&mut self, pct: u32, off: u32, page: u32, key: u64, tm: &Timing) -> u32 {
         let pc = pct & !1;
         let thumb = pct & 1 != 0;
         // Code déjà traduit dont le contenu est le même.
@@ -471,7 +556,7 @@ impl Gba {
                 let code = |a: u32| (a >> 14 == pc >> 14).then(|| m.rd((page + (a & 0x3FFF)) as usize, size));
                 // Littéraux en direct (hors BIOS : protégé).
                 let lit = (!self.verify && m.maps[0][(pc >> 14) as usize] == page).then_some((pc & !0x3FFF, page));
-                let mut limit = if single { 1 } else { MAX_INSTRUCTIONS };
+                let mut limit = LIMIT;
                 let (f, bytes, len, est) = loop {
                     let b = recomp::build_timed(&*self.jit.isa, &code, pc, thumb, false, lit, limit, Some(*tm));
                     let len = b.end.wrapping_sub(pc);
@@ -617,25 +702,36 @@ impl Gba {
             self.cpu.wait = self.sys.wait;
             self.gen += 1;
         }
-        let mut limit = self.sys.next;
+        // Un bloc entier peut dépasser un événement sans effet sur le processeur (registres et images restent
+        // exacts : voir `due`) ; les autres l'arrêtent au bon cycle.
+        let mut limit = self.sys.hard();
         if !masked {
             limit = limit.min(self.sys.irq_at);
         }
         let left = limit.saturating_sub(self.sys.t);
-        let Some(mut s) = self.find(false) else {
-            self.lost();
-            return;
+        // Milieu de bloc (après une interruption ou un bloc d'une instruction) : pas de nouveau bloc entier
+        // tant que l'endroit n'est pas fréquent.
+        let mut s = match if self.middle { self.find_warm() } else { self.find() } {
+            Some(s) => s,
+            None if self.middle && self.sys.maps[3][(self.cpu.r[15] >> 14) as usize] != SLOW => Slot { est: u32::MAX, ..EMPTY },
+            None => {
+                self.lost();
+                return;
+            }
         };
         let mut slow = false;
-        if s.est as u64 > left {
-            let Some(one) = self.find(true) else { return };
-            s = one;
+        if s.f.is_none() || s.est as u64 > left {
+            let Some(one) = self.find_single() else {
+                self.lost();
+                return;
+            };
+            s.f = Some(one);
             self.cpu.budget = 0;
             self.singles_run += 1;
             // DMA prêt à partir : il passe avant les accès de cette instruction, tous par les routines.
             slow = !self.verify && self.sys.dma_next() <= self.sys.next;
         } else {
-            self.cpu.budget = (left - s.est as u64).min(1 << 20) as u32 + 1;
+            self.cpu.budget = (left - s.est as u64).min(self.sys.next - self.sys.t).min(1 << 20) as u32 + 1;
         }
         if self.trace {
             let a = &self.cpu;
@@ -661,7 +757,9 @@ impl Gba {
         if start < 0x4000 && self.cpu.r[15] >= 0x4000 {
             self.sys.bios_latch = self.sys.rd((self.cpu.at + 8 & 0x3FFC) as usize, 4);
         }
+        self.middle = self.cpu.budget == 0 && self.cpu.lead != LEAD_JUMP;
         if r & PENDING_BIT != 0 {
+            self.middle |= self.cpu.pending == P_RESTORE;
             if self.cpu.pending == P_SWI && self.hle {
                 self.cpu.pending = 0;
                 self.swi();
@@ -806,7 +904,7 @@ impl Machine for Gba {
             s.ppu.dispcnt,
             s.waitcnt,
             if s.irq_at != NEVER { " (interruption en attente)" } else { "" },
-        )
+        ) + &self.prof.map_or(String::new(), |p| format!(" ; traduction {} ms, dont {} blocs d'une instruction ; images {} ms", p[0] / 1_000_000, p[1], s.prof / 1_000_000))
     }
     fn set_verify(&mut self, on: bool) {
         self.verify = on;
