@@ -227,6 +227,10 @@ impl Rtc {
     pub fn new(present: bool) -> Rtc {
         // GBA_CLOCK : secondes depuis 1970, pour des essais reproductibles.
         let unix = std::env::var("GBA_CLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        Self::at(present, unix)
+    }
+    /// Horloge partant de `unix` (secondes depuis 1970).
+    pub fn at(present: bool, unix: u64) -> Rtc {
         Rtc { present, data: 0, dir: 0, readable: false, base: unix.saturating_sub(946_684_800), elapsed: 0, status: 0x40, bits: 0, nbits: 0, cmd: None, out: Vec::new(), pos: 0, sio: 0 }
     }
     fn now(&self) -> [u8; 7] {

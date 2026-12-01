@@ -130,6 +130,7 @@ extern "C" fn h_read(c: *mut Arm, a: u32, size: u32, _: u32) -> u32 {
     g.sys.t -= 1;
     g.due();
     let v = g.sys.read(a, size);
+    g.sys.dma_first = false;
     if g.verify {
         g.log.push(Access::Read(a & !(size - 1), size, v));
     }
@@ -141,6 +142,7 @@ extern "C" fn h_write(c: *mut Arm, a: u32, size: u32, v: u32) -> u32 {
         g.log.push(Access::Write(a & !(size - 1), size, v));
     }
     g.due();
+    g.sys.dma_first = false;
     g.sys.write(a, size, v);
     std::mem::take(&mut g.sys.stop) as u32
 }
@@ -415,7 +417,8 @@ impl Gba {
         if x.off >= sys::ROM {
             return;
         }
-        for h in x.off / 2..(x.off + x.len).div_ceil(2) {
+        // Deux mots de plus : ceux que le processeur lit d'avance (`keep_pipe`).
+        for h in x.off / 2..(x.off + x.len).div_ceil(2) + 4 {
             self.sys.code_map[h as usize >> 3] |= 1 << (h & 7);
         }
     }
@@ -668,7 +671,9 @@ impl Gba {
         if self.sys.next < self.sys.t {
             let t = self.sys.t;
             self.sys.t = t - 1;
+            let before = self.sys.stolen;
             self.sys.events();
+            self.sys.dma_first = self.sys.stolen != before;
             self.t0 += self.sys.t - (t - 1);
             self.sys.t += 1;
         }
@@ -725,8 +730,18 @@ impl Gba {
             }
         };
         let mut slow = false;
+        // Code réécrit trop tard : les deux instructions déjà lues passent telles quelles.
+        let mut old = None;
+        if self.sys.pipe_left > 0 {
+            let pc = self.cpu.r[15];
+            old = self.sys.pipe.iter().find(|p| p.0 == pc).map(|p| p.1);
+            s.f = None;
+        }
         if s.f.is_none() || s.est as u64 > left {
-            let Some(one) = self.find_single() else {
+            let Some(one) = (match old {
+                Some(word) => Some(self.single(word, self.cpu.r[15] | self.cpu.t)),
+                None => self.find_single(),
+            }) else {
                 self.lost();
                 return;
             };
@@ -761,6 +776,13 @@ impl Gba {
         self.sys.t = self.t0 + (r & !PENDING_BIT) as u64;
         if start < 0x4000 && self.cpu.r[15] >= 0x4000 {
             self.sys.bios_latch = self.sys.rd((self.cpu.at + 8 & 0x3FFC) as usize, 4);
+        }
+        if self.sys.pipe_left > 0 {
+            self.sys.pipe_left -= 1;
+            if self.sys.pipe_left == 0 || self.cpu.lead == LEAD_JUMP {
+                self.sys.pipe_left = 0;
+                self.sys.pipe.clear();
+            }
         }
         self.middle = self.cpu.budget == 0 && self.cpu.lead != LEAD_JUMP;
         if r & PENDING_BIT != 0 {

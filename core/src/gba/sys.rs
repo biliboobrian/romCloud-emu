@@ -102,6 +102,8 @@ pub struct Sys {
     dma_start: u64,
     /// Dernière valeur passée sur le bus.
     bus: u32,
+    /// Un DMA est passé entre la lecture du code et l'accès en cours.
+    pub dma_first: bool,
     pub stolen: u64,
     sio_at: u64,
     pub next: u64,
@@ -112,6 +114,9 @@ pub struct Sys {
     postflg: u8,
     /// Le bloc doit sortir après cette écriture.
     pub stop: bool,
+    /// Mots de code lus avant d'être réécrits (adresse, mot), et instructions où ils valent encore.
+    pub pipe: Vec<(u32, u32)>,
+    pub pipe_left: u32,
     pub dirty_code: Vec<(u32, u32)>,
     pub frame_done: bool,
     // Bus ouvert : instruction en cours, état Thumb, dernière lecture de code du BIOS.
@@ -171,6 +176,7 @@ impl Sys {
             dma_lead: 0,
             dma_start: 0,
             bus: 0,
+            dma_first: false,
             stolen: 0,
             sio_at: NEVER,
             next: 0,
@@ -180,6 +186,8 @@ impl Sys {
             memctl: 0x0D00_0020,
             postflg: 0,
             stop: false,
+            pipe: Vec::new(),
+            pipe_left: 0,
             dirty_code: Vec::new(),
             frame_done: false,
             at: 0,
@@ -270,6 +278,9 @@ impl Sys {
     }
     #[inline]
     fn wr(&mut self, o: usize, size: u32, v: u32) {
+        if self.code_map[o >> 4] | self.code_map[(o + size as usize - 1) >> 4] != 0 && !self.in_dma {
+            self.keep_pipe(o as u32, size);
+        }
         // SAFETY : voir `rd`.
         unsafe {
             let p = self.base.add(o);
@@ -283,6 +294,24 @@ impl Sys {
             if self.code_map[g] != 0 {
                 self.dirty_code.push((o as u32, size));
                 self.stop = true;
+            }
+        }
+    }
+
+    /// Code réécrit juste devant l'instruction en cours : le processeur a déjà lu les deux suivantes.
+    #[cold]
+    fn keep_pipe(&mut self, o: u32, size: u32) {
+        let w = if self.thumb { 2 } else { 4 };
+        let e = self.maps[3][(self.at >> 14) as usize];
+        if e == SLOW {
+            return;
+        }
+        for k in 1..3 {
+            let a = e + (self.at & 0x3FFF) + k * w;
+            let pc = self.at.wrapping_add(k * w);
+            if o < a + w && a < o + size && !self.pipe.iter().any(|p| p.0 == pc) {
+                self.pipe.push((pc, self.rd(a as usize, w)));
+                self.pipe_left = 3;
             }
         }
     }
@@ -320,7 +349,7 @@ impl Sys {
 
     /// Valeur laissée sur le bus par la dernière lecture de code.
     fn open_bus(&self) -> u32 {
-        if self.in_dma {
+        if self.in_dma || self.dma_first {
             return self.bus;
         }
         let pc = self.at;

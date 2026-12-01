@@ -415,3 +415,102 @@ fn bios_remplace() {
     println!("(appel, essais, différences) : {totals:02X?}");
     assert!(totals.iter().all(|t| t.2 == 0));
 }
+
+// --- Son, sauvegardes, horloge ---
+
+/// Fréquence d'une voie : fronts montants comptés sur une seconde.
+fn edges(setup: &[(usize, u8)]) -> usize {
+    let mut a = apu::Apu::new();
+    for &(r, v) in [(0x84, 0x80), (0x80, 0x77), (0x81, 0xFF), (0x82, 2), (0x83, 0)].iter().chain(setup) {
+        a.write(r, v);
+    }
+    a.sync(1 << 24);
+    assert_eq!(a.out.len(), 2 * apu::RATE as usize);
+    let l: Vec<i16> = a.out.iter().step_by(2).copied().collect();
+    let mut up = false;
+    let mut n = 0;
+    for &s in &l {
+        if s > 100 && !up {
+            n += 1;
+            up = true;
+        } else if s < -100 {
+            up = false;
+        }
+    }
+    n
+}
+#[test]
+fn frequences_du_son() {
+    // 131072 / (2048 - f) Hz.
+    for (f, hz) in [(1024u32, 128), (1792, 512), (0, 64)] {
+        for (b, l) in [(0x62, 0x64), (0x68, 0x6C)] {
+            let n = edges(&[(b, 0x80), (b + 1, 0xF0), (l, f as u8), (l + 1, 0x80 | (f >> 8) as u8)]);
+            assert!(n.abs_diff(hz) <= 1, "carré {f} : {n} Hz au lieu de {hz}");
+        }
+    }
+    // Onde : 2097152 / (2048 - f) échantillons par seconde, 32 par période.
+    let mut w = vec![(0x70, 0x40)];
+    w.extend((0..8).map(|i| (0x90 + i, 0xFF)));
+    w.extend((8..16).map(|i| (0x90 + i, 0x00)));
+    w.extend([(0x70, 0x80), (0x73, 0x20), (0x74, 0), (0x75, 0x84)]);
+    let n = edges(&w);
+    assert!(n.abs_diff(64) <= 1, "onde : {n} Hz");
+    // Longueur : 64 pas de 1/256 s, coupée à 1/4 s.
+    let n = edges(&[(0x62, 0x80), (0x63, 0xF0), (0x64, 0), (0x65, 0xC4)]);
+    assert!(n.abs_diff(32) <= 1, "longueur : {n}");
+}
+
+#[test]
+fn eeprom_deux_tailles() {
+    for (abits, size, count) in [(6usize, 512, 9), (14, 8192, 17)] {
+        let mut s = save::Save::new(save::Kind::Eeprom);
+        s.eeprom_size(count);
+        assert_eq!(s.data.len(), size);
+        let mut t = 1_000_000;
+        let send = |s: &mut save::Save, v: u64, n: usize, t: u64| (0..n).rev().for_each(|k| s.eeprom_write((v >> k) as u32 & 1, t));
+        for a in [0u64, 1, size as u64 / 8 - 1] {
+            let d = 0x0123_4567_89AB_CDEFu64.rotate_left(a as u32 & 63);
+            send(&mut s, 2, 2, t);
+            send(&mut s, a, abits, t);
+            send(&mut s, d, 64, t);
+            send(&mut s, 0, 1, t);
+            assert_eq!(s.eeprom_read(t + 10), 0);
+            t += 200_000;
+            assert_eq!(s.eeprom_read(t), 1);
+            send(&mut s, 3, 2, t);
+            send(&mut s, a, abits, t);
+            send(&mut s, 0, 1, t);
+            (0..4).for_each(|_| assert_eq!(s.eeprom_read(t), 0));
+            let got = (0..64).fold(0u64, |v, _| v << 1 | s.eeprom_read(t) as u64);
+            assert_eq!(got, d, "adresse {a}");
+        }
+    }
+}
+
+#[test]
+fn horloge() {
+    let mut r = save::Rtc::at(true, 1_700_000_000);
+    r.write(0xC8, 1);
+    r.write(0xC6, 7);
+    r.write(0xC4, 1);
+    r.write(0xC4, 5);
+    // Commande 0x65 (date et heure, lecture), bit de poids fort d'abord.
+    for k in (0..8).rev() {
+        let b = (0x65u16 >> k & 1) << 1;
+        r.write(0xC4, 4 | b);
+        r.write(0xC4, 5 | b);
+    }
+    r.write(0xC6, 5);
+    let mut out = Vec::new();
+    for _ in 0..7 {
+        let mut v = 0;
+        for k in 0..8 {
+            r.write(0xC4, 4);
+            r.write(0xC4, 5);
+            v |= (r.read(0xC4) >> 1 & 1) << k;
+        }
+        out.push(v as u8);
+    }
+    // 14 novembre 2023, mardi, 22:13:20 (bit 7 : après-midi).
+    assert_eq!(out, [0x23, 0x11, 0x14, 2, 0xA2, 0x13, 0x20]);
+}
