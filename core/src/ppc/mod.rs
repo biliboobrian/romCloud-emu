@@ -155,7 +155,9 @@ pub fn diff(a: &Regs, b: &Regs, fi: bool) -> Option<String> {
     }
     let m = if fi { !0 } else { !LAZY };
     // FX suit les drapeaux non tenus hors du mode exact.
-    let fp = |r: &Regs| r.fpscr & m & if fi { !0 } else { !fpu::FX };
+    // FEX aussi, si XE ou UE viennent d'être permis après un calcul du mode normal.
+    let lazy = fpu::FX | if b.fpscr & (fpu::XE | fpu::UE) != 0 { fpu::FEX } else { 0 };
+    let fp = |r: &Regs| r.fpscr & m & if fi { !0 } else { !lazy };
     for (n, x, y) in [("pc", a.pc, b.pc), ("lr", a.lr, b.lr), ("ctr", a.ctr, b.ctr), ("ca", a.ca, b.ca), ("ov", a.ov, b.ov), ("so", a.so, b.so), ("xer", a.xer, b.xer), ("fpscr", fp(&a), fp(&b)), ("msr", a.msr, b.msr), ("reserve", a.reserve, b.reserve)] {
         if x != y {
             return Some(format!("{n} {x:08x} au lieu de {y:08x}"));
