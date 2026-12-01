@@ -31,6 +31,18 @@ pub struct System {
     pub disc: bool,
 }
 
+impl System {
+    /// Image en 3D dessinée par le processeur graphique (résolution interne réglable).
+    pub fn three_d(&self) -> bool {
+        matches!(self.id, "n64" | "dc")
+    }
+
+    /// Retouches des textures (images 2D, relief) : propres à la Nintendo 64.
+    pub fn texture_options(&self) -> bool {
+        self.id == "n64"
+    }
+}
+
 const fn b(id: &'static str, label: &'static str, bit: u32) -> Button {
     Button { id, label, bit }
 }

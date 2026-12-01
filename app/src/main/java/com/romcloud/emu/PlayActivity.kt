@@ -64,8 +64,8 @@ class PlayActivity : Activity() {
             return
         }
         if (threeD()) Native.setInternalScale(handle, scalePref())
-        if (threeD()) Native.setTextureRelief(handle, reliefPref())
-        if (threeD()) Native.setSmooth2d(handle, smooth2dPref())
+        if (textureOptions()) Native.setTextureRelief(handle, reliefPref())
+        if (textureOptions()) Native.setSmooth2d(handle, smooth2dPref())
         gview = if (threeD()) Native.gpuView(handle) else 0L
         Native.setFilter(handle, if (gview != 0L) 0 else nativeFilter(filterPref()))
         val size = Native.size(handle)
@@ -233,7 +233,7 @@ class PlayActivity : Activity() {
         val padShown = pad.visibility == View.VISIBLE
         val choices = filterChoices()
         val filter = choices[filterPref().coerceIn(choices.indices)]
-        // Entrées du menu et leurs actions (celles de la 3D seulement pour la Nintendo 64).
+        // Entrées du menu et leurs actions (celles de la 3D seulement pour les consoles dessinées par le processeur graphique).
         val entries = mutableListOf<Pair<String, () -> Unit>>(
             "Reprendre" to { paused = false },
             (if (padShown) "Masquer la manette virtuelle" else "Afficher la manette virtuelle") to {
@@ -250,6 +250,8 @@ class PlayActivity : Activity() {
         )
         if (threeD()) {
             entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
+        }
+        if (textureOptions()) {
             entries += "Lissage des images 2D : ${SMOOTH_2D[smooth2dPref()]}" to {
                 AlertDialog.Builder(this)
                     .setTitle("Lissage des images 2D")
@@ -296,11 +298,14 @@ class PlayActivity : Activity() {
     }
 
     /**
-     * Image en 3D (Nintendo 64) : pas de Scale×N ni de xBRZ (faits pour les dessins en pixels ; sur de la
+     * Image en 3D dessinée par le processeur graphique : pas de Scale×N ni de xBRZ (faits pour les dessins en pixels ; sur de la
      * 3D ils déforment les textes et coûtaient une bonne part de chaque image). Choix : plus proche voisin,
      * bilinéaire (écran), ou plus proche voisin ×N (moteur) suivi du bilinéaire de l'écran.
      */
-    private fun threeD() = system.id == "n64"
+    private fun threeD() = system.id in GPU_SYSTEMS
+
+    /** Retouches des textures (images 2D, relief) : propres à la Nintendo 64. */
+    private fun textureOptions() = system.id == "n64"
 
     /** Lissage des images 2D gardé (images en 3D) : 0 aucun (par défaut), 1 bilinéaire, 2 xBRZ. */
     private fun smooth2dPref(): Int = prefs().getInt("smooth2d_mode_${system.id}", 0).coerceIn(0, 2)
@@ -534,6 +539,9 @@ class PlayActivity : Activity() {
         /** Lissage des images 2D de la Nintendo 64 (textes, interface, fonds), par algorithme. */
         val SMOOTH_2D = arrayOf("Aucun (console)", "Bilinéaire", "xBRZ")
         val SCALES_LABEL = arrayOf("×1 (résolution de la console)", "×2", "×4", "×6", "×8")
+        /** Consoles dessinées par le processeur graphique (résolution interne réglable). */
+        private val GPU_SYSTEMS = setOf("n64", "dc")
+
         /** Images en 3D : indices 0 aucun, 1 bilinéaire (écran), 2 à 6 plus proche voisin ×2 à ×6 + bilinéaire. */
         val FILTERS_3D = arrayOf(
             "Aucun (plus proche voisin)", "Bilinéaire",

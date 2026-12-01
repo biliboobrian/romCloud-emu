@@ -402,7 +402,7 @@ impl App {
         let filters = CreatePopupMenu();
         let layers = self.game.as_ref().is_some_and(|g| g.sys.layers);
         let current = if has_game { self.filter_pref() } else { -1 };
-        let three_d = self.game.as_ref().is_some_and(|g| g.sys.id == "n64");
+        let three_d = self.game.as_ref().is_some_and(|g| g.sys.three_d());
         let list = if three_d { systems::FILTERS_3D } else { systems::FILTERS };
         for (i, f) in list.iter().enumerate() {
             add(filters, ID_FILTER + i, f, gray(has_game) | check(current == i as i32));
@@ -421,6 +421,8 @@ impl App {
                 add(scales, ID_SCALE + i, name, check(cur == *k));
             }
             sub(view, scales, "&Résolution interne");
+        }
+        if self.game.as_ref().is_some_and(|g| g.sys.texture_options()) {
             let smooth = CreatePopupMenu();
             let cur = self.smooth2d_pref();
             for (i, name) in ["Aucun (console)", "Bilinéaire", "xBRZ"].iter().enumerate() {
@@ -529,7 +531,7 @@ impl App {
             a.push(&vec![0i16; (info.sample_rate as f64 * AUDIO_LATENCY) as usize * 2]);
         }
         self.keys = self.settings.keys(sys);
-        // Nintendo 64 : images montrées par le processeur graphique, sans relecture.
+        // Console 3D : images montrées par le processeur graphique, sans relecture.
         if let Some(view) = machine.gpu_view() {
             unsafe {
                 let mut rc: RECT = std::mem::zeroed();
@@ -557,7 +559,7 @@ impl App {
     /// Choix gardé pour le système du jeu (en 3D : bilinéaire par défaut, un choix hors liste aussi).
     fn filter_pref(&self) -> i32 {
         let Some(g) = &self.game else { return 0 };
-        if g.sys.id == "n64" {
+        if g.sys.three_d() {
             let v = self.settings.int(&format!("filtre.{}", g.sys.id), 1);
             if v >= systems::FILTERS_3D.len() as i32 { 1 } else { v }
         } else {
@@ -595,13 +597,13 @@ impl App {
             g.machine.set_smooth_2d(smooth2d);
         }
         let Some(g) = &mut self.game else { return };
-        let i = if !g.sys.layers && g.sys.id != "n64" && i >= systems::FILTERS.len() as i32 { 0 } else { i };
+        let i = if !g.sys.layers && !g.sys.three_d() && i >= systems::FILTERS.len() as i32 { 0 } else { i };
         if let Some(o) = &mut self.gpu {
             o.filter = i.max(0) as u32;
         }
         self.filter = if self.gpu.is_some() {
             Filter::None
-        } else if g.sys.id == "n64" {
+        } else if g.sys.three_d() {
             if i >= 2 { Filter::Nearest(i as u8) } else { Filter::None }
         } else {
             Filter::from_index(i)
