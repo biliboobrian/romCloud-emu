@@ -456,6 +456,248 @@ fn check(c: Choices, n: u64) {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
+/// Dessin complet par les registres : listes du TA, rendu dans une texture puis à l'écran avec cette texture,
+/// lectures et écritures de la console dans les images.
+struct Con {
+    p: crate::dc::pvr::Pvr,
+}
+
+/// Une suite de dessins : réglages tirés au hasard, les mêmes pour les deux dessinateurs.
+struct Plan {
+    fmt: u32,
+    tex_fmt: u32,
+    twiddled: bool,
+    partial: bool,
+    half_x: bool,
+    vscale: u32,
+    shift: u32,
+    fb_fmt: u32,
+    poke: bool,
+    inter: bool,
+    tris: Vec<[u32; 10]>,
+    quads: Vec<[f32; 8]>,
+    alpha: bool,
+}
+
+impl Con {
+    fn new(g: Option<Gpu>) -> Con {
+        let mut p = crate::dc::pvr::Pvr::new();
+        p.gpu = g;
+        Con { p }
+    }
+    fn reg(&mut self, a: usize, v: u32) {
+        self.p.write_reg(a, v);
+    }
+    /// Liste opaque ou transparente de triangles, puis rendu sur `tw` × `th` tuiles.
+    fn draw(&mut self, globals: &[[u32; 8]], verts: &[[u32; 8]], tw: u32, th: u32, partial: bool) {
+        self.reg(0x20, 0x10_0000);
+        self.reg(0x128, 0x10_0000);
+        self.reg(0x124, 0x20_0000);
+        self.reg(0x164, 0x28_0000);
+        self.reg(0x13C, (tw - 1) | (th - 1) << 16);
+        self.reg(0x140, 0x0000_0303);
+        self.reg(0x144, 0x8000_0000);
+        for list in [0u32, 2] {
+            for (g, v) in globals.iter().zip(verts.chunks(3)) {
+                if g[0] >> 24 & 7 != list {
+                    continue;
+                }
+                self.p.ta_input(g);
+                v.iter().for_each(|v| self.p.ta_input(v));
+            }
+            self.p.ta_input(&[0; 8]);
+        }
+        // Fond : un objet uni, au-delà des listes.
+        let bg = 0x1F_0000u32;
+        for (i, v) in [0xE000_0000u32 | 1 << 23, 0x2080_0000, 0].into_iter().enumerate() {
+            self.p.write32(bg + 4 * i as u32, &v.to_le_bytes());
+        }
+        for (i, (x, y)) in [(0.0f32, 0.0f32), (640.0, 0.0), (0.0, 480.0)].into_iter().enumerate() {
+            for (j, v) in [x.to_bits(), y.to_bits(), 0.001f32.to_bits(), 0xFF20_4060].into_iter().enumerate() {
+                self.p.write32(bg + 12 + 16 * i as u32 + 4 * j as u32, &v.to_le_bytes());
+            }
+        }
+        self.reg(0x88, 0.001f32.to_bits());
+        self.reg(0x8C, 1 << 24 | (bg - 0x10_0000) / 4 << 3);
+        // Tuiles ; liste transparente à la suite de l'opaque.
+        let mut a = 0x2C_0000u32;
+        self.reg(0x2C, a);
+        let n = tw * th;
+        for t in 0..n {
+            if partial && t % 5 == 3 && t != n - 1 {
+                continue;
+            }
+            let o = 0x20_0000 + t * 128;
+            let tr = 0x20_0000 + n * 128 + t * 128;
+            for v in [(t % tw) << 2 | (t / tw) << 8 | ((t == n - 1) as u32) << 31, o, 1 << 31, tr, 1 << 31, 1 << 31] {
+                self.p.write32(a, &v.to_le_bytes());
+                a += 4;
+            }
+        }
+        self.p.start_render();
+        self.p.finish();
+    }
+    fn run(&mut self, q: &Plan) -> Vec<u32> {
+        self.reg(0x80, 7);
+        self.reg(0x7C, 0x0027_DF77);
+        self.reg(0x98, 0);
+        self.reg(0x78, 0);
+        self.reg(0x44, 1 | q_depth(q.fb_fmt) << 2);
+        self.reg(0xE8, 0);
+        self.reg(0xD0, (q.inter as u32) << 4);
+        // Un ancien contenu, reconnaissable.
+        for i in 0..0x1000u32 {
+            self.p.write64(0x50_0000 + i * 64, &(i * 0x0101_0007).to_le_bytes());
+            self.p.write32(0x60_0000 + i * 64, &(i * 0x0301_0107).to_le_bytes());
+        }
+        // Vers la texture : 256 × 256.
+        self.reg(0x48, q.fmt | 0x40 << 16 | 0x8000 * q.alpha as u32);
+        self.reg(0x4C, 64);
+        self.reg(0x60, 0x100_0000 | 0x50_0000);
+        self.reg(0x68, 255 << 16);
+        self.reg(0x6C, 255 << 16);
+        self.reg(0xF4, 0x400);
+        let g: Vec<[u32; 8]> = q.tris.iter().map(|_| [4 << 29 | 2, 6 << 29 | 1 << 23, 1 << 29 | 2 << 22 | 1 << 20, 0, 0, 0, 0, 0]).collect();
+        let v: Vec<[u32; 8]> = q
+            .tris
+            .iter()
+            .flat_map(|t| (0..3).map(|i| [7 << 29 | ((i == 2) as u32) << 28, t[3 * i], t[3 * i + 1], t[9], 0, 0, t[3 * i + 2], 0]).collect::<Vec<_>>())
+            .collect();
+        self.draw(&g, &v, 8, 8, q.partial);
+        // À l'écran, 320 × 240 ou plus, avec la texture.
+        let size = [2, 2, 2, 2, 3, 4, 4][q.fb_fmt as usize];
+        self.reg(0x48, q.fb_fmt | 8);
+        self.reg(0x4C, 320 * size / 8);
+        self.reg(0x60, 0x60_0000);
+        self.reg(0x68, 319 << 16);
+        self.reg(0x6C, 239 << 16);
+        self.reg(0xF4, q.vscale | (q.half_x as u32) << 16);
+        let tcw = q.tex_fmt << 27 | (!q.twiddled as u32) << 26 | (0x50_0000 + q.shift * 512) >> 3;
+        let list = if q.alpha { 2 } else { 0 };
+        let blend = if q.alpha { 4 << 29 | 5 << 26 } else { 1 << 29 };
+        let isp = 6 << 29 | 1 << 23 | 1 << 25;
+        let g: Vec<[u32; 8]> = q.quads.iter().flat_map(|_| vec![[4 << 29 | list << 24 | 8, isp, blend | 2 << 22 | 1 << 20 | 3 << 6 | 5 << 3 | 5, tcw, 0, 0, 0, 0]; 2]).collect();
+        let vert = |t: &[f32; 8], k: usize, end: bool| {
+            let (x, y) = ((k & 1) as f32, (k >> 1) as f32);
+            let (px, py) = (t[0] + x * t[2], t[1] + y * t[3]);
+            [7 << 29 | (end as u32) << 28, px.to_bits(), py.to_bits(), 0.5f32.to_bits(), (t[4] + x * t[6]).to_bits(), (t[5] + y * t[7]).to_bits(), 0xFFFF_FFFF, 0]
+        };
+        let v: Vec<[u32; 8]> = q.quads.iter().flat_map(|t| [vert(t, 0, false), vert(t, 1, false), vert(t, 2, true), vert(t, 2, false), vert(t, 1, false), vert(t, 3, true)]).collect();
+        let (tw, th) = (if q.half_x { 20 } else { 10 }, if q.vscale > 0x401 { 15 } else { 8 });
+        self.draw(&g, &v, tw, th, false);
+        let mut out = Vec::new();
+        // Lectures de la console dans les deux images.
+        let mut word = |c: &mut Con, at: usize| {
+            c.p.fb_read(at);
+            out.push(u32::from_le_bytes(c.p.vram[at..at + 4].try_into().unwrap()));
+        };
+        if q.poke {
+            for i in 0..200 {
+                word(self, 0x50_0000 + i * 516 & !3);
+            }
+            for i in 0..50u32 {
+                self.p.write32(0x60_0000 + i * 1284, &[0x55; 4]);
+            }
+        }
+        // Balayage.
+        let words = 320 * size / 4;
+        self.reg(0x5C, (words - 1) | 119 << 10 | (if q.inter { words + 1 } else { 1 }) << 20);
+        self.reg(0x50, 0x60_0000);
+        self.reg(0x54, 0x60_0000 + 320 * size);
+        let mut scan = vec![0u32; 640 * 480];
+        match self.p.shown() {
+            Ok(s) if self.p.gpu.is_some() => scan = self.p.gpu.as_ref().unwrap().grab(s).unwrap().0,
+            _ => {
+                if self.p.gpu.is_some() {
+                    self.p.fb_scan();
+                }
+                self.p.scan_out(&mut scan);
+            }
+        }
+        // Mots des deux images à la fin.
+        for i in 0..3000 {
+            word(self, 0x50_0000 + i * 4 * 11);
+            word(self, crate::dc::pvr::map32(0x60_0000 + i as u32 * 4 * 13));
+        }
+        let mut all = scan;
+        all.extend(out);
+        all
+    }
+}
+
+fn q_depth(fmt: u32) -> u32 {
+    [0, 1, 1, 0, 2, 3, 3][fmt as usize]
+}
+
+/// Écart de deux mots de mémoire : composantes du format.
+fn word_diff(a: u32, b: u32) -> bool {
+    (0..4).any(|i| (a >> (8 * i) & 255).abs_diff(b >> (8 * i) & 255) > 4)
+}
+
+#[test]
+fn images_en_memoire() {
+    let Some(g) = gpu(Choices::default()) else { return };
+    let mut a = Con::new(None);
+    let mut b = Con::new(Some(g));
+    let mut r = Rng(77);
+    let (mut scans, mut words, mut bad_s, mut bad_w) = (0u64, 0u64, 0u64, 0u64);
+    for n in 0..count(60) {
+        let fmt = r.n(4);
+        let same = [0, 1, 2, 0][fmt as usize];
+        let q = Plan {
+            fmt,
+            tex_fmt: if r.p(75) { same } else { r.n(3) },
+            twiddled: r.p(15),
+            partial: r.p(20),
+            half_x: r.p(20),
+            vscale: [0x400, 0x400, 0x800][r.n(3) as usize],
+            shift: [0, 0, 16][r.n(3) as usize],
+            fb_fmt: [0, 1, 1, 4, 5, 6, 3][r.n(7) as usize],
+            poke: r.p(25),
+            inter: r.p(25),
+            tris: (0..6)
+                .map(|_| {
+                    let mut t = [0u32; 10];
+                    for i in 0..3 {
+                        t[3 * i] = r.f(0.0, 256.0).to_bits();
+                        t[3 * i + 1] = r.f(0.0, 256.0).to_bits();
+                        t[3 * i + 2] = r.u();
+                    }
+                    t[9] = r.f(0.1, 0.9).to_bits();
+                    t
+                })
+                .collect(),
+            quads: (0..3).map(|_| [r.f(0.0, 200.0).floor(), r.f(0.0, 150.0).floor(), 64.0 + r.n(64) as f32, 64.0 + r.n(64) as f32, 0.0, 0.0, 0.8, 0.8]).collect(),
+            alpha: r.p(40),
+        };
+        let before = b.p.gpu_reads;
+        let (x, y) = (a.run(&q), b.run(&q));
+        assert_eq!(x.len(), y.len());
+        for (i, (x, y)) in x.iter().zip(&y).enumerate() {
+            if i < 640 * 480 {
+                // Le 5-6-5 de la sortie peut basculer d'un cran (8) pour un écart de 1.
+                let far = (0..3).any(|i| (x >> (8 * i) & 255).abs_diff(y >> (8 * i) & 255) > 8);
+                scans += 1;
+                bad_s += far as u64;
+            } else {
+                words += 1;
+                bad_w += word_diff(*x, *y) as u64;
+            }
+        }
+        if std::env::var("DC_GPU_DUMP").ok().and_then(|v| v.parse().ok()) == Some(n) {
+            let sw = |v: &[u32]| v[..640 * 480].iter().map(|p| p >> 16 & 255 | p & 0xFF00 | (p & 255) << 16).collect::<Vec<u32>>();
+            dump("sw.ppm", 640, 480, &sw(&x));
+            dump("gpu.ppm", 640, 480, &sw(&y));
+        }
+        if std::env::var_os("DC_GPU_LOG").is_some() {
+            println!("{n} fmt {} tex {} entrelacée {} partielle {} demi {} v {:x} décalage {} écran {} écriture {} alpha {} : écran {bad_s}, mots {bad_w}, relectures {}", q.fmt, q.tex_fmt, q.twiddled, q.partial, q.half_x, q.vscale, q.shift, q.fb_fmt, q.poke, q.alpha, b.p.gpu_reads - before);
+        }
+    }
+    println!("écran : {bad_s} pixels différents sur {scans} ; mémoire : {bad_w} mots sur {words}");
+    println!("{}", b.p.gpu.as_ref().unwrap().sync());
+    assert!(bad_s * 1500 < scans && bad_w * 400 < words);
+}
+
 #[test]
 fn scenes_au_hasard() {
     check(Choices::env(), 60);
