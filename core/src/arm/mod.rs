@@ -76,7 +76,16 @@ pub struct Arm {
     pub fiq: [u32; 7],
     pub bank: [[u32; 2]; 4],
     pub spsr: [u32; 5],
+    /// Temps d'attente (GBA, voir `recomp::Timing`) : avance du préchargement, ou `LEAD_JUMP` après un saut
+    /// que la machine doit payer.
+    pub lead: u32,
+    /// Instruction en cours (routines, code traduit avec temps d'attente).
+    pub at: u32,
+    /// Cycles d'accès par région (bits 24-31) : 16 bits hors suite et à la suite, 32 bits de même.
+    pub wait: [[u8; 4]; 256],
 }
+
+pub const LEAD_JUMP: u32 = 0x8000_0000;
 
 // SAFETY : pointeurs vers la mémoire de la machine qui possède ce processeur.
 unsafe impl Send for Arm {}
@@ -127,6 +136,9 @@ impl Arm {
             fiq: [0; 7],
             bank: [[0; 2]; 4],
             spsr: [0; 5],
+            lead: 0,
+            at: 0,
+            wait: [[1; 4]; 256],
         }
     }
 
