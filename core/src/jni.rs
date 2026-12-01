@@ -156,7 +156,10 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_setTextureRelief(_: E
 #[no_mangle]
 pub unsafe extern "system" fn Java_com_romcloud_emu_Native_arcadeTitle(env: Env, _: JObject, path: JObject) -> JObject {
     let path = string(env, path);
-    match guard(None, || crate::arcade::recognize(std::fs::read(&path).ok()?)) {
+    match guard(None, || {
+        let small = std::fs::metadata(&path).is_ok_and(|m| m.len() < 200 << 20);
+        crate::arcade::recognize(if small { std::fs::read(&path).ok()? } else { return None })
+    }) {
         Some(t) => new_string(env, t.unwrap_or("")),
         None => std::ptr::null_mut(),
     }

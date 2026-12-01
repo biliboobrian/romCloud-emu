@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use super::codecs::{self, BitsMsb, ChdHuffman};
 
 pub const SECTOR: usize = 2352;
-const CHD_FRAME: usize = 2448;
+pub(crate) const CHD_FRAME: usize = 2448;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Format {
@@ -48,10 +48,10 @@ pub struct Disc {
     sector: [u8; SECTOR],
 }
 
-struct Chd {
+pub(crate) struct Chd {
     file: File,
-    hunk_bytes: usize,
-    codecs: [u32; 4],
+    pub(crate) hunk_bytes: usize,
+    pub(crate) codecs: [u32; 4],
     map: Vec<(u8, u32, u64)>,
     /// Blocs décompressés gardés (numéro, contenu), le plus récent en dernier.
     cache: Vec<(usize, Vec<u8>)>,
@@ -65,7 +65,7 @@ fn be64(d: &[u8], i: usize) -> u64 {
 }
 
 impl Chd {
-    fn open(path: &Path) -> Result<(Chd, Vec<String>), String> {
+    pub(crate) fn open(path: &Path) -> Result<(Chd, Vec<String>), String> {
         let err = |e: std::io::Error| format!("{} : {e}", path.display());
         let mut file = File::open(path).map_err(err)?;
         let mut h = [0u8; 124];
@@ -161,7 +161,7 @@ impl Chd {
             file.seek(SeekFrom::Start(at)).map_err(err)?;
             file.read_exact(&mut mh).map_err(err)?;
             let n = (be32(&mh, 4) & 0xFF_FFFF) as usize;
-            if &mh[..3] == b"CHT" && n < 4096 {
+            if matches!(&mh[..3], b"CHT" | b"CHG") && n < 4096 {
                 let mut d = vec![0u8; n];
                 file.read_exact(&mut d).map_err(err)?;
                 metas.push(String::from_utf8_lossy(&d).trim_end_matches('\0').to_string());
@@ -171,7 +171,7 @@ impl Chd {
         Ok((Chd { file, hunk_bytes, codecs, map, cache: Vec::new() }, metas))
     }
 
-    fn hunk(&mut self, n: usize) -> Option<&[u8]> {
+    pub(crate) fn hunk(&mut self, n: usize) -> Option<&[u8]> {
         if let Some(i) = self.cache.iter().position(|c| c.0 == n) {
             let c = self.cache.remove(i);
             self.cache.push(c);
@@ -239,7 +239,7 @@ impl Chd {
     }
 }
 
-fn field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(s: &'a str, key: &str) -> Option<&'a str> {
     s.split_whitespace().find_map(|w| w.strip_prefix(key)?.strip_prefix(':'))
 }
 

@@ -480,6 +480,37 @@ pub const ALL: &[System] = &[
         analog: false,
         disc: false,
     },
+    System {
+        id: "dc",
+        name: "Dreamcast",
+        short: "DC",
+        extensions: &["gdi", "chd", "cue", "elf"],
+        buttons: &[
+            b("A", "A", 1 << 0),
+            b("B", "B", 1 << 1),
+            b("X", "X", 1 << 2),
+            b("Y", "Y", 1 << 3),
+            b("START", "Start", 1 << 4),
+            b("UP", "Haut", 1 << 5),
+            b("DOWN", "Bas", 1 << 6),
+            b("LEFT", "Gauche", 1 << 7),
+            b("RIGHT", "Droite", 1 << 8),
+            b("L", "Gâchette gauche", 1 << 9),
+            b("R", "Gâchette droite", 1 << 10),
+        ],
+        keys: &[
+            (K_UP, "UP"), (K_DOWN, "DOWN"), (K_LEFT, "LEFT"), (K_RIGHT, "RIGHT"),
+            (PAD_UP, "UP"), (PAD_DOWN, "DOWN"), (PAD_LEFT, "LEFT"), (PAD_RIGHT, "RIGHT"),
+            (PAD_A, "A"), (PAD_B, "B"), (PAD_X, "X"), (PAD_Y, "Y"), (PAD_LT, "L"), (PAD_RT, "R"), (PAD_LB, "L"), (PAD_RB, "R"),
+            (PAD_START, "START"),
+            (K_Z, "A"), (K_X, "B"), (K_A, "X"), (K_S, "Y"), (K_Q, "L"), (K_W, "R"), (K_ENTER, "START"),
+        ],
+        aspect: 4.0 / 3.0,
+        layers: false,
+        touch: false,
+        analog: true,
+        disc: true,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).

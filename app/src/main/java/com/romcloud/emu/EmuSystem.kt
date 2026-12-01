@@ -575,7 +575,54 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA)
+    /** Dreamcast (bits de core/src/dc). */
+    val DC = EmuSystem(
+        id = "dc",
+        name = "Dreamcast",
+        shortName = "DC",
+        extensions = listOf("gdi", "chd", "cue", "elf"),
+        buttons = listOf(
+            PadButton("A", "A", 1 shl 0),
+            PadButton("B", "B", 1 shl 1),
+            PadButton("X", "X", 1 shl 2),
+            PadButton("Y", "Y", 1 shl 3),
+            PadButton("START", "START", 1 shl 4),
+            PadButton("UP", "↑", 1 shl 5),
+            PadButton("DOWN", "↓", 1 shl 6),
+            PadButton("LEFT", "←", 1 shl 7),
+            PadButton("RIGHT", "→", 1 shl 8),
+            PadButton("L", "L", 1 shl 9),
+            PadButton("R", "R", 1 shl 10),
+        ),
+        pad = PadLayout(face = listOf("X", "A", "Y", "B"), center = listOf("START"), shoulders = listOf("L", "R")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_B to "B",
+            KeyEvent.KEYCODE_BUTTON_X to "X",
+            KeyEvent.KEYCODE_BUTTON_Y to "Y",
+            KeyEvent.KEYCODE_BUTTON_L1 to "L",
+            KeyEvent.KEYCODE_BUTTON_R1 to "R",
+            KeyEvent.KEYCODE_BUTTON_L2 to "L",
+            KeyEvent.KEYCODE_BUTTON_R2 to "R",
+            KeyEvent.KEYCODE_BUTTON_START to "START",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_Z to "A",
+            KeyEvent.KEYCODE_X to "B",
+            KeyEvent.KEYCODE_A to "X",
+            KeyEvent.KEYCODE_S to "Y",
+            KeyEvent.KEYCODE_Q to "L",
+            KeyEvent.KEYCODE_W to "R",
+            KeyEvent.KEYCODE_ENTER to "START",
+        ),
+        aspect = 4f / 3f,
+        recompiled = true,
+        analog = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

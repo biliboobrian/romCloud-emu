@@ -497,9 +497,9 @@ impl App {
         let data = if disc { file_head(path) } else { std::fs::read(path) }.map_err(|e| e.to_string())?;
         // Jeu d'arcade : l'archive entière est le jeu.
         let zip = archive::extension(path) == "zip";
-        let arcade = zip && forced.is_none_or(|s| s.id == "arcade") && (forced.is_some() || romcloud_emu::arcade::recognize(data.clone()).is_some());
+        let arcade = zip && !disc && forced.is_none_or(|s| s.id == "arcade") && (forced.is_some() || romcloud_emu::arcade::recognize(data.clone()).is_some());
         let forced = if arcade { systems::by_id("arcade") } else { forced };
-        let (name, rom) = if zip && !arcade {
+        let (name, rom) = if zip && !arcade && !disc {
             archive::zip_find(&data, |n| forced.is_some() || systems::for_extension(&archive::extension(n)).is_some())?
         } else {
             (std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), data)

@@ -57,9 +57,12 @@ class GameLibrary(private val context: Context) {
         tmp.listFiles()?.forEach { it.delete() }
         val ext = name.substringAfterLast('.', "").lowercase()
         if (ext == "zip") {
-            // Jeu d'arcade : l'archive entière est le jeu.
+            // Jeu d'arcade ou disque de Dreamcast : l'archive entière est le jeu.
             val whole = File(tmp, "archive.zip")
             context.contentResolver.openInputStream(uri)?.use { input -> whole.outputStream().use { input.copyTo(it) } }
+            if (Native.detect(whole.absolutePath) == Systems.DC.id) {
+                return PendingImport(whole, name.substringBeforeLast('.'), "zip", listOf(Systems.DC))
+            }
             Native.arcadeTitle(whole.absolutePath)?.let { title ->
                 return PendingImport(whole, title.ifEmpty { name.substringBeforeLast('.') }, "zip", listOf(Systems.ARCADE))
             }
