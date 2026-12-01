@@ -53,7 +53,7 @@ pub mod offsets {
     pub const WRITE_MAP: i32 = offset_of!(Sh2, write_map) as i32;
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct DmaCh {
     pub sar: u32,
     pub dar: u32,
@@ -395,7 +395,8 @@ impl Sh2 {
         let pc = self.pc;
         self.enter(vec, pc);
         self.r[IMASK] = level.min(15);
-        self.time += 9;
+        // Vecteur lu, SR et PC empilés, premières instructions absentes du cache.
+        self.time += if src == 2 { 60 } else { 30 };
         self.recalc();
     }
 

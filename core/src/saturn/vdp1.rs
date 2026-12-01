@@ -211,7 +211,7 @@ impl Vdp1 {
             let jp = ctrl >> 12 & 7;
             if jp & 4 == 0 {
                 self.commands += 1;
-                self.cycles += 32;
+                self.cycles += 16;
                 if !self.command(at, ctrl) {
                     break;
                 }
@@ -229,7 +229,7 @@ impl Vdp1 {
                 _ => ret.take().unwrap_or(next),
             };
         }
-        self.busy = Some(self.cycles + 100);
+        self.busy = Some(self.cycles + 16);
     }
     pub fn finish(&mut self) {
         self.cef = true;

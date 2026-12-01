@@ -860,6 +860,17 @@ mod tests {
                     *v &= 0x3FFF_FFFF;
                 }
             }
+            // LPS : pas d'écriture de LOP par l'instruction répétée (boucle sans fin).
+            for i in 0..256 {
+                if d.prog[i] >> 27 == 0x1D {
+                    let o = &mut d.prog[i + 1 & 255];
+                    if *o >> 30 == 0 && *o >> 12 & 1 != 0 && *o >> 8 & 15 == 10 {
+                        *o ^= 0x100;
+                    } else if *o >> 26 == 0x2A {
+                        *o ^= 1 << 26;
+                    }
+                }
+            }
             for v in d.ram.iter_mut() {
                 *v = if rnd() & 1 != 0 { rnd() } else { rnd() & 0xFF };
             }

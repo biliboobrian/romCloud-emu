@@ -15,7 +15,7 @@ pub const CD: u32 = 16;
 
 const LEVELS: [u8; 16] = [15, 14, 13, 12, 11, 10, 9, 8, 8, 6, 6, 5, 3, 2, 0, 0];
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug)]
 pub struct Level {
     pub src: u32,
     pub dst: u32,

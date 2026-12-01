@@ -248,11 +248,19 @@ impl Sys {
             },
             0x5C if p < 0x5C8_0000 => Self::be(&self.vdp1.vram, p & 0x7_FFFF, n),
             0x5C => (0..n).fold(0, |v, i| v << 8 | self.vdp1.fb_read(p + i & 0x3_FFFF) as u32),
-            0x5D => match n {
+            0x5D => {
+                // Dessin fini depuis le début de la tranche : EDSR le montre déjà.
+                if self.draw_end.is_some_and(|d| self.clock() >= d) {
+                    self.draw_end = None;
+                    self.vdp1.finish();
+                    self.scu_raise(scu::DRAW_END);
+                }
+                match n {
                 1 => (self.vdp1.read_reg(p) as u32) >> (8 * (!p & 1)) & 0xFF,
                 2 => self.vdp1.read_reg(p) as u32,
                 _ => (self.vdp1.read_reg(p) as u32) << 16 | self.vdp1.read_reg(p + 2) as u32,
-            },
+                }
+            }
             0x5E => Self::be(&self.vdp2.vram, p & 0x7_FFFF, n),
             0x5F if p < 0x5F8_0000 => self.vdp2.read_cram(p, n),
             0x5F if p < 0x5FE_0000 => match n {
@@ -738,6 +746,13 @@ impl Machine for Saturn {
     }
     fn stats(&self) -> String {
         let s = &self.sys;
+        if s.trace {
+            for c in &s.cpus {
+                let o = &c.onchip;
+                println!("SH-2 {} : PC {:08X} {:X?} TIER {:02X} FTCSR {:02X} TCR {:02X} OCR {:04X?} IPR {:04X} {:04X} VCR {:04X} {:04X} DMA {:X?} {:X}", c.id, c.pc, &c.r[..26], o.tier, o.ftcsr, o.tcr, o.ocr, o.ipra, o.iprb, o.vcrc, o.vcrd, o.dma, o.dmaor);
+            }
+            println!("SCU IMS {:08X} IST {:08X} DMA {:X?} T0 {} T1 {} mode {:X}", s.scu.ims, s.scu.ist, s.scu.dma, s.scu.t0c, s.scu.t1s, s.scu.t1md);
+        }
         format!(
             "{} : SH-2 {} et {} blocs exécutés, {} traduits, {} relus, {} oublis ; maître {:08X}, esclave {:08X} ({}), 68000 {:06X} {} ; VDP1 {} dessins {} commandes {} points ; VDP2 {} lignes en {} fois ; DMA {} ; {} secteurs",
             self.title,

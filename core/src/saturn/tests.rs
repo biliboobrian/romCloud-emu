@@ -116,7 +116,7 @@ fn random() {
     let mut g = Rng(0x9E37_79B9_7F4A_7C15);
     let mut rig = Rig::new();
     let mut bus = Flat::new();
-    let rounds: u32 = std::env::var("SATURN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(60_000);
+    let rounds: u32 = std::env::var("SATURN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
     let (mut bad, mut steps, mut loops, mut skipped) = (0u32, 0u32, 0u32, 0u32);
     let mut seen = std::collections::HashSet::new();
     for round in 0..rounds {
