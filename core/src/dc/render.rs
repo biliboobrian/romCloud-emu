@@ -11,6 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use super::tex::Tex;
 
 pub const TILE: usize = 32;
+/// Coordonnées des sommets bornées là : au-delà, les produits des arêtes ne tiendraient plus sur 64 bits.
+pub const FAR: f32 = 16_777_216.0;
 
 /// Paramètres d'un objet (ISP, TSP, texture), et ceux de l'autre volume s'il en a deux.
 #[derive(Clone)]
@@ -39,11 +41,15 @@ pub struct Vertex {
 pub struct Tri {
     pub poly: u32,
     pub v: [u32; 3],
+    /// Quatrième sommet (u32::MAX : triangle).
+    pub fourth: u32,
+    /// Rang dans l'ordre de la console (place en mémoire), croissant dans la liste de chaque tuile.
+    pub key: u32,
     /// Arêtes : a·x + b·y + c >= 0 à l'intérieur (coordonnées en seizièmes de pixel).
     edges: [(i64, i64, i64); 4],
     n_edges: u8,
     /// Profondeur : w0 + dx·x + dy·y.
-    w: [f32; 3],
+    pub w: [f32; 3],
     x0: i32,
     x1: i32,
     y0: i32,
@@ -129,7 +135,7 @@ pub fn setup(poly: u32, v: [u32; 3], verts: &[Vertex], fourth: Option<u32>, cull
     if p.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
-    let fix = |f: f32| (f.clamp(-32768.0, 32767.0) as f64 * 16.0).round_ties_even() as i64;
+    let fix = |f: f32| (f.clamp(-FAR, FAR) as f64 * 16.0).round_ties_even() as i64;
     let q: [(i64, i64); 3] = std::array::from_fn(|i| (fix(p[i].x), fix(p[i].y)));
     // Aire en virgule flottante : signe pour l'élimination.
     let (ax, ay, bx, by) = ((p[1].x - p[0].x) as f64, (p[1].y - p[0].y) as f64, (p[2].x - p[0].x) as f64, (p[2].y - p[0].y) as f64);
@@ -185,13 +191,21 @@ pub fn setup(poly: u32, v: [u32; 3], verts: &[Vertex], fourth: Option<u32>, cull
     for &(x, y) in &pts {
         (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
     }
-    Some(Tri { poly, v, edges, n_edges: n as u8, w, x0: (x0 >> 4) as i32, x1: (x1 >> 4) as i32, y0: (y0 >> 4) as i32, y1: (y1 >> 4) as i32 })
+    Some(Tri { poly, v, fourth: fourth.unwrap_or(u32::MAX), key: 0, edges, n_edges: n as u8, w, x0: (x0 >> 4) as i32, x1: (x1 >> 4) as i32, y0: (y0 >> 4) as i32, y1: (y1 >> 4) as i32 })
 }
 
 impl Tri {
     /// Triangle qui ne couvre rien.
     pub fn empty(poly: u32) -> Tri {
-        Tri { poly, v: [0; 3], edges: [(0, 0, 0); 4], n_edges: 0, w: [0.0; 3], x0: 2, x1: -1 << 20, y0: 2, y1: -1 << 20 }
+        Tri { poly, v: [0; 3], fourth: u32::MAX, key: 0, edges: [(0, 0, 0); 4], n_edges: 0, w: [0.0; 3], x0: 2, x1: -1 << 20, y0: 2, y1: -1 << 20 }
+    }
+    /// Le rectangle de pixels (bornes comprises) peut-il être touché ? Faux : il est tout entier hors de lui.
+    pub fn touches(&self, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+        self.edges[..self.n_edges as usize].iter().all(|&(a, b, c)| {
+            let x = (if a >= 0 { x1 + 1 } else { x0 }) as i64 * 16;
+            let y = (if b >= 0 { y1 + 1 } else { y0 }) as i64 * 16;
+            a * x + b * y + c >= 0
+        })
     }
     /// Boîte englobante en pixels.
     pub fn bounds(&self) -> (i32, i32, i32, i32) {
@@ -639,7 +653,8 @@ impl Ctx<'_> {
             let inside = poly.shadow && self.w.stencil[i] & 2 != 0;
             let z = self.w.depth[i];
             let tsp = poly.tsp[(inside && poly.two) as usize];
-            let w = if k == self.s.background {
+            // Profondeur du plan quand le tampon ne l'a pas reçue (fond, objets qui ne l'écrivent pas).
+            let w = if k == self.s.background || poly.isp >> 26 & 1 != 0 {
                 let t = &self.s.tris[k as usize];
                 t.w[0] + t.w[1] * (self.tx as f32 + (i % TILE) as f32 + self.s.half) + t.w[2] * (self.ty as f32 + (i / TILE) as f32 + self.s.half)
             } else {

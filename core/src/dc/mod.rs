@@ -2,6 +2,7 @@
 //!
 //! - `bus` : plan mémoire, Holly, DMA, périphériques internes du SH-4 ;
 //! - `pvr`, `tex`, `render` : accélérateur de tuiles, textures, dessin logiciel à plusieurs fils ;
+//! - `gpu` : le même dessin par le processeur graphique, employé s'il y en a un (DC_GPU=0 l'écarte) ;
 //! - `aica`, `dsp` : son ; `gdrom`, `disc` : lecteur et images ; `maple` : manette et carte mémoire ;
 //! - `hle` : démarrage et appels système sans le programme de la console.
 //!
@@ -17,6 +18,7 @@ pub mod bus;
 pub mod disc;
 pub mod dsp;
 pub mod gdrom;
+pub mod gpu;
 pub mod hle;
 pub mod maple;
 pub mod pvr;
@@ -85,6 +87,13 @@ pub struct Dc {
     line_cycles: u64,
     lines: u32,
     pub frame: Vec<u32>,
+    /// Finesse du dessin, affichage sur le processeur graphique, dernière image montrée (None : lue en
+    /// mémoire vidéo).
+    scale: u32,
+    view: Option<std::sync::Arc<crate::gpu_view::GpuView>>,
+    last_show: Option<gpu::Show>,
+    shown: u64,
+    scanned: u64,
     frame_done: bool,
     pub frames: u64,
     samples: u64,
@@ -197,6 +206,11 @@ impl Dc {
             line_cycles: 6355,
             lines: 525,
             frame: vec![0xFF00_0000; 640 * 480],
+            scale: 1,
+            view: None,
+            last_show: None,
+            shown: 0,
+            scanned: 0,
             frame_done: false,
             frames: 0,
             samples: 0,
@@ -219,6 +233,10 @@ impl Dc {
         let o = &*d as *const Dc as usize;
         d.e.cpu.owner = o;
         d.e.interp = std::env::var_os("DC_INTERP").is_some();
+        match gpu::Gpu::new(dir) {
+            Ok(g) => d.pvr.gpu = Some(g),
+            Err(e) => eprintln!("Dreamcast : dessin logiciel ({e})"),
+        }
         d.sb[0x880 / 4] = 0x1;
         d.aica.rtc = d.rtc0;
         d.spg_setup();
@@ -515,6 +533,50 @@ impl Dc {
         self.sound_time += t.elapsed().as_secs_f64();
     }
 
+    /// Image de l'écran : celle du processeur graphique si l'affichage en montre une, sinon la mémoire vidéo.
+    fn show(&mut self) {
+        let want = match &self.pvr.gpu {
+            Some(_) => self.pvr.shown(),
+            None => Err(false),
+        };
+        match want {
+            Ok(s) => {
+                self.shown += 1;
+                if self.last_show == Some(s) {
+                    return;
+                }
+                self.last_show = Some(s);
+                let g = self.pvr.gpu.as_ref().unwrap();
+                if self.view.is_some() {
+                    g.show(s);
+                } else if let Some((px, _, _)) = g.grab(s) {
+                    self.frame = px;
+                }
+            }
+            Err(black) => {
+                self.last_show = None;
+                if !black && self.pvr.gpu.is_some() {
+                    self.scanned += 1;
+                    self.pvr.fb_scan();
+                }
+                let mut f = std::mem::take(&mut self.frame);
+                let k = if self.view.is_some() { 1 } else { self.scale as usize };
+                f.resize(640 * 480 * k * k, 0);
+                if k == 1 {
+                    self.pvr.scan_out(&mut f);
+                } else {
+                    let mut one = vec![0; 640 * 480];
+                    self.pvr.scan_out(&mut one);
+                    f.iter_mut().enumerate().for_each(|(i, o)| *o = one[i / (640 * k) / k * 640 + i % (640 * k) / k]);
+                }
+                if let (Some(_), Some(g)) = (&self.view, &self.pvr.gpu) {
+                    g.show_pixels(&f);
+                }
+                self.frame = f;
+            }
+        }
+    }
+
     fn write_saves(&mut self) {
         let Some(dir) = self.dir.clone() else { return };
         let put = |n: &str, d: &[u8]| {
@@ -549,7 +611,7 @@ fn pad(b: u32) -> maple::Pad {
 
 impl Machine for Dc {
     fn info(&self) -> SystemInfo {
-        SystemInfo { width: 640, height: 480, fps: self.fps, sample_rate: 44100 }
+        SystemInfo { width: 640 * self.scale, height: 480 * self.scale, fps: self.fps, sample_rate: 44100 }
     }
     fn run_frame(&mut self, buttons: u32) {
         let t = std::time::Instant::now();
@@ -561,14 +623,31 @@ impl Machine for Dc {
         }
         self.cpu_time += t.elapsed().as_secs_f64();
         self.frames += 1;
-        let mut f = std::mem::take(&mut self.frame);
         let t = std::time::Instant::now();
-        self.pvr.scan_out(&mut f);
+        self.show();
         self.scan_time += t.elapsed().as_secs_f64();
-        self.frame = f;
         if self.frames % 300 == 0 {
             self.write_saves();
         }
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        if let Some(g) = &mut self.pvr.gpu {
+            g.set_scale(k);
+            self.scale = g.k;
+            self.last_show = None;
+            if self.view.is_none() {
+                self.frame = vec![0xFF00_0000; (640 * 480 * self.scale * self.scale) as usize];
+            }
+        }
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        let v = self.pvr.gpu.as_ref()?.view();
+        self.view = Some(v.clone());
+        self.last_show = None;
+        // Image gardée à la taille de la console : elle ne sert plus qu'aux écrans lus en mémoire vidéo.
+        self.frame = vec![0xFF00_0000; 640 * 480];
+        self.pvr.gpu.as_ref()?.show_pixels(&self.frame);
+        Some(v)
     }
     fn frame(&self) -> &[u32] {
         &self.frame
@@ -590,6 +669,9 @@ impl Machine for Dc {
     fn flush(&mut self) {
         self.write_saves();
         self.e.save_cache();
+        if let Some(g) = &self.pvr.gpu {
+            g.save_cache();
+        }
     }
     fn stats(&self) -> String {
         let s = &self.e.cpu.s;
@@ -618,6 +700,9 @@ impl Machine for Dc {
             self.gd_bytes / 1024
         );
         t += &format!(" ; ISTNRM {:08X} EXT {:X} IML6 {:08X} IML4 {:08X} IML2 {:08X}", self.istnrm, self.istext, self.sb[0x930 / 4], self.sb[0x920 / 4], self.sb[0x910 / 4]);
+        if let Some(g) = &self.pvr.gpu {
+            t += &format!("\n{} : {} images montrées, {} écrans lus en mémoire, {} images ramenées ; {}", g.name, self.shown, self.scanned, self.pvr.gpu_reads, g.sync());
+        }
         if let Some(p) = &self.e.profile {
             let mut l: Vec<_> = p.iter().collect();
             l.sort_by_key(|x| std::cmp::Reverse(x.1));

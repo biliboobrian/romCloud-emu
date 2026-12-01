@@ -14,6 +14,8 @@ pub struct Tex {
     pub bump: bool,
     /// Largeur lue d'une ligne à l'autre (textures à pas variable : plus petite que `w`).
     pub stride: usize,
+    /// Image dessinée par le processeur graphique prise comme texture (numéro, ligne et colonne de départ).
+    pub image: Option<(u64, u32, u32)>,
 }
 
 struct Entry {
@@ -111,7 +113,7 @@ fn pal_color(s: &Source, i: u32) -> u32 {
 }
 
 /// Octets de la texture : (début, longueur).
-fn extent(tcw: u32, tsp: u32, stride: usize) -> (usize, usize) {
+pub fn extent(tcw: u32, tsp: u32, stride: usize) -> (usize, usize) {
     let (w, h) = (8usize << (tsp >> 3 & 7), 8usize << (tsp & 7));
     let start = ((tcw & 0x1F_FFFF) as usize) << 3 & (VRAM - 1);
     let mip = tcw >> 31 != 0 && tcw >> 26 & 1 == 0 || tcw >> 31 != 0 && matches!(tcw >> 27 & 7, 5 | 6);
@@ -266,7 +268,7 @@ pub fn decode(s: &Source, tcw: u32, tsp: u32) -> Tex {
         }
         side /= 2;
     }
-    Tex { w, h, levels, bump: fmt == 4, stride }
+    Tex { w, h, levels, bump: fmt == 4, stride, image: None }
 }
 
 impl Cache {
