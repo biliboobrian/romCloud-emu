@@ -79,6 +79,19 @@ fn vectors(name: &str) -> Option<String> {
     Some(std::fs::read_to_string(std::path::Path::new(&dir).join(name)).expect("vecteurs"))
 }
 
+/// Masques de rlwinm d'après le manuel (une borne, masque replié, masque plein).
+#[test]
+fn masques() {
+    let mut ram = vec![0u8; 0x20_0000 + 64];
+    let mut e = machine(&mut ram);
+    for (mb, me, want) in [(5u32, 5u32, 0x0400_0000u32), (0, 0, 0x8000_0000), (31, 31, 1), (0, 31, !0), (6, 5, !0), (30, 1, 0xC000_0003), (8, 15, 0x00FF_0000), (16, 31, 0xFFFF), (31, 0, 0x8000_0001)] {
+        assert_eq!(interp::mask(mb, me), want, "{mb} {me}");
+        e.cpu.s.r[3] = !0;
+        run_jit(&mut e, 0x1000, &[21 << 26 | 3 << 21 | 4 << 16 | mb << 6 | me << 1, B_SELF]);
+        assert_eq!(e.cpu.s.r[4], want, "traduit {mb} {me}");
+    }
+}
+
 #[test]
 fn vecteurs_dingusppc() {
     let Some(ints) = vectors("ppcinttests.csv") else {
@@ -498,6 +511,9 @@ fn regions_boucles_et_appels() {
         let mut w = Vec::new();
         w.push(14 << 26 | 29 << 21 | 1 + r.below(5));
         w.push(0x7FA9_03A6);
+        // LR = adresse de retour de l'appel : la fonction est aussi atteinte par un saut conditionnel (même région).
+        let lr = w.len();
+        w.extend([0, 0, 0x7FA8_03A6]);
         let top = w.len();
         ops(&mut r, &mut w);
         // Branchement conditionnel par-dessus une partie du corps.
@@ -505,9 +521,15 @@ fn regions_boucles_et_appels() {
         w.push(0);
         ops(&mut r, &mut w);
         w[at] = 16 << 26 | r.pick(&[4, 12]) << 21 | r.below(32) << 16 | ((w.len() - at) as u32 * 4);
-        // Appel interne.
+        // Appel interne, ou saut conditionnel vers la fonction.
+        let jump = w.len();
+        w.push(0);
+        ops(&mut r, &mut w);
         let call = w.len();
         w.push(0);
+        let back = base + 4 * w.len() as u32;
+        w[lr] = 15 << 26 | 29 << 21 | back >> 16;
+        w[lr + 1] = 24 << 26 | 29 << 21 | 29 << 16 | back & 0xFFFF;
         ops(&mut r, &mut w);
         w.push(16 << 26 | 16 << 21 | ((top as i32 - w.len() as i32) * 4) as u32 & 0xFFFC);
         ops(&mut r, &mut w);
@@ -522,6 +544,7 @@ fn regions_boucles_et_appels() {
             w[at] = 16 << 26 | r.pick(&[4, 12]) << 21 | r.below(32) << 16 | ((w.len() - at) as u32 * 4);
         }
         w.push(0x4E80_0020);
+        w[jump] = 16 << 26 | r.pick(&[4, 12]) << 21 | r.below(32) << 16 | (f - jump) as u32 * 4;
         w[call] = 18 << 26 | ((f - call) as u32 * 4) | 1;
         let c = &mut *e.cpu;
         let mut s = c.s.clone();
