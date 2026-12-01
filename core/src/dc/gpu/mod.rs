@@ -373,7 +373,7 @@ impl Worker {
         let res_bgl = group(&[
             uniform(0, S::COMPUTE, true),
             storage(1, S::COMPUTE, false),
-            storage(2, S::COMPUTE, true),
+            storage(2, S::COMPUTE, false),
             storage(3, S::COMPUTE, true),
             storage(4, S::COMPUTE, false),
             storage(5, S::COMPUTE, false),
@@ -1036,6 +1036,9 @@ impl Worker {
         if let Ok(v) = b.slice(..32).get_mapped_range() {
             let t: &[u64] = bytemuck::cast_slice(&v);
             let p = self.queue.get_timestamp_period() as f64 * 1.0e-9;
+            if std::env::var_os("DC_GPU_LOG").is_some() {
+                eprintln!("durée {} : {:.2} {:.2} ms", self.n, t[1].saturating_sub(t[0]) as f64 * p * 1e3, t[3].saturating_sub(t[2]) as f64 * p * 1e3);
+            }
             self.st.gpu[0] += t[1].saturating_sub(t[0]) as f64 * p;
             self.st.gpu[1] += t[3].saturating_sub(t[2]) as f64 * p;
         }

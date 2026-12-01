@@ -14,7 +14,7 @@ struct Rect {
 }
 @group(0) @binding(0) var<uniform> r: Rect;
 @group(0) @binding(1) var<storage, read_write> heads: array<u32>;
-@group(0) @binding(2) var<storage, read> nodes: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> nodes: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> info: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<u32>;
 @group(0) @binding(5) var<storage, read_write> aux: array<u32>;
@@ -22,11 +22,6 @@ struct Rect {
 @group(0) @binding(7) var color: texture_2d<f32>;
 @group(0) @binding(8) var depth_t: texture_depth_2d;
 
-const N = 24u;
-var<private> kz: array<u32, 24>;
-var<private> kn: array<u32, 24>;
-var<private> ix: array<u32, 24>;
-var<private> count: u32;
 var<private> head: u32;
 var<private> presort: bool;
 
@@ -53,66 +48,54 @@ fn less(za: u32, na: u32, zb: u32, nb: u32) -> bool {
     return za < zb || (za == zb && na < nb);
 }
 
-// Curseur dans l'ordre : rang (peu d'éléments) ou dernière clé rendue ; numéro de l'élément et lui-même.
+// Élément courant : numéro (0 : fin) et lui-même.
 struct Cur {
-    pos: u32,
-    z: u32,
-    n: u32,
     i: u32,
     e: vec4<u32>,
 }
 
-fn gather() {
-    count = 0u;
-    var i = head;
-    while i != 0u {
-        let e = nodes[i];
-        if count < N {
-            let z = key(e);
-            let n = e.z >> 3u;
-            var j = count;
-            while j > 0u && less(z, n, kz[j - 1u], kn[j - 1u]) {
-                kz[j] = kz[j - 1u];
-                kn[j] = kn[j - 1u];
-                ix[j] = ix[j - 1u];
-                j -= 1u;
-            }
-            kz[j] = z;
-            kn[j] = n;
-            ix[j] = i;
-        }
-        count += 1u;
-        i = e.x;
-    }
-}
-
-fn next(c: Cur) -> Cur {
-    if count <= N {
-        if c.pos < count {
-            let i = ix[c.pos];
-            return Cur(c.pos + 1u, 0u, 0u, i, nodes[i]);
-        }
-        return Cur(c.pos, 0u, 0u, 0u, vec4<u32>(0u));
-    }
-    // Plus d'éléments que la table : le suivant est cherché dans toute la liste.
-    var best = 0u;
-    var be = vec4<u32>(0u);
-    var bz = 0u;
-    var bn = 0u;
+// Tri par insertion dans la liste elle-même (pas de table : sa mise à zéro coûterait à chaque pixel).
+fn sort() {
+    var first = 0u;
+    var fz = 0u;
+    var fnn = 0u;
     var i = head;
     while i != 0u {
         let e = nodes[i];
         let z = key(e);
         let n = e.z >> 3u;
-        if less(c.z, c.n, z, n) && (best == 0u || less(z, n, bz, bn)) {
-            best = i;
-            be = e;
-            bz = z;
-            bn = n;
+        if first == 0u || less(z, n, fz, fnn) {
+            nodes[i].x = first;
+            first = i;
+            fz = z;
+            fnn = n;
+        } else {
+            var prev = first;
+            var at = nodes[first].x;
+            while at != 0u {
+                let o = nodes[at];
+                if less(z, n, key(o), o.z >> 3u) {
+                    break;
+                }
+                prev = at;
+                at = o.x;
+            }
+            nodes[i].x = at;
+            nodes[prev].x = i;
         }
         i = e.x;
     }
-    return Cur(0u, bz, bn, best, be);
+    head = first;
+}
+
+fn start() -> Cur {
+    return Cur(head, nodes[head]);
+}
+fn next(c: Cur) -> Cur {
+    if c.e.x == 0u {
+        return Cur(0u, vec4<u32>(0u));
+    }
+    return Cur(c.e.x, nodes[c.e.x]);
 }
 
 fn depth_ok(mode: u32, z: f32, d: f32) -> bool {
@@ -244,8 +227,8 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         heads[4096u + at] = 0u;
         let t = p / (32u * r.k);
         presort = (tiles[t.y * 64u + t.x] & 1u) != 0u;
-        gather();
-        var c = next(Cur(0u, 0u, 0u, 0u, vec4<u32>(0u)));
+        sort();
+        var c = start();
         if (r.flags & 8u) != 0u {
             // Opaques : le dernier fragment qui passe donne la couleur.
             var tag = 0u;
@@ -262,7 +245,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
                 }
                 c = next(c);
             }
-            let start = c;
+            let from_ = c;
             let vol = volumes(c, depth);
             c = vol.c;
             if tag != 0u {
@@ -282,7 +265,7 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
                     c = next(c);
                 }
                 if tag != 0u {
-                    put(tag, te, inf(te), volumes(start, depth).inside);
+                    put(tag, te, inf(te), volumes(from_, depth).inside);
                 }
             }
         }
