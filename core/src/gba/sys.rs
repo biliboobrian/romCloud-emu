@@ -25,7 +25,7 @@ pub const IRQ_SIO: u16 = 0x80;
 pub const IRQ_KEYS: u16 = 0x1000;
 
 /// De la demande d'interruption à son effet sur le processeur.
-const IRQ_DELAY: u64 = 4;
+const IRQ_DELAY: u64 = 3;
 
 #[derive(Default, Clone)]
 struct Timer {
@@ -81,6 +81,10 @@ pub struct Sys {
     pub irq_at: u64,
     pub halted: bool,
     pub stopped: bool,
+    /// Cycles du réveil après un arrêt.
+    pub woken: u64,
+    /// Interruptions masquées par le processeur.
+    pub masked: bool,
     pub keys: u16,
     dispstat: u16,
     pub vcount: u16,
@@ -93,6 +97,11 @@ pub struct Sys {
     bus_dma: usize,
     /// Le dernier DMA a touché la cartouche ; cycles pris au processeur.
     pub dma_cart: bool,
+    /// Cycles du DMA avant son premier accès à la cartouche.
+    pub dma_lead: u64,
+    dma_start: u64,
+    /// Dernière valeur passée sur le bus.
+    bus: u32,
     pub stolen: u64,
     sio_at: u64,
     pub next: u64,
@@ -104,7 +113,6 @@ pub struct Sys {
     /// Le bloc doit sortir après cette écriture.
     pub stop: bool,
     pub dirty_code: Vec<(u32, u32)>,
-    pub remapped: bool,
     pub frame_done: bool,
     // Bus ouvert : instruction en cours, état Thumb, dernière lecture de code du BIOS.
     pub at: u32,
@@ -146,6 +154,8 @@ impl Sys {
             irq_at: NEVER,
             halted: false,
             stopped: false,
+            woken: 0,
+            masked: true,
             keys: 0x3FF,
             dispstat: 0,
             vcount: 0,
@@ -156,6 +166,9 @@ impl Sys {
             in_dma: false,
             bus_dma: 4,
             dma_cart: false,
+            dma_lead: 0,
+            dma_start: 0,
+            bus: 0,
             stolen: 0,
             sio_at: NEVER,
             next: 0,
@@ -166,7 +179,6 @@ impl Sys {
             postflg: 0,
             stop: false,
             dirty_code: Vec::new(),
-            remapped: true,
             frame_done: false,
             at: 0,
             thumb: false,
@@ -212,6 +224,15 @@ impl Sys {
             }
         }
         self.gpio_map();
+    }
+    /// Modes à image : le miroir des objets (18000 à 1BFFF) ne répond plus.
+    fn vram_map(&mut self, bitmap: bool) {
+        for k in 0..128u32 {
+            let p = ((0x0600_0000 + k * 0x2_0000 + 0x1_8000) >> 14) as usize;
+            let e = if bitmap { SLOW } else { VRAM + 0x1_0000 };
+            self.maps[0][p] = e;
+            self.maps[1][p] = e;
+        }
     }
     /// Broches de la cartouche lisibles : la première page du jeu n'est plus lue en direct.
     fn gpio_map(&mut self) {
@@ -297,7 +318,7 @@ impl Sys {
     /// Valeur laissée sur le bus par la dernière lecture de code.
     fn open_bus(&self) -> u32 {
         if self.in_dma {
-            return self.dma[self.bus_dma].latch;
+            return self.bus;
         }
         let pc = self.at;
         let code = |a: u32, size: u32| {
@@ -359,6 +380,7 @@ impl Sys {
                 }
             }
             4 => self.io(al, size),
+            6 => 0,
             5 => {
                 let p = |o: u32| self.ppu.pal[(o >> 1 & 511) as usize] as u32;
                 match size {
@@ -661,7 +683,8 @@ impl Sys {
             0x100..=0x10E => {
                 let n = (o as usize - 0x100) / 4;
                 if o & 2 == 0 {
-                    self.timer_flush(n, self.t);
+                    // La nouvelle valeur ne vaut qu'au cycle suivant.
+                    self.timer_flush(n, self.t + 1);
                     self.timers[n].reload = full;
                 } else {
                     self.timer_control(n, full);
@@ -683,7 +706,10 @@ impl Sys {
             }
             0x208 => {
                 self.ime = full & 1 != 0;
-                self.update_irq();
+                // Interruption déjà en route : elle passe malgré tout.
+                if self.ime || self.masked || self.irq_at > self.t + 2 {
+                    self.update_irq();
+                }
             }
             0x300 => {
                 if mask & 0xFF != 0 {
@@ -705,12 +731,25 @@ impl Sys {
     pub fn halt(&mut self) {
         self.halted = true;
         self.stop = true;
+        // Interruption déjà demandée : réveil aussitôt, un cycle plus tôt.
+        if self.ie & self.iff != 0 {
+            self.halted = false;
+            self.woken = false;
+        }
     }
 
     fn ppu_write(&mut self, o: u32, v: u16) {
         let p = &mut self.ppu;
         match o {
-            0x00 => p.dispcnt = v & 0xFFF7 | p.dispcnt & 8,
+            0x00 => {
+                let old = p.dispcnt & 7 >= 3;
+                p.dispcnt = v & 0xFFF7 | p.dispcnt & 8;
+                let new = p.dispcnt & 7 >= 3;
+                if new != old {
+                    self.vram_map(new);
+                    self.stop = true;
+                }
+            }
             0x02 => p.greenswap = v,
             0x04 => {
                 let old = self.dispstat;
@@ -783,14 +822,16 @@ impl Sys {
         self.iff |= bits;
         self.update_irq();
     }
-    fn update_irq(&mut self) {
+    pub fn update_irq(&mut self) {
         let p = self.ie & self.iff != 0;
         if self.halted && p && !self.stopped {
             self.halted = false;
+            self.woken = 3;
         }
         if self.stopped && self.ie & self.iff & (IRQ_KEYS | IRQ_SIO | 0x2000) != 0 {
             self.stopped = false;
             self.halted = false;
+            self.woken = 2;
         }
         if p && self.ime {
             if self.irq_at == NEVER {
@@ -832,8 +873,13 @@ impl Sys {
     }
     /// Valeur fixée à l'instant `t`.
     fn timer_flush(&mut self, n: usize, t: u64) {
+        let now = self.t;
+        while self.timers[n].at <= t {
+            self.t = self.timers[n].at;
+            self.timer_overflow(n);
+        }
+        self.t = now;
         if self.timers[n].on() && t > self.timers[n].base {
-            let now = self.t;
             self.t = t;
             let v = self.counter(n);
             self.t = now;
@@ -853,13 +899,13 @@ impl Sys {
     }
     fn timer_control(&mut self, n: usize, v: u16) {
         let now = self.t;
-        self.timer_flush(n, now);
+        self.timer_flush(n, now + 1);
         let t = &mut self.timers[n];
         let was = t.on();
         t.ctl = v & 0xC7;
         if t.on() && !was {
             t.value = t.reload as u32;
-            t.base = now + 1;
+            t.base = now + 2;
         } else if t.on() {
             t.base = t.base.max(now);
         }
@@ -951,15 +997,20 @@ impl Sys {
             }
         }
     }
-    fn dma_next(&self) -> u64 {
+    pub fn dma_next(&self) -> u64 {
         self.dma.iter().map(|d| d.at).min().unwrap()
     }
     fn access(&mut self, a: u32, wide: bool, seq: bool) {
+        if (8..16).contains(&(a >> 24)) && !self.dma_cart {
+            self.dma_cart = true;
+            self.dma_lead = self.t - self.dma_start;
+        }
         self.t += self.wait[(a >> 24) as usize & 0xFF][(wide as usize) * 2 + seq as usize] as u64;
-        self.dma_cart |= (8..16).contains(&(a >> 24));
     }
     fn run_dma(&mut self) {
         let start = self.t;
+        self.dma_start = start;
+        self.bus = self.open_bus();
         self.in_dma = true;
         self.t += 1;
         loop {
@@ -992,13 +1043,14 @@ impl Sys {
         let size = if wide { 4 } else { 2 };
         let cart = |a: u32| (8..14).contains(&(a >> 24));
         let both = cart(src) && cart(dst);
-        self.access(src, wide, !first && !both);
+        self.access(src, wide, !first);
         if src >= 0x0200_0000 {
             let v = self.read(src & !(size - 1), size);
             self.dma[n].latch = if wide { v } else { v * 0x1_0001 };
         }
+        self.bus = self.dma[n].latch;
         let v = if wide { self.dma[n].latch } else { self.dma[n].latch >> (8 * (dst & 2)) & 0xFFFF };
-        self.access(dst, wide, !first);
+        self.access(dst, wide, !first || both);
         self.write(dst & !(size - 1), size, v);
         let d = &mut self.dma[n];
         if d.ctl & 0x8000 == 0 {
@@ -1040,11 +1092,25 @@ impl Sys {
 
     fn sio_read(&mut self, o: u32) -> u16 {
         let raw = self.raw[o as usize >> 1];
+        // 0 et 1 : normal 8 et 32 bits, 2 : plusieurs consoles, 3 : UART, 4 : broches, 5 : JOY.
+        let mode = match self.raw[0x134 >> 1] >> 14 {
+            2 => 4,
+            3 => 5,
+            _ => self.raw[0x128 >> 1] >> 12 & 3,
+        };
         match o {
-            0x134 => raw & 0xC1FF | 0x800F & 0,
-            0x140 => raw & 0x47,
-            0x158 => raw & 0x30,
-            _ => raw,
+            0x120 | 0x122 if mode == 1 => raw,
+            0x128 => raw & if mode == 3 { 0x7FAF } else { 0x7F8F },
+            0x12A if mode != 3 => raw,
+            0x134 => {
+                raw & match mode {
+                    0 | 1 => 0xC1F5,
+                    5 => 0xC1FC,
+                    _ => 0xC1FF,
+                }
+            }
+            0x140 => raw & 0x40,
+            _ => 0,
         }
     }
     fn sio_write(&mut self, o: u32, v: u16) {
@@ -1054,7 +1120,7 @@ impl Sys {
                 let mode = v >> 12 & 3;
                 if rcnt & 0x8000 == 0 && mode < 2 && v & 0x81 == 0x81 && self.sio_at == NEVER {
                     let bits = if mode == 0 { 8 } else { 32 };
-                    self.sio_at = self.t + bits * if v & 2 != 0 { 8 } else { 64 };
+                    self.sio_at = self.t + 9 + bits * if v & 2 != 0 { 8 } else { 64 };
                 }
                 if v & 0x80 == 0 {
                     self.sio_at = NEVER;

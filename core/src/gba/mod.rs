@@ -112,6 +112,7 @@ fn at<'a>(c: *mut Arm) -> &'a mut Gba {
         g.sys.t = g.t0 + (*c).now as u64;
         g.sys.at = (*c).at;
         g.sys.thumb = (*c).t != 0;
+        g.sys.masked = (*c).ctl & 0x80 != 0;
         g
     }
 }
@@ -119,6 +120,7 @@ extern "C" fn h_read(c: *mut Arm, a: u32, size: u32, _: u32) -> u32 {
     let g = at(c);
     // Le cycle interne qui suit la lecture est déjà compté.
     g.sys.t -= 1;
+    g.due();
     let v = g.sys.read(a, size);
     if g.verify {
         g.log.push(Access::Read(a & !(size - 1), size, v));
@@ -130,23 +132,37 @@ extern "C" fn h_write(c: *mut Arm, a: u32, size: u32, v: u32) -> u32 {
     if g.verify {
         g.log.push(Access::Write(a & !(size - 1), size, v));
     }
+    g.due();
     g.sys.write(a, size, v);
     std::mem::take(&mut g.sys.stop) as u32
 }
+/// Accès multiple à cheval sur deux régions : le code traduit a compté tout dans la première.
+fn cross(c: *mut Arm, a: u32, count: u32) {
+    let last = a.wrapping_add(4 * (count - 1));
+    if a >> 24 != last >> 24 {
+        let g = at(c);
+        let w = |a: u32| g.sys.wait[(a >> 24) as usize];
+        let n = (0..count).filter(|k| a.wrapping_add(4 * k) >> 24 != a >> 24).count() as u64;
+        let more = w(last)[2] as u64 + (n - 1) * w(last)[3] as u64;
+        g.t0 += more.saturating_sub(n * w(a)[3] as u64);
+    }
+}
 extern "C" fn h_ldm(c: *mut Arm, a: u32, count: u32, _: u32) -> u32 {
+    cross(c, a, count);
     for k in 0..count {
-        let v = h_read(c, (a & !3).wrapping_add(4 * k), 4, 0);
+        let v = h_read(c, a.wrapping_add(4 * k), 4, 0);
         // SAFETY : processeur du bloc en cours.
         unsafe { (*c).tmp[k as usize] = v };
     }
     0
 }
 extern "C" fn h_stm(c: *mut Arm, a: u32, count: u32, _: u32) -> u32 {
+    cross(c, a, count);
     let mut r = 0;
     for k in 0..count {
         // SAFETY : processeur du bloc en cours.
         let v = unsafe { (*c).tmp[k as usize] };
-        r |= h_write(c, (a & !3).wrapping_add(4 * k), 4, v);
+        r |= h_write(c, a.wrapping_add(4 * k), 4, v);
     }
     r
 }
@@ -255,7 +271,7 @@ impl Gba {
             singles_run: 0,
             frames: 0,
             verify: false,
-            slow_map: Vec::new(),
+            slow_map: vec![SLOW; 1 << 18],
             log: Vec::new(),
             mismatches: 0,
             report: Vec::new(),
@@ -528,6 +544,11 @@ impl Gba {
 
     // --- Exécution ---
 
+    /// Accès en direct, ou tous par les routines.
+    fn set_maps(&mut self, slow: bool) {
+        let maps = [0, 1, 2].map(|k| if slow { self.slow_map.as_ptr() } else { self.sys.maps[k].as_ptr() });
+        [self.cpu.read_map, self.cpu.write_map, self.cpu.write8_map] = maps;
+    }
     /// Saut payé : deux mots de code lus à l'arrivée, préchargement reparti.
     fn refill(&mut self) {
         let t = self.timing(self.cpu.r[15] | self.cpu.t);
@@ -540,15 +561,34 @@ impl Gba {
         let cart = std::mem::take(&mut self.sys.dma_cart);
         let t = self.timing(self.cpu.r[15] | self.cpu.t);
         if t.prefetch {
+            if cart {
+                // Coupé au dernier cycle d'un demi-mot : un cycle perdu.
+                let l = self.cpu.lead as i32 + self.sys.dma_lead as i32;
+                let h = if self.cpu.t != 0 { t.s } else { t.s / 2 } as i32;
+                self.sys.t += (l < t.cap(self.cpu.t != 0) && (l + 1).rem_euclid(h) == 0) as u64;
+            }
             self.cpu.lead = if cart { -(t.n as i32) } else { (self.cpu.lead as i32 + n as i32).min(t.cap(self.cpu.t != 0)) } as u32;
         } else if t.rom && cart {
             self.cpu.lead = 1;
         }
     }
 
+    /// Accès après l'échéance d'un événement : un DMA passe d'abord, le processeur attend.
+    fn due(&mut self) {
+        if self.sys.next < self.sys.t {
+            let t = self.sys.t;
+            self.sys.t = t - 1;
+            self.sys.events();
+            self.t0 += self.sys.t - (t - 1);
+            self.sys.t += 1;
+        }
+    }
+
     /// Un bloc, ou une attente jusqu'au prochain événement.
     fn step(&mut self) {
         if self.sys.t >= self.sys.next {
+            self.sys.thumb = self.cpu.t != 0;
+            self.sys.at = self.cpu.r[15].wrapping_sub(if self.sys.thumb { 2 } else { 4 });
             self.sys.events();
             if self.sys.stolen != 0 {
                 self.after_dma();
@@ -558,10 +598,14 @@ impl Gba {
             self.sys.t = self.sys.t.max(self.sys.next);
             return;
         }
+        self.sys.t += std::mem::take(&mut self.sys.woken);
         let masked = self.cpu.ctl & 0x80 != 0;
         if !masked && self.sys.irq_at <= self.sys.t {
+            // Un mot de code lu pour rien, puis le vecteur.
+            let t = self.timing(self.cpu.r[15] | self.cpu.t);
+            self.sys.t += if t.prefetch { 1.max(-(self.cpu.lead as i32)) as u64 } else { t.s as u64 };
             self.cpu.take_irq();
-            self.sys.t += 1;
+            self.sys.update_irq();
             self.refill();
             return;
         }
@@ -582,11 +626,14 @@ impl Gba {
             self.lost();
             return;
         };
+        let mut slow = false;
         if s.est as u64 > left {
             let Some(one) = self.find(true) else { return };
             s = one;
             self.cpu.budget = 0;
             self.singles_run += 1;
+            // DMA prêt à partir : il passe avant les accès de cette instruction, tous par les routines.
+            slow = !self.verify && self.sys.dma_next() <= self.sys.next;
         } else {
             self.cpu.budget = (left - s.est as u64).min(1 << 20) as u32 + 1;
         }
@@ -598,12 +645,18 @@ impl Gba {
         self.t0 = self.sys.t;
         let start = self.cpu.r[15];
         let f = s.f.unwrap();
+        if slow {
+            self.set_maps(true);
+        }
         let r = if self.verify {
             self.run_verified(f)
         } else {
             // SAFETY : bloc traduit pour ce processeur.
             unsafe { f(&mut self.cpu as *mut Arm as *mut u8) }
         };
+        if slow {
+            self.set_maps(false);
+        }
         self.sys.t = self.t0 + (r & !PENDING_BIT) as u64;
         if start < 0x4000 && self.cpu.r[15] >= 0x4000 {
             self.sys.bios_latch = self.sys.rd((self.cpu.at + 8 & 0x3FFC) as usize, 4);
@@ -618,7 +671,11 @@ impl Gba {
             }
         }
         if self.cpu.lead == LEAD_JUMP {
+            self.sys.stolen = 0;
+            self.sys.dma_cart = false;
             self.refill();
+        } else if self.sys.stolen != 0 {
+            self.after_dma();
         }
     }
     /// Code hors de toute mémoire : le processeur est arrêté.
@@ -753,11 +810,7 @@ impl Machine for Gba {
     }
     fn set_verify(&mut self, on: bool) {
         self.verify = on;
-        if on {
-            self.slow_map = vec![SLOW; 1 << 18];
-        }
-        let maps = [0, 1, 2].map(|k| if on { self.slow_map.as_ptr() } else { self.sys.maps[k].as_ptr() });
-        [self.cpu.read_map, self.cpu.write_map, self.cpu.write8_map] = maps;
+        self.set_maps(on);
     }
     fn verify_report(&self) -> Vec<String> {
         let mut v = vec![format!("{} blocs différents de l'interpréteur sur {}", self.mismatches, self.blocks_run)];
