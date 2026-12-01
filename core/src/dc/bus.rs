@@ -135,6 +135,7 @@ impl Dc {
                 let p = p & 0x1FF_FFFF;
                 (0..size).fold(0, |v, i| {
                     let at = if p & 0x100_0000 == 0 { (p + i) as usize & (VRAM - 1) } else { pvr::map32(p + i) };
+                    self.pvr.fb_read(at);
                     v | (self.pvr.vram[at] as u32) << (8 * i)
                 })
             }

@@ -2,6 +2,8 @@
 //! et image affichée. La mémoire vidéo est rangée dans l'ordre de la zone 64 bits.
 use std::sync::Arc;
 
+use super::gpu::fb::Fb;
+use super::gpu::{Gpu, Show};
 use super::render::{self, List, Out, Pass, Poly, Pool, Scene, TileJob, Vertex, TILE};
 use super::tex::{Cache, Source, PAGE, VRAM};
 
@@ -115,15 +117,21 @@ pub struct Pvr {
     pub vram: Vec<u8>,
     pub regs: Vec<u32>,
     pub palette: Box<[u32; 1024]>,
-    stamps: Vec<u32>,
-    frame: u32,
+    pub(super) stamps: Vec<u32>,
+    pub(super) frame: u32,
+    /// Dessin par le processeur graphique (None : logiciel) ; images pas encore en mémoire vidéo, et pages
+    /// de mémoire où elles sont.
+    pub gpu: Option<Gpu>,
+    pub(super) fbs: Vec<Fb>,
+    pub(super) fb_pages: Vec<u8>,
+    pub gpu_reads: u64,
     ta: Ta,
     cache: Cache,
     pub pool: Pool,
     /// Dessin en cours : image, réglages de sortie au lancement.
-    pending: Option<(Arc<Out>, usize, usize, Target)>,
+    pending: Option<(Drawn, usize, usize, Target)>,
     /// Tuiles dessinées (64 par ligne) ; vide : toutes.
-    covered: Vec<bool>,
+    pub(super) covered: Vec<bool>,
     yuv: Vec<u8>,
     yuv_block: u32,
     /// Interruptions de Holly à lever.
@@ -139,13 +147,43 @@ pub struct Pvr {
     pub log: bool,
 }
 
-struct Target {
-    ctrl: u32,
-    stride: usize,
-    sof: u32,
-    x_clip: u32,
-    y_clip: u32,
-    scaler: u32,
+pub struct Target {
+    pub ctrl: u32,
+    pub stride: usize,
+    pub sof: u32,
+    pub x_clip: u32,
+    pub y_clip: u32,
+    pub scaler: u32,
+}
+impl Target {
+    /// Taille en sortie : réductions, horizontale par deux, verticale par le facteur 6.10.
+    pub fn out_size(&self, w: usize, h: usize) -> (usize, usize) {
+        let vs = (self.scaler & 0xFFFF) as usize;
+        (if self.scaler >> 16 & 1 != 0 { w / 2 } else { w }, if vs > 0x401 { h * 0x400 / vs } else { h })
+    }
+    pub fn scaled(&self) -> bool {
+        self.scaler >> 16 & 1 != 0 || self.scaler & 0xFFFF > 0x401
+    }
+}
+
+/// Dessin lancé : image du dessinateur logiciel, ou numéro de celle du processeur graphique.
+enum Drawn {
+    Soft(Arc<Out>),
+    Gpu(u64),
+}
+
+/// Réglages du balayage.
+pub struct Scan {
+    pub on: bool,
+    pub inter: bool,
+    pub lines: usize,
+    pub total: usize,
+    pub words: usize,
+    pub pitch: usize,
+    pub w: usize,
+    pub depth: u32,
+    pub concat: u32,
+    pub sof: [u32; 2],
 }
 
 fn fu8(f: f32) -> u32 {
@@ -184,6 +222,10 @@ impl Pvr {
             palette: Box::new([0; 1024]),
             stamps: vec![0; VRAM >> PAGE],
             frame: 1,
+            gpu: None,
+            fbs: Vec::new(),
+            fb_pages: vec![0; VRAM >> PAGE],
+            gpu_reads: 0,
             ta: Ta {
                 list: 8,
                 half: None,
@@ -227,6 +269,7 @@ impl Pvr {
     }
     fn w32(&mut self, a: u32, v: u32) {
         let p = map32(a);
+        self.fb_write(p, 4);
         self.vram[p..p + 4].copy_from_slice(&v.to_le_bytes());
         self.stamps[p >> PAGE] = self.frame;
     }
@@ -234,6 +277,7 @@ impl Pvr {
     pub fn write64(&mut self, a: u32, data: &[u8]) {
         let p = a as usize & (VRAM - 1);
         let n = data.len().min(VRAM - p);
+        self.fb_write(p, n);
         self.vram[p..p + n].copy_from_slice(&data[..n]);
         for k in p >> PAGE..=(p + n.max(1) - 1) >> PAGE {
             self.stamps[k] = self.frame;
@@ -242,6 +286,7 @@ impl Pvr {
     pub fn write32(&mut self, a: u32, data: &[u8]) {
         for (i, b) in data.iter().enumerate() {
             let p = map32(a.wrapping_add(i as u32));
+            self.fb_write(p, 1);
             self.vram[p] = *b;
             self.stamps[p >> PAGE] = self.frame;
         }
@@ -717,7 +762,7 @@ impl Pvr {
         let sof = if scaler >> 17 & 1 != 0 && scaler >> 18 & 1 != 0 { self.reg(FB_W_SOF2) } else { self.reg(FB_W_SOF1) };
         let target = Target { ctrl: self.reg(FB_W_CTRL), stride: (self.reg(FB_W_LINESTRIDE) as usize & 0x1FF) * 8, sof, x_clip: self.reg(FB_X_CLIP), y_clip: self.reg(FB_Y_CLIP), scaler };
         let mut scene = Builder::new(self).build();
-        if target.ctrl & 4 == 0 && scaler >> 16 & 1 == 0 && scaler & 0xFFFF <= 0x401 && scene.tiles.len() * TILE * TILE >= scene.width * scene.height {
+        if self.gpu.is_none() && target.ctrl & 4 == 0 && scaler >> 16 & 1 == 0 && scaler & 0xFFFF <= 0x401 && scene.tiles.len() * TILE * TILE >= scene.width * scene.height {
             scene.pack = Some(target.ctrl);
         }
         self.last_tris = scene.tris.len();
@@ -746,117 +791,65 @@ impl Pvr {
             }
         }
         self.cache.trim(self.frame);
+        if let Some(g) = &mut self.gpu {
+            let (w, h) = (scene.width, scene.height);
+            let id = g.render(Arc::new(scene), Pvr::gpu_take(&target, w, h));
+            self.pending = Some((Drawn::Gpu(id), w, h, target));
+            self.build_time += t.elapsed().as_secs_f64();
+            return;
+        }
         let out = Arc::new(Out::new(scene.width, scene.height, scene.pack.is_some()));
-        self.pending = Some((out.clone(), scene.width, scene.height, target));
+        self.pending = Some((Drawn::Soft(out.clone()), scene.width, scene.height, target));
         self.build_time += t.elapsed().as_secs_f64();
         self.pool.start(Arc::new(scene), out);
     }
 
-    /// Fin du dessin : l'image est écrite en mémoire vidéo.
+    /// Fin du dessin : l'image est écrite en mémoire vidéo (dessin logiciel) ou notée (processeur graphique).
     pub fn finish(&mut self) {
         let Some((out, w, h, t)) = self.pending.take() else { return };
         let start = std::time::Instant::now();
+        let out = match out {
+            Drawn::Soft(o) => o,
+            Drawn::Gpu(id) => {
+                self.gpu_finish(id, w, h, t);
+                self.pack_time += start.elapsed().as_secs_f64();
+                return;
+            }
+        };
         self.pool.wait();
         let waited = start.elapsed().as_secs_f64();
         self.wait_time += waited;
-        let px = out.pixels();
-        let packed = !out.pixels16().is_empty();
-        // Réductions : horizontale par deux, verticale par le facteur 6.10.
-        let half = t.scaler >> 16 & 1 != 0;
-        let vs = (t.scaler & 0xFFFF).max(1) as usize;
-        let out_h = if vs > 0x401 { h * 0x400 / vs } else { h };
-        let out_w = if half { w / 2 } else { w };
-        let (x0, x1) = ((t.x_clip & 0x7FF) as usize, (t.x_clip >> 16 & 0x7FF) as usize);
-        let (y0, y1) = ((t.y_clip & 0x3FF) as usize, (t.y_clip >> 16 & 0x3FF) as usize);
-        let avg = |a: u32, b: u32| ((a >> 1) & 0x7F7F_7F7F) + ((b >> 1) & 0x7F7F_7F7F) + (a & b & 0x0101_0101);
-        let get = |x: usize, y: usize| if half { avg(px[y * w + 2 * x], px[y * w + 2 * x + 1]) } else { px[y * w + x] };
-        let fmt = t.ctrl & 7;
-        let size = match fmt {
-            0..=3 => 2,
-            4 => 3,
-            _ => 4,
-        };
-        let texture = t.sof & 0x100_0000 != 0;
-        let kval = t.ctrl >> 8 & 255;
-        let mut row: Vec<u8> = vec![0; 2560 * 4];
-        let mut line: Vec<u32> = Vec::new();
-        let mut half16: Vec<u16> = Vec::new();
-        let n_x = out_w.min(x1 + 1);
-        if packed {
-            // Déjà converti par les fils.
-            let px = out.pixels16();
-            for y in y0..out_h.min(y1 + 1) {
-                if x0 >= n_x {
-                    break;
-                }
-                let src = &px[y * w + x0..y * w + n_x];
-                let bytes = src.len() * 2;
-                src.iter().zip(row.chunks_exact_mut(2)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()));
-                let a = ((t.sof & 0xFF_FFFC) as usize + y * t.stride + x0 * 2) as u32;
-                if texture {
-                    self.write64(a, &row[..bytes]);
-                } else {
-                    self.write_line(a, &row[..bytes]);
-                }
-            }
+        if out.pixels16().is_empty() {
+            self.store_image(out.pixels(), w, h, &t);
             self.pack_time += start.elapsed().as_secs_f64() - waited;
             return;
         }
+        // Déjà converti par les fils.
+        let (out_w, out_h) = t.out_size(w, h);
+        let (x0, x1) = ((t.x_clip & 0x7FF) as usize, (t.x_clip >> 16 & 0x7FF) as usize);
+        let (y0, y1) = ((t.y_clip & 0x3FF) as usize, (t.y_clip >> 16 & 0x3FF) as usize);
+        let texture = t.sof & 0x100_0000 != 0;
+        let mut row: Vec<u8> = vec![0; 2560 * 4];
+        let n_x = out_w.min(x1 + 1);
+        let px = out.pixels16();
         for y in y0..out_h.min(y1 + 1) {
-            // Pixels de la ligne, réduits au besoin.
-            let src: &[u32] = if !half && vs <= 0x401 {
-                &px[y * w..y * w + w]
-            } else {
-                line.clear();
-                for x in 0..out_w {
-                    line.push(if vs > 0x401 {
-                        let sy = y * vs / 0x400;
-                        avg(get(x, sy.min(h - 1)), get(x, (sy + 1).min(h - 1)))
-                    } else {
-                        get(x, y)
-                    });
-                }
-                &line
-            };
             if x0 >= n_x {
                 break;
             }
-            let src = &src[x0..n_x];
-            let bytes = src.len() * size;
-            match fmt {
-                0..=3 => {
-                    half16.resize(src.len(), 0);
-                    super::render::pack16(t.ctrl, src, &mut half16, x0, y);
-                    half16.iter().zip(row.chunks_exact_mut(2)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()));
-                }
-                4 => src.iter().zip(row.chunks_exact_mut(3)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()[..3])),
-                5 => src.iter().zip(row.chunks_exact_mut(4)).for_each(|(c, o)| o.copy_from_slice(&(c & 0xFF_FFFF | kval << 24).to_le_bytes())),
-                _ => src.iter().zip(row.chunks_exact_mut(4)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes())),
-            }
-            let a = (t.sof & 0xFF_FFFC) as usize + y * t.stride + x0 * size;
-            if !self.covered.is_empty() {
-                // Tuile absente de la liste : pixels gardés.
-                for x in x0..n_x {
-                    let (cx, cy) = (if half { 2 * x } else { x }, if vs > 0x401 { y * vs / 0x400 } else { y });
-                    if !self.covered[cy / 32 * 64 + cx / 32] {
-                        for i in 0..size {
-                            let at = (a + (x - x0) * size + i) as u32;
-                            let p = if texture { at as usize & (VRAM - 1) } else { map32(at) };
-                            row[(x - x0) * size + i] = self.vram[p];
-                        }
-                    }
-                }
-            }
+            let src = &px[y * w + x0..y * w + n_x];
+            let bytes = src.len() * 2;
+            src.iter().zip(row.chunks_exact_mut(2)).for_each(|(c, o)| o.copy_from_slice(&c.to_le_bytes()));
+            let a = ((t.sof & 0xFF_FFFC) as usize + y * t.stride + x0 * 2) as u32;
             if texture {
-                self.write64(a as u32, &row[..bytes]);
+                self.write64(a, &row[..bytes]);
             } else {
-                self.write_line(a as u32, &row[..bytes]);
+                self.write_line(a, &row[..bytes]);
             }
         }
         self.pack_time += start.elapsed().as_secs_f64() - waited;
     }
     /// Écrit une ligne en zone 32 bits : les mots se suivent de 8 en 8 octets.
-    fn write_line(&mut self, a: u32, d: &[u8]) {
+    pub(super) fn write_line(&mut self, a: u32, d: &[u8]) {
         if a & 3 != 0 || (a & 0x3F_FFFF) as usize + d.len() > 0x40_0000 {
             return self.write32(a, d);
         }
@@ -882,25 +875,41 @@ impl Pvr {
         self.reg(SPG_CONTROL) >> 4 & 1 != 0
     }
 
-    /// Image affichée, toujours 640 × 480, 0xAABBGGRR.
-    pub fn scan_out(&self, out: &mut [u32]) {
+    pub fn scan(&self) -> Scan {
         let ctrl = self.reg(FB_R_CTRL);
-        if ctrl & 1 == 0 || self.reg(VO_CONTROL) & 8 != 0 {
-            out.fill(0xFF00_0000);
-            return;
-        }
         let size = self.reg(FB_R_SIZE);
         let words = (size & 0x3FF) as usize + 1;
         let lines = (size >> 10 & 0x3FF) as usize + 1;
         let skip = (size >> 20 & 0x3FF) as usize;
         let depth = ctrl >> 2 & 3;
-        let bytes = [2, 2, 3, 4][depth as usize];
-        let w = words * 4 / bytes;
-        let pitch = (words + skip).wrapping_sub(1) * 4;
         // Entrelacé : deux champs, d'une demi-image chacun.
         let inter = self.interlaced();
-        let total = if inter { lines * 2 } else { lines };
-        let concat = ctrl >> 4 & 7;
+        Scan {
+            on: ctrl & 1 != 0 && self.reg(VO_CONTROL) & 8 == 0,
+            inter,
+            lines,
+            total: if inter { lines * 2 } else { lines },
+            words,
+            pitch: (words + skip).wrapping_sub(1) * 4,
+            w: words * 4 / [2, 2, 3, 4][depth as usize],
+            depth,
+            concat: ctrl >> 4 & 7,
+            sof: [self.reg(FB_R_SOF1), self.reg(FB_R_SOF2)],
+        }
+    }
+    /// Image du processeur graphique à montrer (voir `gpu::fb`).
+    pub fn shown(&self) -> Result<Show, bool> {
+        self.gpu_show()
+    }
+
+    /// Image affichée, toujours 640 × 480, 0xAABBGGRR.
+    pub fn scan_out(&self, out: &mut [u32]) {
+        let Scan { on, inter, total, words, pitch, w, depth, concat, .. } = self.scan();
+        if !on {
+            out.fill(0xFF00_0000);
+            return;
+        }
+        let bytes = [2, 2, 3, 4][depth as usize];
         let mut line = vec![0u32; w.max(1)];
         let mut last = usize::MAX;
         let mut raw: Vec<u8> = Vec::with_capacity(words * 4);
@@ -969,6 +978,12 @@ impl Builder<'_> {
     }
 
     fn texture(&mut self, tsp: u32, tcw: u32) -> Arc<super::tex::Tex> {
+        if !self.p.fbs.is_empty() {
+            let stride = if tcw >> 25 & 3 == 3 && !matches!(tcw >> 27 & 7, 5 | 6) { (self.p.regs[TEXT_CONTROL / 4] as usize & 31) * 32 } else { 0 };
+            if let Some(t) = self.p.fb_texture(tsp, tcw, stride) {
+                return t;
+            }
+        }
         let s = Source { vram: &self.p.vram, palette: &self.p.palette, pal_ctrl: self.p.regs[PAL_RAM_CTRL / 4], text_control: self.p.regs[TEXT_CONTROL / 4], stamps: &self.p.stamps };
         self.p.cache.get(&s, tcw, tsp, self.p.frame)
     }

@@ -11,6 +11,7 @@
 //! opérations atomiques dans le nuanceur de pixels (présentes depuis les Adreno 5xx) ; sans elles, le
 //! dessinateur logiciel sert. Le tampon est borné : la scène est coupée en bandes d'après le nombre de
 //! fragments que ses triangles peuvent donner, jamais tronquée, sauf une tuile qui déborderait seule.
+pub mod fb;
 mod prep;
 #[cfg(test)]
 mod tests;
