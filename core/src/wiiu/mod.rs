@@ -17,6 +17,8 @@ pub mod net;
 pub mod os;
 pub mod osscreen;
 pub mod raster;
+#[cfg(test)]
+mod tests;
 pub mod tex;
 pub mod tile;
 
