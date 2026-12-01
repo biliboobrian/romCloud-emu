@@ -22,6 +22,8 @@ cranelift-codegen = { version = "0.137", default-features = false, features = ["
 cranelift-frontend = "0.137"
 cranelift-native = "0.137"
 pollster = "1"
+# Décompression zstd (images RVZ), en Rust.
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl"] }
 
 [profile.release]
