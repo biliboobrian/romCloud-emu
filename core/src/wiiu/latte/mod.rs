@@ -52,7 +52,8 @@ pub struct Ctx {
     /// Anneaux (nuanceur de géométrie) : mots écrits par fil.
     pub ring: Vec<[V; 4]>,
     pub emitted: Vec<Emit>,
-    pub ring_base: u32,
+    /// VFETCH lit l'anneau (nuanceurs de géométrie et de recopie).
+    pub ring_in: bool,
 }
 
 /// Sommet produit par un nuanceur de géométrie.
@@ -276,7 +277,7 @@ pub fn vtx_op(c: &mut Ctx, v: &isa::Vtx) {
     for k in 0..4 {
         let mut o = [0, 0, 0, one];
         // Tampon en anneau (nuanceur de géométrie) : décalage en octets donné par le registre.
-        if v.buffer >= 159 && v.buffer < 162 {
+        if c.ring_in {
             let at = (c.tin[0][k].wrapping_add(v.offset) / 4) as usize;
             for (i, x) in o.iter_mut().enumerate() {
                 let q = at + i;

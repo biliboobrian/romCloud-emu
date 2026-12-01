@@ -5,6 +5,7 @@ pub mod coreinit;
 pub mod fmath;
 pub mod fs;
 pub mod fsapi;
+pub mod gpu;
 pub mod gx2;
 pub mod heap;
 pub mod latte;
@@ -13,6 +14,7 @@ pub mod mem;
 pub mod misc;
 pub mod os;
 pub mod osscreen;
+pub mod raster;
 pub mod tex;
 pub mod tile;
 

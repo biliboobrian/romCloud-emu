@@ -108,6 +108,8 @@ pub struct Program {
     pub cf: Vec<Cf>,
     /// Constantes lues : nombre par bloc, par banque.
     pub blocks: [u32; 16],
+    /// Banques lues par indice relatif.
+    pub rel_blocks: u32,
     pub cfile: bool,
     pub rel_gpr: bool,
     pub kill: bool,
@@ -271,6 +273,11 @@ fn decode_alu(words: &[u32], at: usize, slots: usize, k: [(u32, u32, u32); 2], p
                     253 => lits = lits.max(s.chan + 1),
                     256..=511 => p.cfile = true,
                     _ => {}
+                }
+            }
+            for s in o.src.iter().take(n) {
+                if s.rel && s.sel >= 0x1_0000 {
+                    p.rel_blocks |= 1 << (s.sel >> 12 & 15);
                 }
             }
             for s in o.src.iter_mut().skip(n) {
