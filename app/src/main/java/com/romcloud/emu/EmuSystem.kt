@@ -367,7 +367,9 @@ object Systems {
     )
 
     /** Bits du doigt posé en ([x], [y]) de l'écran tactile (0 à 1). */
-    fun touchMask(system: EmuSystem, x: Float, y: Float): Int = if (system.touchFull) {
+    fun touchMask(system: EmuSystem, x: Float, y: Float): Int = if (system.id == WIIU.id) {
+        (1 shl 15) or ((x * 256).toInt().coerceIn(0, 255) shl 16) or ((y * 256).toInt().coerceIn(0, 255) shl 24)
+    } else if (system.touchFull) {
         (1 shl 12) or ((x * 1024).toInt().coerceIn(0, 1023) shl 13) or ((y * 512).toInt().coerceIn(0, 511) shl 23)
     } else (1 shl 12) or ((x * 256).toInt().coerceIn(0, 255) shl 13) or ((y * 192).toInt().coerceIn(0, 191) shl 21)
 
@@ -801,7 +803,68 @@ object Systems {
         touchFull = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP, VITA)
+    /**
+     * Wii U (bits de core/src/wiiu) : programmes libres ou déjà en clair. La croix de la manette virtuelle
+     * pousse le stick gauche (quartets signés, sans bit commun entre deux sens opposés).
+     */
+    val WIIU = EmuSystem(
+        id = "wiiu",
+        name = "Wii U",
+        shortName = "WIIU",
+        extensions = listOf("rpx", "wuhb", "elf"),
+        buttons = listOf(
+            PadButton("A", "A", 1),
+            PadButton("B", "B", 2),
+            PadButton("X", "X", 4),
+            PadButton("Y", "Y", 8),
+            PadButton("PLUS", "+", 16),
+            PadButton("MINUS", "−", 32),
+            PadButton("DUP", "D↑", 64),
+            PadButton("DDOWN", "D↓", 128),
+            PadButton("DLEFT", "D←", 256),
+            PadButton("DRIGHT", "D→", 512),
+            PadButton("L", "L", 1024),
+            PadButton("R", "R", 2048),
+            PadButton("ZL", "ZL", 4096),
+            PadButton("ZR", "ZR", 8192),
+            PadButton("HOME", "HOME", 16384),
+            PadButton("RIGHT", "→", 6 shl 16),
+            PadButton("LEFT", "←", 9 shl 16),
+            PadButton("DOWN", "↓", 6 shl 20),
+            PadButton("UP", "↑", 9 shl 20),
+        ),
+        pad = PadLayout(face = listOf("Y", "B", "X", "A"), center = listOf("MINUS", "PLUS"), shoulders = listOf("L", "R", "ZL", "ZR")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "B",
+            KeyEvent.KEYCODE_BUTTON_B to "A",
+            KeyEvent.KEYCODE_BUTTON_X to "Y",
+            KeyEvent.KEYCODE_BUTTON_Y to "X",
+            KeyEvent.KEYCODE_BUTTON_L1 to "L",
+            KeyEvent.KEYCODE_BUTTON_R1 to "R",
+            KeyEvent.KEYCODE_BUTTON_L2 to "ZL",
+            KeyEvent.KEYCODE_BUTTON_R2 to "ZR",
+            KeyEvent.KEYCODE_BUTTON_START to "PLUS",
+            KeyEvent.KEYCODE_BUTTON_SELECT to "MINUS",
+            KeyEvent.KEYCODE_DPAD_UP to "DUP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DDOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "DLEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "DRIGHT",
+            KeyEvent.KEYCODE_Z to "B",
+            KeyEvent.KEYCODE_X to "A",
+            KeyEvent.KEYCODE_A to "Y",
+            KeyEvent.KEYCODE_S to "X",
+            KeyEvent.KEYCODE_Q to "L",
+            KeyEvent.KEYCODE_W to "R",
+            KeyEvent.KEYCODE_ENTER to "PLUS",
+            KeyEvent.KEYCODE_SHIFT_RIGHT to "MINUS",
+        ),
+        aspect = 1280f / 720f,
+        recompiled = true,
+        touch = true,
+        touchFull = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP, VITA, WIIU)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

@@ -627,7 +627,7 @@ impl App {
         let keys = if g.sys.analog { keys | (self.input.stick.0 as u8 as u32) << 16 | (self.input.stick.1 as u8 as u32) << 24 } else { keys };
         let pen = if g.sys.touch { self.pen(g.sys) } else { 0 };
         // Doigt posé : ses bits prennent la place de ceux des sticks.
-        if pen != 0 { keys & 0xFFF | pen } else { keys }
+        if pen != 0 { keys & if g.sys.id == "wiiu" { 0x7FFF } else { 0xFFF } | pen } else { keys }
     }
 
     /// Stylet : souris au-dessus de la moitié basse de l'image, bouton gauche enfoncé.
@@ -642,11 +642,11 @@ impl App {
             GetClientRect(self.hwnd, &mut rc);
         }
         let (x, y, w, h) = image_rect(rc.right, rc.bottom, sys.aspect);
-        // Toute l'image (PS Vita), ou sa moitié basse (DS).
-        let full = sys.id == "vita";
+        // Toute l'image (PS Vita, Wii U), ou sa moitié basse (DS).
+        let full = sys.id != "nds";
         let (fx, fy) = ((p.x - x) as f32 / w.max(1) as f32, (p.y - y) as f32 / h.max(1) as f32);
         let fy = if full { fy } else { fy * 2.0 - 1.0 };
-        if (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy) { systems::touch_mask(full, fx, fy) } else { 0 }
+        if (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy) { systems::touch_mask(sys, fx, fy) } else { 0 }
     }
 
     /// Une image si c'est l'heure ; sinon attend (en restant à l'écoute des messages).

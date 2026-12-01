@@ -21,6 +21,11 @@ static GLYPHS: [[u8; 5]; 95] = [
     [0x44, 0x64, 0x54, 0x4C, 0x44], [0, 8, 0x36, 0x41, 0], [0, 0, 0x7F, 0, 0], [0, 0x41, 0x36, 8, 0], [0x10, 8, 8, 0x10, 8],
 ];
 
+/// Colonnes d'un caractère ASCII (OSScreen de la Wii U).
+pub fn glyph(c: u8) -> [u8; 5] {
+    GLYPHS[(c.clamp(0x20, 0x7E) - 0x20) as usize]
+}
+
 /// Lettre de base d'un caractère accentué.
 fn base(c: u8) -> u8 {
     match c {

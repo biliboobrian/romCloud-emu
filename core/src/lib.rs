@@ -29,6 +29,7 @@ pub mod sms;
 pub mod snes;
 pub mod system;
 pub mod vk_driver;
+pub mod wiiu;
 pub mod x86;
 pub mod vita;
 pub mod xbox;

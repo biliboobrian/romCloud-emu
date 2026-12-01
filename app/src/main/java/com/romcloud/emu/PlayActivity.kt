@@ -214,7 +214,13 @@ class PlayActivity : Activity() {
         return penId
     }
 
-    private fun buttons(): Int = if (paused) 0 else penMask or padMask or controllers.keyMask or controllers.axisMask
+    private fun buttons(): Int {
+        if (paused) return 0
+        val b = padMask or controllers.keyMask or controllers.axisMask
+        // Doigt posé sur l'écran tactile : ses bits prennent la place de ceux des sticks.
+        val pen = penMask
+        return if (pen == 0) b else pen or (b and if (system.id == "wiiu") 0x7FFF else 0xFFF)
+    }
 
     // --- Menu ---
 

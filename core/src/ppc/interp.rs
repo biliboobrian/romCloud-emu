@@ -214,6 +214,11 @@ impl Cpu {
         let o = Op(op);
         let (d, a, b) = (o.d(), o.a(), o.b());
         match o.pri() {
+            1 if self.cfg.hle => {
+                self.npc = self.s.lr & !3;
+                unsafe { (self.bus.hle)(self.bus.ctx, op) };
+                return Ok(());
+            }
             3 => self.trap(d as u32, self.s.r[a], o.simm())?,
             4 => return self.exec_ps(o),
             7 => self.s.r[d] = self.s.r[a].wrapping_mul(o.simm()),
@@ -798,6 +803,7 @@ impl Cpu {
     }
 
     pub fn read_spr(&mut self, s: usize) -> u32 {
+        let s = self.spr_alias(s);
         match s {
             1 => self.xer(),
             8 => self.s.lr,
@@ -806,6 +812,7 @@ impl Cpu {
             268 | 284 => self.volatile(s, |c| c.tb() as u32),
             269 | 285 => self.volatile(s, |c| (c.tb() >> 32) as u32),
             SPR_PVR => self.cfg.pvr,
+            SPR_UPIR if self.cfg.cores > 1 => self.cfg.core,
             912..=919 if self.cfg.paired => self.gqr[s - 912],
             _ if self.cfg.extra_sprs.contains(&(s as u16)) => self.volatile(s, |c| unsafe { (c.bus.spr)(c.bus.ctx, s as u32, 0, 0) }),
             _ => self.sprs[s],
@@ -813,6 +820,7 @@ impl Cpu {
     }
 
     pub fn write_spr(&mut self, s: usize, v: u32) {
+        let s = self.spr_alias(s);
         match s {
             1 => self.set_xer(v),
             8 => self.s.lr = v,
@@ -831,6 +839,7 @@ impl Cpu {
             284 => self.set_tb(None, Some(v)),
             285 => self.set_tb(Some(v), None),
             SPR_PVR => {}
+            SPR_UPIR if self.cfg.cores > 1 => {}
             SPR_HID2 if self.cfg.paired => {
                 self.sprs[s] = v;
                 self.event |= EV_MODE;

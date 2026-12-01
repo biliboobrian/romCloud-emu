@@ -50,8 +50,11 @@ trait Pipe: Sized {
 impl Pipe for u64 {}
 
 fn machine(ram: &mut Vec<u8>) -> Engine {
+    machine_cfg(ram, Config::GEKKO)
+}
+fn machine_cfg(ram: &mut Vec<u8>, cfg: Config) -> Engine {
     let area = Area { pa: 0, len: ram.len() as u32 - 64, ptr: ram.as_mut_ptr() };
-    let mut c = Cpu::new(Config::GEKKO, vec![area], Bus::default());
+    let mut c = Cpu::new(cfg, vec![area], Bus::default());
     c.sprs[SPR_HID2] = HID2_LSQE | HID2_PSE;
     c.s.msr = MSR_FP;
     c.rebuild(true);
@@ -352,9 +355,9 @@ fn random_op(r: &mut Rng, kind: u32) -> u32 {
 }
 
 /// Blocs au hasard : traduits (une région, avec branchements) et interprétés, puis comparés.
-fn run_random(seed: u64, rounds: u32, kinds: &[u32], exact: bool) -> u64 {
+fn run_random(seed: u64, rounds: u32, kinds: &[u32], exact: bool, cfg: Config) -> u64 {
     let mut ram = vec![0u8; 0x20_0000 + 64];
-    let mut e = machine(&mut ram);
+    let mut e = machine_cfg(&mut ram, cfg);
     e.cpu.exact = exact;
     let mut r = Rng(seed);
     let mut total = 0;
@@ -474,7 +477,8 @@ fn traduit_contre_interprete() {
     for seed in base..base + seeds {
         for (i, k) in families.iter().enumerate() {
             for exact in [false, true] {
-                n += run_random(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed) ^ i as u64, rounds, k, exact);
+                n += run_random(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(seed) ^ i as u64, rounds, k, exact, Config::GEKKO);
+                n += run_random(0xE5B4_E550u64.wrapping_mul(seed) ^ i as u64, rounds / 3, k, exact, Config { core: 1 + (i & 1) as u32, ..Config::ESPRESSO });
             }
         }
     }
@@ -705,4 +709,125 @@ fn traduction_arm64() {
         n += g.instructions;
     }
     eprintln!("ARM64 : {n} instructions, {bytes} octets");
+}
+
+/// Espresso : registres spéciaux du mode utilisateur, numéro de cœur, BAT 4 à 7, par l'interpréteur et traduits.
+#[test]
+fn espresso_registres() {
+    let spr = |s: u32| (s & 31) << 16 | (s >> 5) << 11;
+    let mt = |s: u32, r: u32| 31 << 26 | r << 21 | spr(s) | 467 << 1;
+    let mf = |s: u32, r: u32| 31 << 26 | r << 21 | spr(s) | 339 << 1;
+    for interp in [false, true] {
+        for core in 0..3 {
+            let mut ram = vec![0u8; 0x20_0000 + 64];
+            let mut e = machine_cfg(&mut ram, Config { core, ..Config::ESPRESSO });
+            e.interp = interp;
+            let hid2 = e.cpu.sprs[SPR_HID2];
+            e.cpu.s.r[3] = 0x0707_0504;
+            e.cpu.s.r[4] = 0x1234_5678;
+            e.cpu.s.r[5] = 0x00C0_0000;
+            run_jit(&mut e, 0x1000, &[mt(897, 3), mf(913, 6), mf(897, 7), mf(904, 8), mt(1007, 4), mf(1007, 9), mf(287, 10), mt(905, 4), mf(921, 11), mt(944, 5), mf(944, 12), mt(906, 4), mf(922, 13), B_SELF]);
+            let r = &e.cpu.s.r;
+            assert_eq!((r[6], r[7], r[8], r[9], r[10] >> 16, r[11], r[12], r[13]), (0x0707_0504, 0x0707_0504, hid2, core, 0x7001, 0x1234_5660, 0x00C0_0000, 0x1234_5678), "cœur {core} interp {interp}");
+            // DBAT4 : 0xE000_0000 vers 0x0002_0000 ; mode utilisateur : les copies restent permises, pas les originaux.
+            let words = [mt(568, 14), mt(569, 15), mt(569, 15), 31 << 26 | 16 << 21 | 146 << 1, 34 << 26 | 17 << 21 | 18 << 16 | 5, mf(897, 19), mf(1007, 20), mf(913, 21), B_SELF];
+            e.cpu.s.r[14] = 0xE000_0003;
+            e.cpu.s.r[15] = 0x0002_0002;
+            e.cpu.s.r[16] = MSR_FP | MSR_DR | MSR_PR;
+            e.cpu.s.r[18] = 0xE000_0000;
+            e.cpu.s.r[21] = 77;
+            e.cpu.store(0x2_0004, 4, 0x0011_2233).unwrap();
+            run_jit(&mut e, 0x2000, &words);
+            let r = &e.cpu.s.r;
+            assert_eq!((r[17], r[19], r[20], r[21]), (0x11, 0x0707_0504, core, 77));
+            assert_eq!((e.cpu.s.pc, e.cpu.sprs[SPR_SRR0]), (0x700, 0x2000 + 7 * 4), "mfspr privilégié en mode utilisateur");
+        }
+    }
+}
+
+/// Trois cœurs sur la même mémoire : compteur incrémenté par lwarx/stwcx., tranches de longueurs variées, réservation
+/// perdue au changement de cœur ; puis interruption d'un cœur à l'autre par SCR.
+#[test]
+fn espresso_coeurs() {
+    let code: [u32; 10] = [
+        0x7C60_2028, // lwarx r3, 0, r4
+        0x3863_0001, // addi r3, r3, 1
+        0x7C60_212D, // stwcx. r3, 0, r4
+        0x40A2_FFF4, // bne- -12
+        0x3400_0000 | 5 << 21 | 5 << 16 | 0xFFFF, // addic. r5, r5, -1
+        0x4082_FFEC, // bne -20
+        B_SELF, 0, 0, 0,
+    ];
+    for drop in [true, false] {
+        let mut ram = vec![0u8; 0x20_0000 + 64];
+        let mut cores: Vec<Engine> = (0..3).map(|k| { let mut e = machine_cfg(&mut ram, Config { core: k, ..Config::ESPRESSO }); for (i, w) in code.iter().enumerate() { e.cpu.store(0x1000 + 4 * i as u32, 4, *w as u64).unwrap(); } e.cpu.s.pc = 0x1000; e.cpu.s.r[4] = 0x8000; e.cpu.s.r[5] = 1000; e.interp = true; e }).collect();
+        let mut t = [0u64; 3];
+        let mut r = Rng(0xE55);
+        while cores.iter().any(|e| e.cpu.s.pc != 0x1018) {
+            for k in 0..3 {
+                t[k] += 1 + r.below(7) as u64;
+                if drop {
+                    cores[k].cpu.s.reserve = 0;
+                }
+                cores[k].run(t[k]).unwrap();
+            }
+        }
+        let n = cores[0].cpu.load(0x8000, 4).unwrap();
+        // Sans perte de la réservation, des incréments se perdent : l'essai voit bien le partage.
+        assert_eq!(n == 3000, drop, "{n}");
+    }
+    unsafe fn spr(ctx: *mut c_void, s: u32, v: u32, w: u32) -> u32 {
+        if s as usize == SPR_SCR && w != 0 {
+            *(ctx as *mut u32) |= v;
+        }
+        0
+    }
+    let mut ram = vec![0u8; 0x20_0000 + 64];
+    let mut scr = 0u32;
+    let mut a = machine_cfg(&mut ram, Config { core: 0, ..Config::ESPRESSO });
+    a.cpu.bus = Bus { ctx: &mut scr as *mut u32 as *mut c_void, spr, ..Bus::default() };
+    a.cpu.s.r[3] = 0x4_0000 >> 2;
+    run_jit(&mut a, 0x1000, &[31 << 26 | 3 << 21 | 19 << 16 | 29 << 11 | 467 << 1, B_SELF]);
+    for k in 1..3 {
+        let mut e = machine_cfg(&mut ram, Config { core: k, ..Config::ESPRESSO });
+        e.cpu.store(0x1700, 4, B_SELF as u64).unwrap();
+        e.cpu.store(0x3000, 4, B_SELF as u64).unwrap();
+        e.cpu.s.pc = 0x3000;
+        e.cpu.s.msr |= MSR_EE;
+        e.cpu.ici = scr & 0x4_0000 >> k != 0;
+        e.run(100).unwrap();
+        assert_eq!(e.cpu.s.pc, if k == 2 { 0x1700 } else { 0x3000 });
+    }
+}
+
+/// Noyau simulé : l'opération 1 appelle la machine, qui peut changer tous les registres, et l'exécution continue.
+#[test]
+fn appel_de_la_machine() {
+    unsafe fn hle(ctx: *mut c_void, op: u32) {
+        let c = &mut **(ctx as *mut *mut Cpu);
+        match op & 0xFFFF {
+            7 => c.s.r[3] = c.s.r[3].wrapping_mul(3).wrapping_add(c.s.r[4]),
+            8 => c.npc = 0x1100,
+            _ => {
+                c.stop = true;
+                c.yield_now();
+            }
+        }
+    }
+    for (interp, verify) in [(false, false), (true, false), (false, true)] {
+        let mut ram = vec![0u8; 0x20_0000 + 64];
+        let mut e = machine_cfg(&mut ram, Config { hle: true, ..Config::ESPRESSO });
+        let mut p: *mut Cpu = &mut *e.cpu;
+        e.cpu.bus = Bus { ctx: &mut p as *mut *mut Cpu as *mut c_void, hle, ..Bus::default() };
+        (e.interp, e.verify) = (interp, verify);
+        for (a, w) in [(0x2000, 1 << 26 | 7u32), (0x2004, 1 << 26 | 8), (0x2008, 1 << 26 | 9), (0x1100, 0x3863_0005), (0x1104, 0x4800_0001 | 0x2008 - 0x1104)] {
+            e.cpu.store(a, 4, w as u64).unwrap();
+        }
+        e.cpu.s.r[3] = 5;
+        e.cpu.s.r[4] = 100;
+        let bl = |from: u32, to: u32| 0x4800_0001 | to - from;
+        run_jit(&mut e, 0x1000, &[bl(0x1000, 0x2000), 0x3863_0001, bl(0x1008, 0x2000), bl(0x100C, 0x2004), B_SELF]);
+        assert_eq!(e.cpu.s.r[3], ((5 * 3 + 100) + 1) * 3 + 100 + 5);
+        assert!(e.cpu.stop && e.cpu.s.pc == 0x1108 && e.cpu.now() < 60, "{} {:x} {}", e.cpu.stop, e.cpu.s.pc, e.cpu.now());
+    }
 }

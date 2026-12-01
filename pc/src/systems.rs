@@ -649,12 +649,62 @@ pub const ALL: &[System] = &[
         analog: false,
         disc: true,
     },
+    System {
+        id: "wiiu",
+        name: "Wii U",
+        short: "Wii U",
+        extensions: &["rpx", "wuhb", "elf"],
+        // Bits de core/src/wiiu ; 16-31 : sticks (quartets signés, sans bit commun entre deux sens).
+        buttons: &[
+            b("A", "A", 1),
+            b("B", "B", 2),
+            b("X", "X", 4),
+            b("Y", "Y", 8),
+            b("PLUS", "Plus", 16),
+            b("MINUS", "Moins", 32),
+            b("DUP", "Croix haut", 64),
+            b("DDOWN", "Croix bas", 128),
+            b("DLEFT", "Croix gauche", 256),
+            b("DRIGHT", "Croix droite", 512),
+            b("L", "L", 1024),
+            b("R", "R", 2048),
+            b("ZL", "ZL", 4096),
+            b("ZR", "ZR", 8192),
+            b("HOME", "Home", 16384),
+            b("RIGHT", "Stick gauche droite", 6 << 16),
+            b("LEFT", "Stick gauche gauche", 9 << 16),
+            b("DOWN", "Stick gauche bas", 6 << 20),
+            b("UP", "Stick gauche haut", 9 << 20),
+            b("RRIGHT", "Stick droit droite", 6 << 24),
+            b("RLEFT", "Stick droit gauche", 9 << 24),
+            b("RDOWN", "Stick droit bas", 6 << 28),
+            b("RUP", "Stick droit haut", 9 << 28),
+        ],
+        keys: &[
+            (K_UP, "UP"), (K_DOWN, "DOWN"), (K_LEFT, "LEFT"), (K_RIGHT, "RIGHT"),
+            (PAD_UP, "DUP"), (PAD_DOWN, "DDOWN"), (PAD_LEFT, "DLEFT"), (PAD_RIGHT, "DRIGHT"),
+            (PAD_LS_UP, "UP"), (PAD_LS_DOWN, "DOWN"), (PAD_LS_LEFT, "LEFT"), (PAD_LS_RIGHT, "RIGHT"),
+            (PAD_RS_UP, "RUP"), (PAD_RS_DOWN, "RDOWN"), (PAD_RS_LEFT, "RLEFT"), (PAD_RS_RIGHT, "RRIGHT"),
+            (PAD_A, "B"), (PAD_B, "A"), (PAD_X, "Y"), (PAD_Y, "X"), (PAD_LB, "L"), (PAD_RB, "R"), (PAD_LT, "ZL"), (PAD_RT, "ZR"),
+            (PAD_START, "PLUS"), (PAD_BACK, "MINUS"),
+            (K_I, "RUP"), (K_K, "RDOWN"), (K_J, "RLEFT"), (K_L, "RRIGHT"),
+            (K_Z, "B"), (K_X, "A"), (K_A, "Y"), (K_S, "X"), (K_Q, "L"), (K_W, "R"), (K_ENTER, "PLUS"), (K_RSHIFT, "MINUS"),
+        ],
+        aspect: 1280.0 / 720.0,
+        layers: false,
+        touch: true,
+        analog: false,
+        disc: true,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).
-pub fn touch_mask(full: bool, x: f32, y: f32) -> u32 {
+pub fn touch_mask(sys: &System, x: f32, y: f32) -> u32 {
     let p = |v: f32, n: f32| (v * n).clamp(0.0, n - 1.0) as u32;
-    if full {
+    if sys.id == "wiiu" {
+        return 1 << 15 | p(x, 256.0) << 16 | p(y, 256.0) << 24;
+    }
+    if sys.id == "vita" {
         return 1 << 12 | p(x, 1024.0) << 13 | p(y, 512.0) << 23;
     }
     1 << 12 | p(x, 256.0) << 13 | p(y, 192.0) << 21

@@ -174,7 +174,7 @@ fn is_end(op: u32) -> bool {
         19 => matches!(o.xo10(), 50 | 150),
         31 => match o.xo10() {
             210 | 242 => true,
-            467 => matches!(o.spr(), SPR_HID2 | SPR_HID0 | SPR_WPAR | SPR_SDR1 | 528..=543 | 560..=575),
+            467 => matches!(o.spr(), SPR_HID2 | SPR_HID0 | SPR_WPAR | SPR_SDR1 | 904 | 905 | 528..=543 | 560..=575),
             _ => false,
         },
         63 => matches!(o.xo10(), 38 | 70 | 134 | 711) && !matches!(o.xo5(), 18 | 20 | 21 | 23 | 25 | 26 | 28..=31),
@@ -965,7 +965,27 @@ impl Em<'_> {
         }
         self.flush();
         let (c, o, p) = (self.ctx, self.k(op), self.k(self.pc));
-        self.call(self.sig_interp, H_INTERP, &[c, o, p]);
+        let ev = self.call(self.sig_interp, H_INTERP, &[c, o, p]).unwrap();
+        if op >> 26 == 1 && !self.mode.verify {
+            // Appel de la machine : suite tout de suite, par la table (relue : le mode a pu changer).
+            let (out, go) = (self.cold(), self.b.create_block());
+            self.b.ins().brif(ev, out, &[], go, &[]);
+            self.b.switch_to_block(out);
+            self.b.ins().return_(&[]);
+            self.b.switch_to_block(go);
+            let pc = self.ld(I32, O_PC);
+            self.ctab = self.ld(I64, O_CTAB);
+            let x = self.zx(pc);
+            let i = self.b.ins().ushr_imm_u(x, PAGE as i64);
+            let i = self.b.ins().ishl_imm_u(i, 3);
+            let at = self.b.ins().iadd(self.ctab, i);
+            let l2 = self.b.ins().load(I64, Self::fl(), at, 0);
+            let j = self.b.ins().ishl_imm_u(x, 1);
+            let j = self.b.ins().band_imm_u(j, ((PAGE_WORDS - 1) * 8) as i64);
+            let at = self.b.ins().iadd(l2, j);
+            let f = self.b.ins().load(I64, Self::fl(), at, 0);
+            return self.chain(f);
+        }
         self.b.ins().return_(&[]);
     }
 

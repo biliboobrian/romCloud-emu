@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "ngp", "vita"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "ngp", "vita", "wiiu"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -71,6 +71,9 @@ pub fn set_bios_dir(dir: &Path) {
 
 /// Système d'un disque d'après son contenu (extensions partagées par plusieurs consoles : iso, bin…).
 pub fn detect(path: &Path) -> Option<&'static str> {
+    if crate::wiiu::is_wiiu(path) {
+        return Some("wiiu");
+    }
     if crate::saturn::is_saturn(path) {
         return Some("saturn");
     }
@@ -161,6 +164,7 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
         "saturn" => crate::saturn::Saturn::open_path(path, dir),
         "gc" => Ok(crate::gc::GameCube::open(path, dir)?),
         "vita" => Ok(crate::vita::Vita::open_path(path, dir)?),
+        "wiiu" => Ok(crate::wiiu::WiiU::open(path, dir)?),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }
