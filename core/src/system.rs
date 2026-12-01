@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "wiiu"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -158,6 +158,7 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
         "dc" => crate::dc::Dc::open_path(path, dir),
         "saturn" => crate::saturn::Saturn::open_path(path, dir),
         "gc" => Ok(crate::gc::GameCube::open(path, dir)?),
+        "wiiu" => Ok(crate::wiiu::WiiU::open(path, dir)?),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }
