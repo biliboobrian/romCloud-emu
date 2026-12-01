@@ -1,14 +1,14 @@
 //! Suite pspautotests : exécute des .prx et compare leur sortie à celle relevée sur la console (.expected).
 //!
-//!   psp_tests <dossier tests> <dossier de travail> [filtre ...] [-v] [-q] [--interp] [--verify] [--fast]
+//!   psp_tests <dossier tests> <dossier de travail> [filtre ...] [-v] [-q] [--interp] [--verify]
 //!
-//! -v : première différence ; -q : total par catégorie seulement ; --fast : arithmétique du jeu (pas exacte).
+//! -v : première différence ; -q : total par catégorie seulement.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use romcloud_emu::psp::{vfpu, Psp};
+use romcloud_emu::psp::Psp;
 
 fn find(d: &Path, out: &mut Vec<PathBuf>) {
     let Ok(r) = std::fs::read_dir(d) else { return };
@@ -41,7 +41,6 @@ fn main() {
         let n = t.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
         filters.is_empty() || filters.iter().any(|f| n.contains(f.as_str()))
     });
-    vfpu::EXACT.store(!flag("--fast"), Ordering::Relaxed);
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<(String, bool, String)>> = Mutex::new(Vec::new());
     let jobs = std::env::var("JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize);
@@ -54,7 +53,7 @@ fn main() {
                 let dir = work.join(name.replace('/', "_"));
                 let _ = std::fs::remove_dir_all(dir.join("ms0"));
                 let _ = std::fs::create_dir_all(dir.join("ms0"));
-                let r = std::panic::catch_unwind(|| run(t, &dir, flag("--interp"), flag("--verify"), !flag("--fast")));
+                let r = std::panic::catch_unwind(|| run(t, &dir, flag("--interp"), flag("--verify")));
                 let (out, note) = r.unwrap_or_else(|_| (Vec::new(), "panique".into()));
                 let _ = std::fs::write(dir.join("out.txt"), &out);
                 let exp = norm(&std::fs::read(t.with_extension("expected")).unwrap_or_default());
@@ -97,14 +96,13 @@ fn cut(s: &str) -> String {
     s.chars().take(110).collect()
 }
 
-fn run(t: &Path, dir: &Path, interp: bool, verify: bool, exact: bool) -> (Vec<u8>, String) {
+fn run(t: &Path, dir: &Path, interp: bool, verify: bool) -> (Vec<u8>, String) {
     let mut p = match Psp::empty(Some(dir)) {
         Ok(p) => p,
         Err(e) => return (Vec::new(), e),
     };
     p.log_unknown = std::env::var("LOG").is_ok();
     p.e.interp = interp;
-    p.e.exact = exact;
     if verify {
         p.e.set_verify(true);
     }

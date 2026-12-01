@@ -236,7 +236,8 @@ impl Psp {
         }
     }
     pub fn mutex_release_all(&mut self, th: u32) {
-        let l: Vec<u32> = self.objs.iter().filter_map(|(&id, o)| matches!(o, Obj::Mutex(m) if m.owner == th && m.level > 0).then_some(id)).collect();
+        let mut l: Vec<u32> = self.objs.iter().filter_map(|(&id, o)| matches!(o, Obj::Mutex(m) if m.owner == th && m.level > 0).then_some(id)).collect();
+        l.sort();
         for id in l {
             let m = self.mutex_mut(id).unwrap();
             m.level = 0;
@@ -410,7 +411,8 @@ impl Psp {
         }
     }
     pub fn tls_thread_gone(&mut self, th: u32) {
-        let l: Vec<u32> = self.objs.iter().filter_map(|(&i, o)| matches!(o, Obj::Tls(t) if t.used.contains(&th)).then_some(i)).collect();
+        let mut l: Vec<u32> = self.objs.iter().filter_map(|(&i, o)| matches!(o, Obj::Tls(t) if t.used.contains(&th)).then_some(i)).collect();
+        l.sort();
         for id in l {
             let t = self.tls_mut(id).unwrap();
             for u in t.used.iter_mut().filter(|u| **u == th) {

@@ -148,7 +148,7 @@ impl Mem {
     }
 }
 
-pub const N_HELPERS: usize = 8;
+pub const N_HELPERS: usize = 10;
 
 /// Registres d'un fil d'exécution (gardés à part pour chaque fil).
 #[derive(Clone)]
@@ -200,13 +200,21 @@ pub struct Cpu {
     pub pad: u32,
     /// Quatre mots échangés avec la mémoire hors de la RAM.
     pub tmp: [u32; 4],
+    /// COP0 (registres et registres de contrôle) et autorisation des interruptions (mfic, mtic).
+    pub c0: [u32; 32],
+    pub c0c: [u32; 32],
+    pub ic: u32,
+    /// FCR31 vient d'être lu ou écrit : ses drapeaux sont suivis pendant un moment.
+    pub track: u32,
+    /// Une comparaison c.cond vient d'être exécutée en séquence ; condition d'avant.
+    pub cmp: Option<u32>,
     /// Écritures du bloc en cours (mode vérification) : adresse, taille, ancienne valeur.
     pub log: Vec<(u32, u32, u32)>,
 }
 
 impl Cpu {
     pub fn new(mem: Mem) -> Cpu {
-        Cpu { s: Regs::new(), mem, table: std::ptr::null_mut(), helpers: [0; N_HELPERS], left: 0, event: 0, code: 0, pad: 0, tmp: [0; 4], log: Vec::new() }
+        Cpu { s: Regs::new(), mem, table: std::ptr::null_mut(), helpers: [0; N_HELPERS], left: 0, event: 0, code: 0, pad: 0, tmp: [0; 4], c0: [0; 32], c0c: [0; 32], ic: 1, track: 0, cmp: None, log: Vec::new() }
     }
 }
 
@@ -240,31 +248,52 @@ pub const FOP_MUL: u32 = 2;
 pub const FOP_DIV: u32 = 3;
 pub const FOP_SQRT: u32 = 4;
 
-/// Opération exacte de la FPU dans le mode de FCR31 ; laisse l'appareil dans le mode du code traduit.
-pub fn fpu_op(kind: u32, a: u32, b: u32, fcr31: u32) -> u32 {
+/// Exceptions (mêmes positions que les drapeaux de FCR31, décalés de 2) : I 1, U 2, O 4, Z 8, V 16.
+pub const X_I: u32 = 1;
+pub const X_U: u32 = 2;
+pub const X_O: u32 = 4;
+pub const X_Z: u32 = 8;
+pub const X_V: u32 = 16;
+
+/// Exceptions de l'appareil depuis `set_fp_mode` (qui les remet à zéro).
+#[inline]
+fn fp_flags() -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut v: u32 = 0;
+        unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack)) }
+        (v & 1) << 4 | (v >> 2 & 1) << 3 | (v >> 3 & 1) << 2 | (v >> 4 & 1) << 1 | v >> 5 & 1
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        let v: u64;
+        unsafe { std::arch::asm!("mrs {}, fpsr", out(reg) v, options(nostack)) }
+        let v = v as u32;
+        (v & 1) << 4 | (v >> 1 & 1) << 3 | (v >> 2 & 1) << 2 | (v >> 3 & 1) << 1 | v >> 4 & 1
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    0
+}
+
+fn is_nan(v: u32) -> bool {
+    v & 0x7FFF_FFFF > 0x7F80_0000
+}
+
+/// Opération exacte de la FPU dans le mode de FCR31 : résultat et exceptions. Laisse l'appareil dans le
+/// mode du code traduit.
+pub fn fpu_op(kind: u32, a: u32, b: u32, fcr31: u32) -> (u32, u32) {
     use std::hint::black_box;
-    if fcr31 & 0x0100_0003 == 0 && !vfpu::EXACT.load(std::sync::atomic::Ordering::Relaxed) {
-        // Mode normal : l'opération de l'appareil, comme le code traduit en ligne.
-        let (x, y) = (f32::from_bits(a), f32::from_bits(b));
-        return match kind {
-            0 => x + y,
-            1 => x - y,
-            2 => x * y,
-            3 => x / y,
-            _ => x.sqrt(),
-        }
-        .to_bits();
+    // Un opérande NaN est rendu tel quel (devenu silencieux) et signale une opération invalide.
+    if is_nan(a) {
+        return (a | 0x40_0000, X_V);
     }
-    let nan = |v: u32| v & 0x7FFF_FFFF > 0x7F80_0000;
-    if nan(a) {
-        return a | 0x40_0000;
+    if kind != FOP_SQRT && is_nan(b) {
+        return (b | 0x40_0000, X_V);
     }
-    if kind != FOP_SQRT && nan(b) {
-        return b | 0x40_0000;
-    }
+    let fs = fcr31 & 0x0100_0000 != 0;
     // FS : une somme avec zéro rend l'autre opérande tel quel, même dénormalisé.
-    if fcr31 & 0x0100_0000 != 0 && kind <= 1 && (a << 1 == 0 || b << 1 == 0) && a << 1 != b << 1 {
-        return if b << 1 == 0 { a } else { b ^ kind << 31 };
+    if fs && kind <= 1 && (a << 1 == 0 || b << 1 == 0) && a << 1 != b << 1 {
+        return (if b << 1 == 0 { a } else { b ^ kind << 31 }, 0);
     }
     set_fp_mode(fcr31 & 3);
     let (x, y) = (black_box(f32::from_bits(a)), black_box(f32::from_bits(b)));
@@ -276,53 +305,77 @@ pub fn fpu_op(kind: u32, a: u32, b: u32, fcr31: u32) -> u32 {
         _ => x.sqrt(),
     })
     .to_bits();
-    let exact_tiny = fcr31 & 0x0100_0000 != 0 && r << 1 != 0 && r & 0x7F80_0000 == 0;
-    let min_after = fcr31 & 0x0100_0000 != 0 && r & 0x7FFF_FFFF == 0x0080_0000 && kind >= 2 && kind != 4;
+    let mut x_flags = fp_flags();
     let mut out = r;
-    if r & 0x7FFF_FFFF > 0x7F80_0000 {
+    if is_nan(r) {
         out = 0x7FC0_0000;
-    } else if exact_tiny {
-        out = flush_rounded(r, fcr31);
-    } else if min_after {
-        // Petit avant l'arrondi : mis à zéro même si l'arrondi donne le plus petit normalisé.
-        set_fp_mode(1);
-        let t = black_box(if kind == 2 { x * y } else { x / y }).to_bits();
-        if t & 0x7F80_0000 == 0 {
-            out = flush_rounded(r, fcr31);
+    } else if fs && r << 1 != 0 {
+        // FS : un résultat trop petit avant l'arrondi devient un zéro de son signe, quel que soit l'arrondi.
+        let mut tiny = r & 0x7F80_0000 == 0;
+        if r & 0x7FFF_FFFF == 0x0080_0000 && (kind == 2 || kind == 3) {
+            set_fp_mode(1);
+            let t = black_box(if kind == 2 { x * y } else { x / y }).to_bits();
+            tiny = t & 0x7F80_0000 == 0;
+        }
+        if tiny {
+            out = r & 0x8000_0000;
+            x_flags |= X_U | X_I;
         }
     }
     set_fp_mode(FP_JIT);
-    out
+    (out, x_flags)
 }
 
-/// FS : résultat trop petit remplacé par zéro ou le plus petit normalisé selon l'arrondi.
-fn flush_rounded(r: u32, fcr31: u32) -> u32 {
-    let neg = r & 0x8000_0000;
-    match fcr31 & 3 {
-        2 if neg == 0 => 0x0080_0000,
-        3 if neg != 0 => 0x8080_0000,
-        _ => neg,
+/// Même résultat que `fpu_op` au plus proche sans FS ; les résultats nuls courants sans changer de mode.
+pub fn fpu_near(kind: u32, a: u32, b: u32) -> u32 {
+    let normal = |v: u32| v & 0x7F80_0000 != 0 && v & 0x7F80_0000 != 0x7F80_0000;
+    let zero = |v: u32| v << 1 == 0;
+    match kind {
+        2 if (zero(a) && (normal(b) || zero(b))) || (zero(b) && normal(a)) => (a ^ b) & 0x8000_0000,
+        3 if zero(a) && normal(b) => (a ^ b) & 0x8000_0000,
+        0 | 1 => {
+            let b0 = b;
+            let b = b ^ (kind & 1) << 31;
+            if zero(a) && zero(b) {
+                a & b
+            } else if normal(a) && b == a ^ 0x8000_0000 {
+                0
+            } else if zero(a) && normal(b) {
+                b
+            } else if zero(b) && normal(a) {
+                a
+            } else {
+                fpu_op(kind, a, b0, 0).0
+            }
+        }
+        FOP_SQRT if zero(a) => a,
+        _ => fpu_op(kind, a, b, 0).0,
     }
 }
 
-/// Conversion en entier ; mode : 0 proche, 1 zéro, 2 haut, 3 bas.
-pub fn cvt_w(v: u32, mode: u32) -> u32 {
-    if v & 0x7FFF_FFFF > 0x7F80_0000 {
-        return 0x7FFF_FFFF;
+/// Exceptions d'une opération notées dans FCR31 : cause remplacée, drapeaux cumulés.
+pub fn fpu_flags(s: &mut Regs, x: u32) {
+    s.fcr31 = s.fcr31 & !0x1_F000 | x << 12 | x << 2;
+}
+
+/// Conversion en entier ; mode : 0 proche, 1 zéro, 2 haut, 3 bas. Résultat et exceptions.
+pub fn cvt_w(v: u32, mode: u32) -> (u32, u32) {
+    if is_nan(v) {
+        return (0x7FFF_FFFF, X_V);
     }
     let neg = v >> 31 != 0;
     let e = ((v >> 23) & 0xFF) as i32;
     if e == 0 {
         // Dénormalisés (l'appareil peut les mettre à zéro) : arrondi à la main.
-        return if v << 1 == 0 {
-            0
-        } else {
-            match mode {
-                2 if !neg => 1,
-                3 if neg => u32::MAX,
-                _ => 0,
-            }
+        if v << 1 == 0 {
+            return (0, 0);
+        }
+        let r = match mode {
+            2 if !neg => 1,
+            3 if neg => u32::MAX,
+            _ => 0,
         };
+        return (r, X_I);
     }
     let x = f32::from_bits(v) as f64;
     let r = match mode {
@@ -332,41 +385,48 @@ pub fn cvt_w(v: u32, mode: u32) -> u32 {
         _ => x.floor(),
     };
     if r >= 2147483648.0 {
-        0x7FFF_FFFF
+        (0x7FFF_FFFF, X_V)
     } else if r < -2147483648.0 {
-        0x8000_0000
+        (0x8000_0000, X_V)
     } else {
-        r as i32 as u32
+        (r as i32 as u32, (r != x) as u32 * X_I)
     }
 }
 
 /// Entier en flottant, dans le mode d'arrondi de FCR31.
-pub fn cvt_s(v: u32, fcr31: u32) -> u32 {
-    set_fp_mode(fcr31 & 3);
-    let r = std::hint::black_box(std::hint::black_box(v as i32) as f32).to_bits();
-    // `as f32` peut être calculé à la compilation au plus proche : les cas inexacts sont refaits.
-    let out = if v as i32 as f64 == f32::from_bits(r) as f64 {
-        r
-    } else {
-        std::hint::black_box(std::hint::black_box(v as i32 as f64) as f32).to_bits()
+pub fn cvt_s(v: u32, fcr31: u32) -> (u32, u32) {
+    let n = (v as i32).unsigned_abs();
+    let neg = (v >> 31) << 31;
+    if n == 0 {
+        return (0, 0);
+    }
+    let top = 31 - n.leading_zeros();
+    let e = top + 127;
+    if top <= 23 {
+        return (neg | e << 23 | (n << (23 - top)) & 0x7F_FFFF, 0);
+    }
+    let sh = top - 23;
+    let (q, rem, half) = (n >> sh, n & ((1 << sh) - 1), 1u32 << (sh - 1));
+    let up = match fcr31 & 3 {
+        0 => rem > half || (rem == half && q & 1 != 0),
+        1 => false,
+        2 => neg == 0 && rem != 0,
+        _ => neg != 0 && rem != 0,
     };
-    set_fp_mode(FP_JIT);
-    out
+    // Une retenue passe d'elle-même dans l'exposant.
+    ((neg | (e << 23)).wrapping_add((q & 0x7F_FFFF) + up as u32), (rem != 0) as u32 * X_I)
 }
 
 /// Comparaison de la FPU (bits 0-3 de l'instruction).
-pub fn fpu_cmp(cond: u32, a: u32, b: u32) -> bool {
-    let nan = |v: u32| v & 0x7FFF_FFFF > 0x7F80_0000;
-    if nan(a) || nan(b) {
-        return cond & 1 != 0;
-    }
-    if !vfpu::EXACT.load(std::sync::atomic::Ordering::Relaxed) {
-        let (x, y) = (f32::from_bits(a), f32::from_bits(b));
-        return (cond & 2 != 0 && x == y) || (cond & 4 != 0 && x < y);
+pub fn fpu_cmp(cond: u32, a: u32, b: u32) -> (bool, u32) {
+    if is_nan(a) || is_nan(b) {
+        let quiet = |v: u32| !is_nan(v) || v & 0x40_0000 != 0;
+        let x = if cond & 8 != 0 || !quiet(a) || !quiet(b) { X_V } else { 0 };
+        return (cond & 1 != 0, x);
     }
     // Comparaison entière : exacte aussi pour les dénormalisés.
     let key = |v: u32| if v >> 31 != 0 { -((v & 0x7FFF_FFFF) as i32) } else { v as i32 };
-    (cond & 2 != 0 && key(a) == key(b)) || (cond & 4 != 0 && key(a) < key(b))
+    ((cond & 2 != 0 && key(a) == key(b)) || (cond & 4 != 0 && key(a) < key(b)), 0)
 }
 
 pub fn div(a: u32, b: u32) -> (u32, u32) {
@@ -399,6 +459,11 @@ pub fn is_branch(op: u32) -> bool {
     }
 }
 
+/// Comparaison de la FPU (c.cond.s).
+pub fn is_compare(op: u32) -> bool {
+    op >> 21 == 17 << 5 | 16 && op & 63 >= 48
+}
+
 /// Saut « likely » : créneau annulé si le saut n'est pas pris.
 pub fn is_likely(op: u32) -> bool {
     match op >> 26 {
@@ -426,15 +491,9 @@ impl Cpu {
         }
     }
 
-    /// Exécute une instruction (et son créneau de retard pour un saut) ; rend le nombre d'instructions.
-    pub fn step(&mut self) -> u32 {
-        let pc = self.s.pc;
-        let op = self.mem.r32(pc);
-        if !is_branch(op) {
-            self.s.pc = pc.wrapping_add(4);
-            self.exec(op, pc);
-            return 1;
-        }
+    /// Condition, cible et registre de retour d'un saut en `pc` ; `old` : condition de la FPU d'avant une
+    /// comparaison qui précède immédiatement (pas encore visible).
+    fn eval_branch(&self, op: u32, pc: u32, old: Option<u32>) -> (bool, u32, Option<usize>) {
         let rs = self.s.r[((op >> 21) & 31) as usize];
         let rt = self.s.r[((op >> 16) & 31) as usize];
         let near = pc.wrapping_add(4).wrapping_add(((op & 0xFFFF) as u16 as i16 as i32 as u32) << 2);
@@ -463,22 +522,71 @@ impl Cpu {
             5 | 21 => (rs != rt, near),
             6 | 22 => (rs as i32 <= 0, near),
             7 | 23 => (rs as i32 > 0, near),
-            17 => ((self.s.fcond != 0) == (op & 0x1_0000 != 0), near),
+            17 => ((old.unwrap_or(self.s.fcond) != 0) == (op & 0x1_0000 != 0), near),
             _ => ((self.s.vc[3] >> ((op >> 18) & 7) & 1 != 0) == (op & 0x1_0000 != 0), near),
         };
+        (taken, target, link)
+    }
+
+    /// Exécute une instruction (et son créneau de retard pour un saut) ; rend le nombre d'instructions.
+    pub fn step(&mut self) -> u32 {
+        let pc = self.s.pc;
+        let op = self.mem.r32(pc);
+        let old = self.cmp.take();
+        if !is_branch(op) {
+            self.s.pc = pc.wrapping_add(4);
+            if is_compare(op) {
+                self.cmp = Some(self.s.fcond);
+            }
+            self.exec(op, pc);
+            return 1;
+        }
+        let (taken, target, link) = self.eval_branch(op, pc, old);
         if let Some(r) = link {
             self.set(r, pc.wrapping_add(8));
+        }
+        let spc = pc.wrapping_add(4);
+        let slot = self.mem.r32(spc);
+        if is_branch(slot) {
+            return self.step_double(op, pc, taken, target, slot);
         }
         if !taken && is_likely(op) {
             self.s.pc = pc.wrapping_add(8);
             return 1;
         }
         self.s.pc = if taken { target } else { pc.wrapping_add(8) };
-        let slot = self.mem.r32(pc.wrapping_add(4));
-        // Saut dans un créneau : indéfini, sans effet ici (le traducteur fait de même).
-        if !is_branch(slot) {
-            self.exec(slot, pc.wrapping_add(4));
+        self.exec(slot, spc);
+        2
+    }
+
+    /// Saut dans le créneau d'un autre (règles relevées sur la console).
+    fn step_double(&mut self, outer: u32, pc: u32, taken: bool, target: u32, inner: u32) -> u32 {
+        let spc = pc.wrapping_add(4);
+        let jump = |op: u32| matches!(op >> 26, 0 | 2 | 3);
+        if !taken {
+            if !is_likely(outer) {
+                // Le second saut s'exécute normalement, avec son propre créneau.
+                self.s.pc = spc;
+                return 1;
+            }
+            // Annulé ; un saut inconditionnel saute quand même, sans poser l'adresse de retour.
+            self.s.pc = pc.wrapping_add(8);
+            if jump(inner) {
+                let (_, t, _) = self.eval_branch(inner, spc, None);
+                let d = self.mem.r32(pc.wrapping_add(8));
+                self.s.pc = t;
+                if !is_branch(d) {
+                    self.exec(d, pc.wrapping_add(8));
+                }
+            }
+            return 2;
         }
+        let (t2, to, link) = self.eval_branch(inner, spc, None);
+        if let Some(r) = link {
+            // Retour : la cible du premier si c'est un saut, sinon après le second et son créneau.
+            self.set(r, if jump(outer) { target } else { spc.wrapping_add(8) });
+        }
+        self.s.pc = if t2 && (jump(outer) || !jump(inner)) { to } else { target };
         2
     }
 
@@ -552,12 +660,24 @@ impl Cpu {
             13 => self.set(rt, s | imm),
             14 => self.set(rt, s ^ imm),
             15 => self.set(rt, imm << 16),
-            16 => {
-                // COP0 : seuls quelques registres se lisent (mode noyau des essais).
-                if rs == 0 {
-                    self.set(rt, 0);
+            16 => match rs {
+                0 => self.set(rt, self.c0[rd]),
+                2 => self.set(rt, self.c0c[rd]),
+                4 => self.c0[rd] = t,
+                6 => self.c0c[rd] = t,
+                16..=31 if op & 63 == 24 => {
+                    // eret : ErrorEPC si ERL, sinon EPC ; l'instruction suivante n'est pas exécutée.
+                    if self.c0[12] & 4 != 0 {
+                        self.s.pc = self.c0[30];
+                        self.c0[12] &= !4;
+                    } else {
+                        self.s.pc = self.c0[14];
+                        self.c0[12] &= !2;
+                    }
+                    self.s.ll = 0;
                 }
-            }
+                _ => {}
+            },
             17 => self.cop1(op, rs, rt),
             18 => match rs {
                 3 => {
@@ -568,7 +688,11 @@ impl Cpu {
                 7 => vfpu::write_mtv(&mut self.s, (op & 0xFF) as usize, t),
                 _ => {}
             },
-            28 => {}
+            28 => match op & 63 {
+                36 => self.set(rt, self.ic),
+                38 => self.ic = t,
+                _ => {}
+            },
             31 => match op & 63 {
                 0 => {
                     let size = rd as u32 + 1;
@@ -654,6 +778,9 @@ impl Cpu {
         match rs {
             0 => self.set(rt, self.s.f[fs]),
             2 => {
+                if fs == 31 {
+                    self.track = 1;
+                }
                 let v = match fs {
                     31 => fcr31_read(&self.s),
                     0 => 0x3351,
@@ -665,27 +792,36 @@ impl Cpu {
             6 => {
                 if fs == 31 {
                     let v = self.s.r[rt];
+                    self.track = 1;
                     fcr31_write(&mut self.s, v);
                 }
             }
             16 => {
                 let (a, b) = (self.s.f[fs], self.s.f[rt]);
                 let m = self.s.fcr31;
-                match op & 63 {
-                    k @ 0..=3 => self.s.f[fd] = fpu_op(k, a, b, m),
-                    4 => self.s.f[fd] = fpu_op(FOP_SQRT, a, 0, m),
-                    5 => self.s.f[fd] = a & 0x7FFF_FFFF,
-                    6 => self.s.f[fd] = a,
-                    7 => self.s.f[fd] = a ^ 0x8000_0000,
-                    k @ 12..=15 => self.s.f[fd] = cvt_w(a, k - 12),
-                    36 => self.s.f[fd] = cvt_w(a, m & 3),
-                    c @ 48..=63 => self.s.fcond = fpu_cmp(c & 15, a, b) as u32,
-                    _ => {}
-                }
+                let (r, x) = match op & 63 {
+                    k @ 0..=3 => fpu_op(k, a, b, m),
+                    4 => fpu_op(FOP_SQRT, a, 0, m),
+                    5 => return self.s.f[fd] = a & 0x7FFF_FFFF,
+                    6 => return self.s.f[fd] = a,
+                    7 => return self.s.f[fd] = a ^ 0x8000_0000,
+                    k @ 12..=15 => cvt_w(a, k - 12),
+                    36 => cvt_w(a, m & 3),
+                    c @ 48..=63 => {
+                        let (r, x) = fpu_cmp(c & 15, a, b);
+                        self.s.fcond = r as u32;
+                        return fpu_flags(&mut self.s, x);
+                    }
+                    _ => return,
+                };
+                self.s.f[fd] = r;
+                fpu_flags(&mut self.s, x);
             }
             20 => {
                 if op & 63 == 32 {
-                    self.s.f[fd] = cvt_s(self.s.f[fs], self.s.fcr31);
+                    let (r, x) = cvt_s(self.s.f[fs], self.s.fcr31);
+                    self.s.f[fd] = r;
+                    fpu_flags(&mut self.s, x);
                 }
             }
             _ => {}

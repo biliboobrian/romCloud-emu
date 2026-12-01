@@ -8,13 +8,6 @@ use super::cpu::{Mem, Regs};
 
 const QNAN: u32 = 0x7F80_0001;
 
-/// Arithmétique exacte de la console (produits scalaires, quotients, inverses : arrondis de la VFPU).
-/// Sinon : opérations de l'appareil, comme le code traduit en ligne.
-pub static EXACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn exact() -> bool {
-    EXACT.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// Position dans l'état du registre simple `v` (0-127).
 #[inline]
 pub fn reg(v: usize) -> usize {
@@ -175,36 +168,33 @@ fn signed_nan(a: u32, b: u32, r: f32) -> u32 {
 }
 #[inline]
 pub fn mul(a: u32, b: u32) -> u32 {
-    signed_nan(a, b, fl(a) * fl(b))
+    let r = fl(a) * fl(b);
+    // Trop petit avant l'arrondi : zéro (même règle que la division).
+    if r.to_bits() & 0x7FFF_FFFF == 0x0080_0000 && (fl(a) as f64 * fl(b) as f64).abs() < f32::MIN_POSITIVE as f64 {
+        return (a ^ b) & 0x8000_0000;
+    }
+    signed_nan(a, b, r)
 }
 /// Quotient ; celui qui est trop petit avant l'arrondi est mis à zéro.
 #[inline]
 pub fn div(a: u32, b: u32) -> u32 {
     let r = fl(a) / fl(b);
-    if !exact() {
-        return signed_nan(a, b, r);
-    }
     if r.to_bits() & 0x7FFF_FFFF == 0x0080_0000 && (fl(a) as f64 / fl(b) as f64).abs() < f32::MIN_POSITIVE as f64 {
         return (a ^ b) & 0x8000_0000;
     }
     signed_nan(a, b, r)
 }
 
-/// Somme de quatre produits au plus : précision de la console (produits et somme alignés sur quelques bits
-/// de plus, sans arrondi intermédiaire ; arrondi au plus proche pair).
+/// Somme de quatre produits au plus : chaque produit est tronqué à 24 bits, puis aligné par troncature sur
+/// le plus grand ; la somme est exacte, et arrondie au plus proche (pair).
 pub fn dot(s: &[u32; 4], t: &[u32; 4]) -> u32 {
-    if !exact() {
-        let p = |i: usize| fl(flush((fl(s[i]) * fl(t[i])).to_bits()));
-        let f = |x: f32| fl(x.to_bits());
-        return out(f(f(f(p(0) + p(1)) + p(2)) + p(3)) + 0.0);
-    }
     dot_n(s, t, 4)
 }
 
 fn dot_n(a: &[u32], b: &[u32], n: usize) -> u32 {
     let mut exp = [0i32; 4];
     let mut man = [0i64; 4];
-    let mut max = 0;
+    let mut max = i32::MIN;
     let mut inf = 0u32;
     for i in 0..n {
         let (x, y) = (a[i], b[i]);
@@ -256,12 +246,12 @@ fn dot_n(a: &[u32], b: &[u32], n: usize) -> u32 {
             _ => {}
         }
     }
-    // Sept bits de garde au plus, perdus par troncature.
+    // Aucun bit de garde : ce qui dépasse à droite est perdu.
     let mut sum = 0i64;
     for i in 0..n {
         if man[i] != 0 {
             let d = (max - exp[i]) as u32;
-            let m = man[i].unsigned_abs() << 2;
+            let m = man[i].unsigned_abs();
             let m = if d >= 40 { 0 } else { m >> d } as i64;
             sum += if man[i] < 0 { -m } else { m };
         }
@@ -272,7 +262,7 @@ fn dot_n(a: &[u32], b: &[u32], n: usize) -> u32 {
     let neg = sum < 0;
     let m = sum.unsigned_abs();
     let top = 63 - m.leading_zeros() as i32;
-    let mut e = max + top - 25;
+    let mut e = max + top - 23;
     let shift = top - 23;
     let mut frac = if shift > 0 {
         let q = m >> shift;
@@ -308,7 +298,7 @@ fn key(v: u32) -> i32 {
 }
 #[inline]
 pub fn min(a: u32, b: u32) -> u32 {
-    if if exact() { key(a) < key(b) } else { fl(a) < fl(b) } {
+    if key(a) < key(b) {
         a
     } else {
         b
@@ -316,7 +306,7 @@ pub fn min(a: u32, b: u32) -> u32 {
 }
 #[inline]
 pub fn max(a: u32, b: u32) -> u32 {
-    if if exact() { key(a) > key(b) } else { fl(a) > fl(b) } {
+    if key(a) > key(b) {
         a
     } else {
         b
@@ -430,9 +420,6 @@ pub fn rcp(v: u32) -> u32 {
     if e == 0x7F80_0000 {
         return v & 0x8000_0000;
     }
-    if !exact() {
-        return flush((1.0 / f32::from_bits(v)).to_bits()) & !3;
-    }
     trunc22_bias(1.0 / f32::from_bits(v) as f64)
 }
 
@@ -459,9 +446,6 @@ pub fn sqrt(v: u32) -> u32 {
     }
     if v == 0x7F80_0000 {
         return v;
-    }
-    if !exact() {
-        return f32::from_bits(v).sqrt().to_bits() & !3;
     }
     trunc22((f32::from_bits(v) as f64).sqrt())
 }
@@ -595,7 +579,7 @@ pub fn f2h(v: u32) -> u32 {
     let e = ((v >> 23) & 255) as i32;
     let m = v & 0x7F_FFFF;
     if e == 255 {
-        return s | 0x7C00 | if m != 0 { (m & 0x3FF) | if m & 0x3FF == 0 { 1 } else { 0 } } else { 0 };
+        return s | 0x7C00 | m & 0x3FF;
     }
     let e = e - 112;
     if e >= 31 {
@@ -623,12 +607,8 @@ pub fn h2f(v: u32) -> u32 {
     if e == 31 {
         s | 0x7F80_0000 | m
     } else if e == 0 {
-        if m == 0 {
-            s
-        } else {
-            let k = m.leading_zeros() - 21;
-            s | (113 - k) << 23 | ((m << k) & 0x3FF) << 13
-        }
+        // Dénormalisés mis à zéro.
+        s
     } else {
         s | (e + 112) << 23 | m << 13
     }
@@ -1054,7 +1034,7 @@ fn group0(o: &mut Op, op: u32) {
     }
 }
 
-/// Tirage suivant du générateur : congruentiel, décalages et addition avec retenue.
+/// Tirage suivant du générateur (KISS : congruentiel, décalages et addition avec retenue).
 fn rnd(vc: &mut [u32; 16]) -> u32 {
     let g = |i: usize| vc[8 + i] & 0xFFFF | (vc[12 + i] & 0xFFFF) << 16;
     let (a, b, c, d) = (g(0), g(1), g(2), g(3));
@@ -1067,8 +1047,10 @@ fn rnd(vc: &mut [u32; 16]) -> u32 {
     b ^= b << 13;
     b ^= b >> 17;
     b ^= b << 5;
-    let t = (d << 1) as u64 + c as u64 + e as u64;
-    let (c, d, e) = (d, t as u32, (t >> 32) as u32);
+    // Addition avec retenue ; la retenue est estimée comme dans KISS (Marsaglia).
+    let k = (c >> 2).wrapping_add(d >> 3).wrapping_add(e >> 2);
+    let m = d.wrapping_add(d).wrapping_add(c).wrapping_add(e);
+    let (c, d, e) = (d, m, k >> 30);
     for (i, v) in [a, b, c, d].into_iter().enumerate() {
         vc[8 + i] = v & 0xFFFF;
         vc[12 + i] = v >> 16;
@@ -1091,7 +1073,8 @@ fn group1(o: &mut Op, op: u32) {
         }
         k @ 1..=3 => {
             let mut r = [0; 4];
-            for x in r.iter_mut().take(n) {
+            // Une voie à la fois, de la dernière à la première.
+            for x in r[..n].iter_mut().rev() {
                 let v = rnd(&mut o.s.vc);
                 *x = match k {
                     1 => v,
@@ -1099,7 +1082,7 @@ fn group1(o: &mut Op, op: u32) {
                     _ => 0x4000_0000 | v & 0x7F_FFFF,
                 };
             }
-            o.dst(n, &r);
+            o.dst_serial(n, &r);
         }
         18 => {
             let s = o.src(n);
@@ -1299,19 +1282,17 @@ fn group6(o: &mut Op, op: u32) {
         k @ 4..=15 => {
             let side = (k >> 2) as usize + 1;
             let m = o.matrix(o.vs, side);
+            // Taille plus petite que la matrice : éléments absents nuls, le dernier vaut 1.
             let homog = n < side;
             let mut t = o.raw(o.vt, n.min(side));
             if homog {
-                t = o.raw(o.vt, side);
-                if n + 1 == side {
-                    t[side - 1] = 0x3F80_0000;
-                }
+                t[side - 1] = 0x3F80_0000;
             }
             let mut r = [0; 4];
             for (i, x) in r.iter_mut().enumerate().take(side) {
                 if i + 1 == side {
                     let p = apply(o.s.vc[0], m[i], side);
-                    let pt = if homog && n + 1 == side { o.s.vc[1] & !(3 << (2 * (side - 1))) & !(1 << (7 + side)) | 1 << (2 * (side - 1)) | 1 << (11 + side) } else { o.s.vc[1] };
+                    let pt = if homog { o.s.vc[1] & !(3 << (2 * (side - 1))) & !(1 << (7 + side)) | 1 << (2 * (side - 1)) | 1 << (11 + side) } else { o.s.vc[1] };
                     *x = dot(&p, &apply(pt, t, side));
                 } else {
                     *x = dot(&m[i], &t);
@@ -1490,5 +1471,209 @@ impl Op<'_> {
                 }
             }
         }
+    }
+}
+
+// --- Produits scalaires rapides ---
+
+const fn vec_table(n: usize) -> [[u8; 4]; 128] {
+    let mut t = [[0u8; 4]; 128];
+    let mut v = 0;
+    while v < 128 {
+        let (m, c) = (((v >> 2) & 7) * 16, v & 3);
+        let tr = n > 1 && v & 0x20 != 0;
+        let row = if n == 1 {
+            v >> 5
+        } else if n == 3 {
+            v >> 6 & 1
+        } else {
+            (v >> 5) & 2
+        };
+        let mut i = 0;
+        while i < n {
+            t[v][i] = (if tr { m + ((row + i) & 3) * 4 + c } else { m + c * 4 + ((row + i) & 3) }) as u8;
+            i += 1;
+        }
+        v += 1;
+    }
+    t
+}
+const fn mtx_table(n: usize) -> [[[u8; 4]; 4]; 128] {
+    let mut t = [[[0u8; 4]; 4]; 128];
+    let mut v = 0;
+    while v < 128 {
+        let (m, c) = (((v >> 2) & 7) * 16, v & 3);
+        let tr = v & 0x20 != 0;
+        let row = if n == 3 { v >> 6 & 1 } else { (v >> 5) & 2 };
+        let mut j = 0;
+        while j < n {
+            let mut i = 0;
+            while i < n {
+                t[v][j][i] = (if tr { m + ((row + i) & 3) * 4 + ((c + j) & 3) } else { m + ((c + j) & 3) * 4 + ((row + i) & 3) }) as u8;
+                i += 1;
+            }
+            j += 1;
+        }
+        v += 1;
+    }
+    t
+}
+static VEC: [[[u8; 4]; 128]; 4] = [vec_table(1), vec_table(2), vec_table(3), vec_table(4)];
+static MTX: [[[[u8; 4]; 4]; 128]; 3] = [mtx_table(2), mtx_table(3), mtx_table(4)];
+
+/// Même résultat que `dot`, par des doubles ; cas rares (infinis, NaN, débordements) par `dot`.
+#[inline(always)]
+pub fn dot_fast(a: &[u32; 4], b: &[u32; 4], n: usize) -> u32 {
+    let mut p = [0f64; 4];
+    let mut max = 0u64;
+    let mut special = 0;
+    for i in 0..n {
+        let (x, y) = (a[i], b[i]);
+        let (ex, ey) = (x >> 23 & 255, y >> 23 & 255);
+        special |= (ex == 255) as u32 | (ey == 255) as u32;
+        // Produit exact sur 48 bits ; l'alignement sur le plus grand, plus bas, le tronque à 24 bits au plus.
+        let (fx, fy) = (if ex == 0 { 0.0 } else { f32::from_bits(x) }, if ey == 0 { 0.0 } else { f32::from_bits(y) });
+        let m = (fx as f64 * fy as f64).to_bits();
+        max = max.max(m >> 52 & 0x7FF);
+        p[i] = f64::from_bits(m);
+    }
+    if special != 0 || max >= 1023 + 128 {
+        return dot(a, b);
+    }
+    if max == 0 {
+        return 0;
+    }
+    let inv = f64::from_bits((2069 - max) << 52);
+    let mut sum = 0i32;
+    for x in &p[..n] {
+        // SAFETY : au plus 24 bits.
+        sum += unsafe { (x * inv).to_int_unchecked::<i32>() };
+    }
+    if sum == 0 {
+        return 0;
+    }
+    let r = sum as f64 * f64::from_bits((max - 23) << 52);
+    if r.abs() < f32::MIN_POSITIVE as f64 {
+        return dot(a, b);
+    }
+    (r as f32).to_bits()
+}
+
+/// Famille des produits scalaires, préfixes par défaut : vdot, vhdp, vfad, vavg, vdet.p, vcrsp, vqmul,
+/// vmmul, vtfm et vhtfm. Le reste par `exec`.
+pub fn exec_dot(s: &mut Regs, op: u32) {
+    let n = size(op);
+    if s.pfx != 0 || n == 1 {
+        return exec(s, op);
+    }
+    let (vd, vs, vt) = ((op & 127) as usize, ((op >> 8) & 127) as usize, ((op >> 16) & 127) as usize);
+    const ONE: u32 = 0x3F80_0000;
+    let get = |s: &Regs, v: usize, n: usize| -> [u32; 4] {
+        let r = &VEC[n - 1][v];
+        let mut o = [0; 4];
+        for i in 0..n {
+            o[i] = s.v[(r[i] & 127) as usize];
+        }
+        o
+    };
+    let d1 = reg(vd) & 127;
+    match op >> 26 {
+        25 => match (op >> 23) & 7 {
+            1 => {
+                let (a, b) = (get(s, vs, n), get(s, vt, n));
+                s.v[d1] = dot_fast(&a, &b, n);
+            }
+            4 => {
+                let (mut a, b) = (get(s, vs, n), get(s, vt, n));
+                a[n - 1] = ONE;
+                s.v[d1] = dot_fast(&a, &b, n);
+            }
+            _ => exec(s, op),
+        },
+        52 if (op >> 21) & 31 == 2 => {
+            let a = get(s, vs, n);
+            let c = match ((op >> 16) & 31, n) {
+                (6, _) => ONE,
+                (7, 2) => 0x3F00_0000,
+                (7, 3) => 0x3EAA_AAAB,
+                (7, _) => 0x3E80_0000,
+                _ => return exec(s, op),
+            };
+            s.v[d1] = dot_fast(&a, &[c; 4], n);
+        }
+        60 => match (op >> 21) & 31 {
+            0..=3 => {
+                let (ms, mt, md) = (&MTX[n - 2][vs], &MTX[n - 2][vt], &MTX[n - 2][vd]);
+                let mut o = [[0u32; 4]; 4];
+                let mut a = [[0u32; 4]; 4];
+                for i in 0..n {
+                    for k in 0..n {
+                        a[i][k] = s.v[(ms[i][k] & 127) as usize];
+                    }
+                }
+                for j in 0..n {
+                    let mut b = [0u32; 4];
+                    for k in 0..n {
+                        b[k] = s.v[(mt[j][k] & 127) as usize];
+                    }
+                    for i in 0..n {
+                        o[j][i] = dot_fast(&a[i], &b, n);
+                    }
+                }
+                for j in 0..n {
+                    for i in 0..n {
+                        s.v[(md[j][i] & 127) as usize] = o[j][i];
+                    }
+                }
+            }
+            k @ 4..=15 => {
+                let side = (k >> 2) as usize + 1;
+                if n > side {
+                    return exec(s, op);
+                }
+                let m = &MTX[side - 2][vs];
+                let mut t = get(s, vt, n);
+                if n < side {
+                    t[side - 1] = ONE;
+                }
+                let mut o = [0u32; 4];
+                for i in 0..side {
+                    let mut a = [0u32; 4];
+                    for k in 0..side {
+                        a[k] = s.v[(m[i][k] & 127) as usize];
+                    }
+                    o[i] = dot_fast(&a, &t, side);
+                }
+                let d = &VEC[side - 1][vd];
+                for i in 0..side {
+                    s.v[(d[i] & 127) as usize] = o[i];
+                }
+            }
+            20..=23 if n == 4 => {
+                let (a, b) = (get(s, vs, 4), get(s, vt, 4));
+                const N: u32 = 0x8000_0000;
+                let o = [
+                    dot_fast(&[a[0], a[1], a[2] ^ N, a[3]], &[b[3], b[2], b[1], b[0]], 4),
+                    dot_fast(&[a[0] ^ N, a[1], a[2], a[3]], &[b[2], b[3], b[0], b[1]], 4),
+                    dot_fast(&[a[0], a[1] ^ N, a[2], a[3]], &[b[1], b[0], b[3], b[2]], 4),
+                    dot_fast(&[a[0] ^ N, a[1] ^ N, a[2] ^ N, a[3]], &b, 4),
+                ];
+                let d = &VEC[3][vd];
+                for i in 0..4 {
+                    s.v[(d[i] & 127) as usize] = o[i];
+                }
+            }
+            20..=23 if n == 3 => {
+                // Voies écrites de la dernière à la première, sources relues à chacune.
+                let d = &VEC[2][vd];
+                for i in [2usize, 1, 0] {
+                    let (a, b) = (get(s, vs, 3), get(s, vt, 3));
+                    let (x, y) = [(1, 2), (2, 0), (0, 1)][i];
+                    s.v[(d[i] & 127) as usize] = dot_fast(&[a[x], a[y] ^ 0x8000_0000, 0, 0], &[b[y], b[x], 0, 0], 2);
+                }
+            }
+            _ => exec(s, op),
+        },
+        _ => exec(s, op),
     }
 }
