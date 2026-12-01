@@ -421,9 +421,12 @@ impl Cpu {
         let (ty, sc) = (g & 7, g >> 8 & 63);
         let n = qsize(ty);
         let mut v = [1.0f64.to_bits(); 2];
+        // Les deux éléments sont lus ensemble.
+        let total = if w { n } else { 2 * n };
+        let raw = self.load(ea, total)?;
         for (k, x) in v.iter_mut().enumerate().take(if w { 1 } else { 2 }) {
-            let raw = self.load(ea.wrapping_add(k as u32 * n), n)?;
-            *x = if n == 4 { fpu::to_double(raw as u32) } else { dequant(ty, sc, raw) };
+            let e = raw >> (8 * (total - (k as u32 + 1) * n));
+            *x = if n == 4 { fpu::to_double(e as u32) } else { dequant(ty, sc, e) };
         }
         self.s.f[d] = v;
         Ok(())
@@ -435,12 +438,13 @@ impl Cpu {
         let g = self.gqr[i];
         let (ty, sc) = (g & 7, g >> 8 & 63);
         let n = qsize(ty);
+        let mut all = 0;
         for k in 0..if w { 1 } else { 2 } {
             let x = self.s.f[d][k];
             let raw = if n == 4 { fpu::to_single_ftz(x) as u64 } else { quant(ty, sc, x) };
-            self.store(ea.wrapping_add(k as u32 * n), n, raw)?;
+            all = all << (8 * n) | raw;
         }
-        Ok(())
+        self.store(ea, if w { n } else { 2 * n }, all)
     }
 
     fn exec19(&mut self, o: Op) -> Res {

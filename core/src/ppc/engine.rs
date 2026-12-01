@@ -270,8 +270,11 @@ impl Engine {
         c.replay = Some(log.iter().filter(|l| !matches!(l, Log::Ram(..))).copied().collect());
         c.replay_bad = None;
         for _ in 0..self.counts[&f] {
+            let op = c.fetch(c.s.pc).unwrap_or(0);
             c.step();
-            if c.event & EV_EXC != 0 {
+            // mtmsr rend parfois la main avant la fin du bloc.
+            let left_early = op & 0xFC00_07FE == 0x7C00_0124 && c.s.pc == after.pc;
+            if c.event & EV_EXC != 0 || left_early {
                 break;
             }
         }

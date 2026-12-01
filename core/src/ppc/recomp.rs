@@ -858,7 +858,7 @@ impl Em<'_> {
     }
     /// Suite de l'exécution en `pc` : bloc de la région, ou autre région par la table.
     fn goto(&mut self, pc: u32) {
-        if let Some(&blk) = self.blocks.get(&pc) {
+        if let (Some(&blk), false) = (self.blocks.get(&pc), self.mode.verify) {
             self.flush_fprf();
             if self.idle {
                 // Boucle d'attente : le reste de la tranche est passé d'un coup.
