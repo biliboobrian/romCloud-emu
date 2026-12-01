@@ -116,7 +116,7 @@ fn random() {
     let mut g = Rng(0x9E37_79B9_7F4A_7C15);
     let mut rig = Rig::new();
     let mut bus = Flat::new();
-    let rounds: u32 = std::env::var("SATURN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let rounds: u32 = std::env::var("SATURN_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
     let (mut bad, mut steps, mut loops, mut skipped) = (0u32, 0u32, 0u32, 0u32);
     let mut seen = std::collections::HashSet::new();
     for round in 0..rounds {
@@ -147,7 +147,7 @@ fn random() {
                     op = op & 0x0FFF | if g.next() & 1 == 0 { 0 } else { 0x4000 };
                 }
                 // Boucle vers le début du bloc.
-                if i == 5 && round % 16 == 0 {
+                if i == 5 && round % 16 == 7 && !sh2::delayed(prev) {
                     op = 0x8BF9 ^ (g.next() & 1) << 9;
                 }
                 if sh2::legal(op) && !(sh2::branches(op) && sh2::delayed(prev)) && op != 0x1B {
@@ -187,7 +187,7 @@ fn random() {
             n += 1;
         }
         steps += n;
-        loops += (n > 12) as u32;
+        loops += (n > 8) as u32;
         let (st, cyc) = (m.st.clone(), m.cycles);
         // Programme qui se réécrit ou lit ses propres écritures comme constantes : écarté.
         let own = bus.log[mark..].iter().any(|&a| a >= pc && a < pc + 24 + 1100);
