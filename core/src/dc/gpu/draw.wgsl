@@ -23,10 +23,12 @@ struct Frame {
     fog: array<vec4<u32>, 32>,
     // Plans du fond : w, puis par volume u, v, couleur (3), couleur ajoutée (3).
     bg: array<vec4<f32>, 17>,
+    // Tuiles (64 par ligne) où vont des transparents sensibles aux volumes.
+    mask: array<vec4<u32>, 32>,
 }
 @group(0) @binding(0) var<uniform> f: Frame;
 @group(0) @binding(1) var<storage, read_write> heads: array<atomic<u32>>;
-@group(0) @binding(2) var<storage, read_write> nodes: array<u32>;
+@group(0) @binding(2) var<storage, read_write> nodes: array<vec4<u32>>;
 @group(1) @binding(0) var t0: texture_2d<f32>;
 @group(1) @binding(1) var s0: sampler;
 @group(1) @binding(2) var t1: texture_2d<f32>;
@@ -424,12 +426,9 @@ fn fs_list(i: Two) {
     let p = vec2<u32>(i.pos.xy);
     let old = atomicExchange(&heads[TILES + p.y * f.width + p.x], n);
     let z = select(i.pos.z, f.bd, BG);
-    nodes[n * 4u] = old;
-    nodes[n * 4u + 1u] = bitcast<u32>(z);
-    nodes[n * 4u + 2u] = i.d.w;
-    nodes[n * 4u + 3u] = packed(r.a);
+    nodes[n] = vec4<u32>(old, bitcast<u32>(z), i.d.w, packed(r.a));
     if pair {
-        nodes[n * 4u + 4u] = packed(r.b);
+        nodes[n + 1u] = vec4<u32>(packed(r.b));
     }
 }
 
@@ -445,13 +444,15 @@ fn vs_mark(@location(0) p: vec3<f32>, @location(7) d: vec4<u32>) -> Mark {
 /*TOT*/
 @fragment
 fn fs_mark(i: Mark) {
+    let t = vec2<u32>(i.pos.xy) / f.tile;
+    if (i.n & 7u) == 5u && ((f.mask[t.y >> 1u][((t.y & 1u) << 1u) | (t.x >> 5u)] >> (t.x & 31u)) & 1u) == 0u {
+        return;
+    }
     let n = take(i.pos.xy, 1u);
     if n + 1u >= f.max_nodes {
         return;
     }
     let p = vec2<u32>(i.pos.xy);
     let old = atomicExchange(&heads[TILES + p.y * f.width + p.x], n);
-    nodes[n * 4u] = old;
-    nodes[n * 4u + 1u] = bitcast<u32>(i.pos.z);
-    nodes[n * 4u + 2u] = i.n;
+    nodes[n] = vec4<u32>(old, bitcast<u32>(i.pos.z), i.n, 0u);
 }

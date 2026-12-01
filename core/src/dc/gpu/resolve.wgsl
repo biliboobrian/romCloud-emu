@@ -6,7 +6,7 @@ struct Rect {
     w: u32,
     h: u32,
     // Image : largeur en pixels, finesse, drapeaux (2 : suite d'un autre passage, 4 : profondeur et seconde
-    // image gardées pour le suivant).
+    // image gardées pour le suivant, 8 : des opaques ou perforés en listes).
     width: u32,
     k: u32,
     flags: u32,
@@ -14,7 +14,7 @@ struct Rect {
 }
 @group(0) @binding(0) var<uniform> r: Rect;
 @group(0) @binding(1) var<storage, read_write> heads: array<u32>;
-@group(0) @binding(2) var<storage, read> nodes: array<u32>;
+@group(0) @binding(2) var<storage, read> nodes: array<vec4<u32>>;
 @group(0) @binding(3) var<storage, read> info: array<u32>;
 @group(0) @binding(4) var<storage, read_write> out: array<u32>;
 @group(0) @binding(5) var<storage, read_write> aux: array<u32>;
@@ -23,52 +23,53 @@ struct Rect {
 @group(0) @binding(8) var depth_t: texture_depth_2d;
 
 const N = 24u;
-var<private> kz: array<f32, 24>;
+var<private> kz: array<u32, 24>;
 var<private> kn: array<u32, 24>;
 var<private> ix: array<u32, 24>;
 var<private> count: u32;
 var<private> head: u32;
 var<private> presort: bool;
 
-// Curseur dans l'ordre : rang (peu d'éléments) ou dernière clé rendue.
-struct Cur {
-    pos: u32,
-    z: f32,
-    n: u32,
-    i: u32,
+// Élément : suivant, profondeur, primitive << 3 | phase, couleur. Phases : 0 opaque, 1 volume opaque, 2 fin
+// d'un volume, 3 perforé, 4 transparent, 5 volume transparent.
+fn phase(n: vec4<u32>) -> u32 {
+    return n.z & 7u;
 }
-
-// Phases : 0 opaque, 1 volume opaque, 2 fin d'un volume, 3 perforé, 4 transparent, 5 volume transparent.
-fn inf(i: u32) -> u32 {
-    return info[nodes[i * 4u + 2u]];
+fn inf(n: vec4<u32>) -> u32 {
+    return info[n.z >> 3u];
 }
-fn phase(i: u32) -> u32 {
-    return (inf(i) >> 12u) & 7u;
-}
-fn key(i: u32) -> f32 {
-    switch phase(i) {
-        case 0u: { return -8.0; }
-        case 1u, 2u: { return -7.0; }
-        case 3u: { return -6.0; }
-        case 5u: { return -5.0; }
+// Rang dans l'ordre : phases d'abord, puis profondeur (positive : ses bits sont dans le même ordre).
+fn key(n: vec4<u32>) -> u32 {
+    switch phase(n) {
+        case 0u: { return 1u; }
+        case 1u, 2u: { return 2u; }
+        case 3u: { return 3u; }
+        case 5u: { return 4u; }
         default: {}
     }
-    if presort {
-        return -4.0;
-    }
-    return bitcast<f32>(nodes[i * 4u + 1u]);
+    return select(n.y + 6u, 5u, presort);
 }
-fn less(za: f32, na: u32, zb: f32, nb: u32) -> bool {
+fn less(za: u32, na: u32, zb: u32, nb: u32) -> bool {
     return za < zb || (za == zb && na < nb);
+}
+
+// Curseur dans l'ordre : rang (peu d'éléments) ou dernière clé rendue ; numéro de l'élément et lui-même.
+struct Cur {
+    pos: u32,
+    z: u32,
+    n: u32,
+    i: u32,
+    e: vec4<u32>,
 }
 
 fn gather() {
     count = 0u;
     var i = head;
     while i != 0u {
+        let e = nodes[i];
         if count < N {
-            let z = key(i);
-            let n = nodes[i * 4u + 2u];
+            let z = key(e);
+            let n = e.z >> 3u;
             var j = count;
             while j > 0u && less(z, n, kz[j - 1u], kn[j - 1u]) {
                 kz[j] = kz[j - 1u];
@@ -81,33 +82,37 @@ fn gather() {
             ix[j] = i;
         }
         count += 1u;
-        i = nodes[i * 4u];
+        i = e.x;
     }
 }
 
 fn next(c: Cur) -> Cur {
     if count <= N {
         if c.pos < count {
-            return Cur(c.pos + 1u, 0.0, 0u, ix[c.pos]);
+            let i = ix[c.pos];
+            return Cur(c.pos + 1u, 0u, 0u, i, nodes[i]);
         }
-        return Cur(c.pos, 0.0, 0u, 0u);
+        return Cur(c.pos, 0u, 0u, 0u, vec4<u32>(0u));
     }
     // Plus d'éléments que la table : le suivant est cherché dans toute la liste.
     var best = 0u;
-    var bz = 0.0;
+    var be = vec4<u32>(0u);
+    var bz = 0u;
     var bn = 0u;
     var i = head;
     while i != 0u {
-        let z = key(i);
-        let n = nodes[i * 4u + 2u];
+        let e = nodes[i];
+        let z = key(e);
+        let n = e.z >> 3u;
         if less(c.z, c.n, z, n) && (best == 0u || less(z, n, bz, bn)) {
             best = i;
+            be = e;
             bz = z;
             bn = n;
         }
-        i = nodes[i * 4u];
+        i = e.x;
     }
-    return Cur(0u, bz, bn, best);
+    return Cur(0u, bz, bn, best, be);
 }
 
 fn depth_ok(mode: u32, z: f32, d: f32) -> bool {
@@ -168,10 +173,12 @@ fn blend(b: u32, s: u32) {
 }
 
 // Couleur et mélange d'un élément, dedans ou hors des volumes.
-fn put(i: u32, inside: bool) {
-    let v = inf(i);
-    let in_ = inside && (v & 0x8000u) != 0u;
-    blend(info[nodes[i * 4u + 2u] + u32(in_)] & 255u, nodes[i * 4u + select(3u, 4u, in_)]);
+fn put(i: u32, n: vec4<u32>, v: u32, inside: bool) {
+    if inside && (v & 0x8000u) != 0u {
+        blend(info[(n.z >> 3u) + 1u] & 255u, nodes[i + 1u].x);
+    } else {
+        blend(v & 255u, n.w);
+    }
 }
 
 struct Vols {
@@ -183,13 +190,13 @@ fn volumes(c0_: Cur, depth: f32) -> Vols {
     var c = c0_;
     var s = 0u;
     while c.i != 0u {
-        let ph = phase(c.i);
+        let ph = phase(c.e);
         if ph != 1u && ph != 2u {
             break;
         }
         if ph == 1u {
-            s ^= u32(bitcast<f32>(nodes[c.i * 4u + 1u]) > depth);
-        } else if (inf(c.i) & 0x10000u) == 0u {
+            s ^= u32(bitcast<f32>(c.e.y) > depth);
+        } else if (inf(c.e) & 0x10000u) == 0u {
             s = ((s << 1u) | s) & 2u;
         } else {
             s = s & (s << 1u) & 2u;
@@ -203,10 +210,11 @@ fn inside(z: f32) -> bool {
     var v = 0u;
     var i = head;
     while i != 0u {
-        if phase(i) == 5u {
-            v ^= u32(bitcast<f32>(nodes[i * 4u + 1u]) > z);
+        let e = nodes[i];
+        if phase(e) == 5u {
+            v ^= u32(bitcast<f32>(e.y) > z);
         }
-        i = nodes[i * 4u];
+        i = e.x;
     }
     return v != 0u;
 }
@@ -237,56 +245,61 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
         let t = p / (32u * r.k);
         presort = (tiles[t.y * 64u + t.x] & 1u) != 0u;
         gather();
-        var c = next(Cur(0u, -100.0, 0u, 0u));
-        // Opaques : le dernier fragment qui passe donne la couleur.
-        var tag = 0u;
-        while c.i != 0u && phase(c.i) == 0u {
-            let z = bitcast<f32>(nodes[c.i * 4u + 1u]);
-            let v = inf(c.i);
-            if depth_ok((v >> 8u) & 7u, z, depth) {
-                tag = c.i;
-                if (v & 0x800u) == 0u {
-                    depth = z;
-                }
-            }
-            c = next(c);
-        }
-        let start = c;
-        let vol = volumes(c, depth);
-        c = vol.c;
-        if tag != 0u {
-            put(tag, vol.inside);
-        }
-        if c.i != 0u && phase(c.i) == 3u {
-            tag = 0u;
-            while c.i != 0u && phase(c.i) == 3u {
-                let z = bitcast<f32>(nodes[c.i * 4u + 1u]);
-                if z >= depth {
+        var c = next(Cur(0u, 0u, 0u, 0u, vec4<u32>(0u)));
+        if (r.flags & 8u) != 0u {
+            // Opaques : le dernier fragment qui passe donne la couleur.
+            var tag = 0u;
+            var te = vec4<u32>(0u);
+            while c.i != 0u && phase(c.e) == 0u {
+                let z = bitcast<f32>(c.e.y);
+                let v = inf(c.e);
+                if depth_ok((v >> 8u) & 7u, z, depth) {
                     tag = c.i;
-                    if (inf(c.i) & 0x800u) == 0u {
+                    te = c.e;
+                    if (v & 0x800u) == 0u {
                         depth = z;
                     }
                 }
                 c = next(c);
             }
+            let start = c;
+            let vol = volumes(c, depth);
+            c = vol.c;
             if tag != 0u {
-                put(tag, volumes(start, depth).inside);
+                put(tag, te, inf(te), vol.inside);
+            }
+            if c.i != 0u && phase(c.e) == 3u {
+                tag = 0u;
+                while c.i != 0u && phase(c.e) == 3u {
+                    let z = bitcast<f32>(c.e.y);
+                    if z >= depth {
+                        tag = c.i;
+                        te = c.e;
+                        if (inf(c.e) & 0x800u) == 0u {
+                            depth = z;
+                        }
+                    }
+                    c = next(c);
+                }
+                if tag != 0u {
+                    put(tag, te, inf(te), volumes(start, depth).inside);
+                }
             }
         }
         var any = false;
-        while c.i != 0u && phase(c.i) == 5u {
+        while c.i != 0u && phase(c.e) == 5u {
             any = true;
             c = next(c);
         }
         while c.i != 0u {
-            let z = bitcast<f32>(nodes[c.i * 4u + 1u]);
-            let v = inf(c.i);
+            let z = bitcast<f32>(c.e.y);
+            let v = inf(c.e);
             var pass_ = z >= depth;
             if presort {
                 pass_ = depth_ok((v >> 8u) & 7u, z, depth);
             }
             if pass_ {
-                put(c.i, any && (v & 0x8000u) != 0u && inside(z));
+                put(c.i, c.e, v, any && (v & 0x8000u) != 0u && inside(z));
                 if presort && (v & 0x800u) == 0u {
                     depth = z;
                 }

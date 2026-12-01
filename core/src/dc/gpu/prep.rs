@@ -131,6 +131,8 @@ pub struct PassOut {
     pub bands: Vec<Band>,
     /// Par bande : premier élément de chaque tuile (64 par ligne).
     pub bases: Vec<u32>,
+    /// Opaques ou perforés en listes.
+    pub before: bool,
     pub lists: bool,
     /// Passage entier en listes (chemin long).
     pub slow: bool,
@@ -141,7 +143,6 @@ pub struct PassOut {
     pub tiles: Vec<u32>,
 }
 
-#[derive(Default)]
 pub struct Prep {
     pub verts: Vec<u32>,
     /// Deux mots par primitive (dehors, dedans) : mélange, mode de profondeur, phase.
@@ -150,11 +151,19 @@ pub struct Prep {
     pub passes: Vec<PassOut>,
     pub zscale: f32,
     pub bg: [[f32; 4]; 17],
+    /// Tuiles où vont des transparents sensibles aux volumes (bits, 64 par ligne).
+    pub mask: [u32; 128],
     tex_ids: HashMap<usize, u32>,
     mark: Vec<(u32, u32)>,
     stamp: u32,
-    /// Sommets déjà écrits d'un triangle pour les drapeaux donnés.
+    /// Éléments de listes au plus, par tuile.
     cost: Vec<u64>,
+}
+
+impl Default for Prep {
+    fn default() -> Prep {
+        Prep { verts: Vec::new(), info: Vec::new(), texs: Vec::new(), passes: Vec::new(), zscale: 1.0, bg: [[0.0; 4]; 17], mask: [0; 128], tex_ids: HashMap::new(), mark: Vec::new(), stamp: 0, cost: Vec::new() }
+    }
 }
 
 struct Slot {
@@ -207,6 +216,7 @@ impl Prep {
         self.texs.clear();
         self.tex_ids.clear();
         self.passes.clear();
+        self.mask = [0; 128];
         let max = s.verts.iter().map(|v| v.z).filter(|z| z.is_finite()).fold(s.background_d.max(1.0e-30), f32::max);
         // Puissance de deux : la mise à l'échelle est exacte. Le plus grand reste sous 1.
         self.zscale = (2.0f32).powi(-((max.to_bits() >> 23) as i32 - 126).min(126));
@@ -503,7 +513,7 @@ impl Prep {
 
     /// Nouvelle primitive : mélange des deux volumes, mode de profondeur, phase.
     fn prim(&mut self, p: &Poly, phase: u32, pair: bool, more: u32) -> u32 {
-        let n = self.info.len() as u32;
+        let n = (self.info.len() as u32) << 3 | phase;
         let w = |tsp: u32| tsp >> 24 | (p.isp >> 29) << 8 | (p.isp >> 26 & 1) << 11 | phase << 12 | (pair as u32) << 15 | more;
         self.info.extend([w(p.tsp[0]), w(p.tsp[p.two as usize])]);
         n
@@ -687,7 +697,15 @@ impl Prep {
                     let (x0, x1, y0, y1) = s.tris[t as usize].bounds();
                     let lim = |v: i32, n: u32| (v >> 5).clamp(0, n as i32 / 32 - 1) as u8;
                     let b = clip.unwrap_or([lim(x0, o.w), lim(y0, o.h), lim(x1, o.w), lim(y1, o.h)]);
-                    zone = [zone[0].min(b[0]), zone[1].min(b[1]), zone[2].max(b[2]), zone[3].max(b[3])];
+                    for y in b[1]..=b[3] {
+                        for x in b[0]..=b[2] {
+                            let (px, py) = (x as i32 * 32, y as i32 * 32);
+                            if s.tris[t as usize].touches(px, py, px + 31, py + 31) {
+                                self.mask[y as usize * 2 + (x >> 5) as usize] |= 1 << (x & 31);
+                                zone = [zone[0].min(x), zone[1].min(y), zone[2].max(x), zone[3].max(y)];
+                            }
+                        }
+                    }
                 }
                 for &(t, clip) in &lists[3] {
                     let c = clip.unwrap_or([0, 0, 63, 63]);
@@ -700,12 +718,13 @@ impl Prep {
                     if let Some(r) = self.emit(s, t, 0, n) {
                         // Un volume derrière l'opaque ne contient aucun transparent visible.
                         add!(if early { Pipe::Mark } else { Pipe::MarkAll }, NO_BIND, r, clip);
-                        self.add_cost(s, o, t, clip, 1);
+                        self.add_cost(s, o, t, clip, 1, true);
                     }
                 }
             }
             self.list(s, o, &mut draws, &lists[2], 4, tvols, early, p, &s.tiles);
         }
+        out.before = slow || (punch_list && !lists[4].is_empty());
         out.lists = draws.iter().any(|d| d.pipe.list());
         self.bands(o, &mut out);
         out.draws = draws;
@@ -726,7 +745,7 @@ impl Prep {
             let f = Self::flags(q) | if pair { F_PAIR } else { 0 } | if phase == 3 { F_PT } else { 0 };
             if let Some(r) = self.emit(s, t, f, n) {
                 push(draws, Pipe::List(early), bind, r, clip);
-                self.add_cost(s, o, t, clip, 1 + pair as u64);
+                self.add_cost(s, o, t, clip, 1 + pair as u64, false);
             }
         }
     }
@@ -773,7 +792,7 @@ impl Prep {
             let n = self.prim(&q, 1, false, 0);
             if let Some(r) = self.emit(s, t, 0, n) {
                 push(draws, Pipe::MarkAll, NO_BIND, r, clip);
-                self.add_cost(s, o, t, clip, 1);
+                self.add_cost(s, o, t, clip, 1, false);
             }
             let mode = q.isp >> 29;
             if matches!(mode, 1 | 2) {
@@ -798,7 +817,7 @@ impl Prep {
         }
     }
     /// Éléments que le triangle peut ajouter, au plus, dans chaque tuile.
-    fn add_cost(&mut self, s: &Scene, o: &Opts, t: u32, clip: Option<Tiles>, n: u64) {
+    fn add_cost(&mut self, s: &Scene, o: &Opts, t: u32, clip: Option<Tiles>, n: u64, masked: bool) {
         let tri = &s.tris[t as usize];
         let (x0, x1, y0, y1) = tri.bounds();
         let (x0, y0) = (x0.max(0), y0.max(0));
@@ -815,6 +834,9 @@ impl Prep {
         for y in (y0 >> 5).max(b[1])..=(y1 >> 5).min(b[3]) {
             let h = (y1.min(y * 32 + 31) - y0.max(y * 32) + 1) as u64;
             for x in (x0 >> 5).max(b[0])..=(x1 >> 5).min(b[2]) {
+                if masked && self.mask[y as usize * 2 + (x >> 5) as usize] >> (x & 31) & 1 == 0 {
+                    continue;
+                }
                 if !tri.touches(x * 32, y * 32, x * 32 + 31, y * 32 + 31) {
                     continue;
                 }

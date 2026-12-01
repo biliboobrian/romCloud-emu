@@ -346,7 +346,7 @@ fn whole(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 }
 
 /// Octets de l'uniforme d'une scène (voir `Frame` dans draw.wgsl).
-const FRAME: u64 = 64 + 512 + 17 * 16;
+const FRAME: u64 = 64 + 512 + 17 * 16 + 512;
 
 impl Worker {
     fn new(device: wgpu::Device, queue: wgpu::Queue, limits: wgpu::Limits, feat: wgpu::Features, cache_path: Option<PathBuf>, view: Arc<Mutex<Option<Arc<GpuView>>>>, choices: Choices) -> Worker {
@@ -833,7 +833,7 @@ impl Worker {
         let mut rects = vec![0u8; total * 256];
         let mut at = 0;
         for (i, p) in prep.passes.iter().enumerate() {
-            let flags = if i > 0 { 2 } else { 0 } | if multi { 4 } else { 0 };
+            let flags = if p.before { 8 } else { 0 } | if i > 0 { 2 } else { 0 } | if multi { 4 } else { 0 };
             for b in &p.bands {
                 let v = [b.x0 * k, b.y0 * k, (b.x1 - b.x0) * k, (b.y1 - b.y0) * k, w, k, flags, 0];
                 rects[at..at + 32].copy_from_slice(bytemuck::cast_slice(&v));
@@ -1066,6 +1066,7 @@ impl Worker {
         for (i, v) in prep.bg.iter().flatten().enumerate() {
             u[144 + i] = f(*v);
         }
+        u[144 + 68..].copy_from_slice(&prep.mask);
         self.queue.write_buffer(&self.frame, 0, bytemuck::cast_slice(&u));
     }
 
