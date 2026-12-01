@@ -105,7 +105,7 @@ impl Dsp {
     fn alu_op(&mut self, op: u32) {
         let (a, p) = (self.ac as u32, self.p as u32);
         let hi = self.ac & !0xFFFF_FFFFi64;
-        let mut set = |d: &mut Dsp, r: u32, c: u32| {
+        let set = |d: &mut Dsp, r: u32, c: u32| {
             d.alu = hi | r as i64;
             d.z = (r == 0) as u32;
             d.s = r >> 31;

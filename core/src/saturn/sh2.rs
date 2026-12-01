@@ -307,6 +307,9 @@ impl Sh2 {
         // SAFETY : voir `power`.
         let sys = unsafe { &mut *self.sys };
         let sr = self.sr();
+        if sys.trace && vector < 16 {
+            println!("SH-2 {} : exception {vector}, PC {pc:08X} (bloc {:08X}), PR {:08X}, {:X?}", self.id, self.pc, self.r[PR], &self.r[..16]);
+        }
         let sp = self.r[15].wrapping_sub(8);
         sys.write(self.id, sp.wrapping_add(4), sr, 4);
         sys.write(self.id, sp, pc, 4);
@@ -589,7 +592,7 @@ impl Sh2 {
             0x81 => o.wtcnt,
             0x83 => o.rstcsr | 0x1F,
             0x92 => o.ccr,
-            0xE0 | 0xE1 => h(o.icr),
+            0xE0 | 0xE1 => h(o.icr | 0x8000),
             0xE2 | 0xE3 => h(o.ipra),
             0xE4 | 0xE5 => h(o.vcrwdt),
             _ => o.raw[(a & 0x1FF) as usize],

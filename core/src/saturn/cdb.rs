@@ -511,7 +511,7 @@ impl CdBlock {
                 let lead = self.disc.as_ref().map_or(0, |d| d.lead_out as u32 + 150);
                 match low {
                     0 => self.plain(0, 0x0100 | (lead >> 16) as u16, lead as u16),
-                    1 => self.plain(0, 0x0100, 0x0096),
+                    1 => self.plain(0, 0x0100, 0),
                     _ => self.plain(0, 0xFFFF, 0xFFFF),
                 }
             }

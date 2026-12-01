@@ -677,7 +677,7 @@ impl<'a> Render<'a> {
             let s = (self.reg(0x22) >> 12) as i32 + 1;
             y -= y % s;
         }
-        let (mut sx, mut sy, mut zx, mut zy);
+        let (mut sx, sy, mut zx, zy);
         if n < 2 {
             let o = 0x70 + 0x10 * n;
             let f = |i: usize, m: u32| (self.reg(o + i) & m) << 8 | self.reg(o + i + 2) >> 8;
