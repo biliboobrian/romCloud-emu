@@ -12,6 +12,8 @@ pub fn stub() -> Vec<u8> {
     w[..8].copy_from_slice(&[0xEAFF_FFFE, 0xEAFF_FFFE, 0xEA00_0042, 0xEAFF_FFFE, 0xEAFF_FFFE, 0xEAFF_FFFE, 0xEA00_0038, 0xEAFF_FFFE]);
     // Interruption : appelle le gestionnaire du jeu (03007FFC).
     w[0x40..0x47].copy_from_slice(&[0xE92D_500F, 0xE3A0_0301, 0xE28F_E000, 0xE510_F004, 0xE8BD_500F, 0xE25E_F004, 0xE1B0_F00E]);
+    // Mot relu ensuite sur le bus du BIOS.
+    w[0x47] = 0xE55E_C002;
     // IntrWait : r0 = 1 oublie les anciens drapeaux, r1 = interruptions attendues (drapeaux en 03007FF8).
     // r12 = 04000000 pendant l'attente, comme dans le BIOS : des jeux s'en servent (Bubble Bobble).
     w[0x50..0x69].copy_from_slice(&[
@@ -187,6 +189,7 @@ impl Gba {
             }
             _ => {}
         }
+        self.sys.bios_latch = 0xE3A0_2004;
         self.sys.stop = false;
     }
 
