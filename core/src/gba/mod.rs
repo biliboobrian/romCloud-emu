@@ -498,7 +498,7 @@ impl Gba {
             return Some(s);
         }
         let key = Self::key(pct, &self.timing(pct));
-        if !self.index.contains_key(&key) && !self.saved.contains_key(&key) {
+        if !self.index.contains_key(&key) {
             let n = self.seen.entry(pct).or_insert(0);
             *n += 1;
             if *n < 16 {
