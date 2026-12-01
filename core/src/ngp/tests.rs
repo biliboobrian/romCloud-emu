@@ -13,15 +13,15 @@ pub struct Flat {
     sync: bool,
 }
 impl Flat {
-    fn new() -> Flat {
+    pub fn new() -> Flat {
         Flat { ram: vec![0; 1 << 24], log: Vec::new(), sync: false }
     }
-    fn set(&mut self, a: u32, v: u8) {
+    pub fn set(&mut self, a: u32, v: u8) {
         let a = a & 0xFF_FFFF;
         self.log.push(a);
         self.ram[a as usize] = v;
     }
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         for a in std::mem::take(&mut self.log) {
             self.ram[a as usize] = 0;
         }
@@ -74,6 +74,11 @@ impl Rig {
             self.core.map(a as u32, 256, Some(p), Some(p));
         }
     }
+    /// Le dernier bloc, encore.
+    fn again(&mut self) {
+        let f = self.core.jit.get(0).unwrap();
+        unsafe { f(&mut *self.core as *mut _ as *mut u8) };
+    }
     fn block(&mut self, limit: usize) -> u32 {
         self.runs += 1;
         if self.runs % 4000 == 0 {
@@ -94,9 +99,9 @@ impl Rig {
     }
 }
 
-struct Rng(u64);
+pub struct Rng(pub u64);
 impl Rng {
-    fn next(&mut self) -> u32 {
+    pub fn next(&mut self) -> u32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -160,11 +165,12 @@ fn to_state(v: &[u32]) -> State {
 }
 
 /// Différences entre deux états : (registres hors drapeaux et mémoire, drapeaux qui diffèrent).
-fn diff(got: &State, want: &State) -> (bool, u32) {
+fn diff(got: &State, want: &State, excluded: u32) -> (bool, u32) {
     let mut other = got.pc & 0xFF_FFFF != want.pc || got.halted != want.halted;
     let mut flags = 0;
     for i in 0..REGS {
-        if got.r[i] != want.r[i] {
+        let m = if i == INTNEST { 0xFFFF } else { u32::MAX };
+        if got.r[i] & m != want.r[i] & m {
             if (CF..=SF).contains(&i) {
                 flags |= 1 << (i - CF);
             } else {
@@ -172,7 +178,36 @@ fn diff(got: &State, want: &State) -> (bool, u32) {
             }
         }
     }
-    (other, flags)
+    (other, flags & !excluded)
+}
+
+/// Drapeaux écartés : V de DIV et DIVS (le manuel le tire du quotient, ares du reste) ; voir `division`.
+fn excluded(family: &str) -> u32 {
+    if family.contains("_DIV") {
+        1 << (VF - CF)
+    } else {
+        0
+    }
+}
+
+/// Vecteurs écartés, où ares s'éloigne du manuel ou code ce qu'il ne définit pas.
+fn skipped(family: &str, op: &[u8], st: &State) -> bool {
+    let last = *op.last().unwrap();
+    let a = st.r[st.r[RFP] as usize * 4] as u8;
+    // LDI, CPI... : définis pour (R) seulement.
+    let block = ["_LDI", "_LDD", "_CPI", "_CPD"].iter().any(|b| family.ends_with(b) || family.ends_with(&format!("{b}R")));
+    (block && (op[0] >= 0xC0 || op[0] & 8 != 0))
+        // (-R), (R+) : pas 3 indéfini.
+        || (op[0] >= 0xC0 && op[0] & 15 >= 4 && op[0] & 15 <= 5 && op[1] & 3 == 3)
+        // MDEC : ares teste (r & m) == m, le manuel r mod # = 0 ; MINC2, MINC4 : bits sous le pas ignorés.
+        || family.contains("MDEC")
+        || family.contains("MINC2")
+        || family.contains("MINC4")
+        // STCF : numéro de bit non réduit à 4 bits.
+        || (family.starts_with("REG") && family.ends_with("STCF_IMM") && last & 0xF0 != 0)
+        || (family.contains("STCF_A") && a & 0xF0 != 0)
+        // DMAM3 (2E) : range dans l'octet suivant.
+        || (family.starts_with("REG_B") && family.contains("LDC") && last == 0x2E)
 }
 
 #[derive(Default, Clone)]
@@ -181,6 +216,7 @@ struct Tally {
     bad: u32,
     flags_only: u32,
     flags: u32,
+    skipped: u32,
     sample: Option<String>,
 }
 
@@ -202,7 +238,17 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
         if k >= limit {
             continue;
         }
-        let (st, want) = (to_state(&a), to_state(&b));
+        let (st, mut want) = (to_state(&a), to_state(&b));
+        if skipped(&family, &op, &st) {
+            t.skipped += 1;
+            continue;
+        }
+        // Manuel : Z prend le complément du bit ; ares range le bit lui-même.
+        if family.contains("TSET") {
+            want.r[ZF] ^= 1;
+        }
+        let start = st.pc;
+        let repeat = ["LDIR", "LDDR", "CPIR", "CPDR"].iter().any(|f| family.ends_with(f));
         let (got, mem, touched) = if jit {
             for &(x, v) in &ra {
                 rig.bus.set(x, v as u8);
@@ -211,6 +257,12 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
             rig.core.st = st;
             (rig.core.st.read_map, rig.core.st.write_map, rig.core.st.helpers) = maps;
             rig.block(1);
+            // Transferts et recherches répétés : une itération par bloc.
+            let mut left = 70_000;
+            while repeat && rig.core.st.pc == start && left > 0 {
+                left -= 1;
+                rig.again();
+            }
             let m: Vec<u8> = rb.iter().map(|&(x, _)| rig.bus.ram[x as usize]).collect();
             (rig.core.st.clone(), m, ())
         } else {
@@ -219,12 +271,17 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
             }
             let mut s = st;
             Interp::step(&mut s, flat, 0, &mut 0);
+            let mut left = 70_000;
+            while repeat && s.pc == start && left > 0 {
+                left -= 1;
+                Interp::step(&mut s, flat, 0, &mut 0);
+            }
             let m: Vec<u8> = rb.iter().map(|&(x, _)| flat.ram[x as usize]).collect();
             (s, m, ())
         };
         let _ = touched;
         let bad_mem = rb.iter().zip(&mem).find(|((_, v), m)| *v as u8 != **m);
-        let (other, flags) = diff(&got, &want);
+        let (other, flags) = diff(&got, &want, excluded(&family));
         t.n += 1;
         if other || bad_mem.is_some() {
             t.bad += 1;
@@ -278,13 +335,14 @@ fn sst() {
     });
     let mut out = out.into_inner().unwrap();
     out.sort_by(|a, b| a.0.cmp(&b.0));
-    let (mut n, mut bad, mut flags) = (0, 0, 0);
+    let (mut n, mut bad, mut flags, mut skip) = (0, 0, 0, 0);
     let mut forms = 0;
     let max: usize = std::env::var("SST_SHOW").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
     for (name, t) in &out {
         n += t.n;
         bad += t.bad;
         flags += t.flags_only;
+        skip += t.skipped;
         if t.bad + t.flags_only > 0 {
             forms += 1;
             if forms <= max {
@@ -292,14 +350,14 @@ fn sst() {
             }
         }
     }
-    println!("{} formes, {n} vecteurs : {bad} faux, {flags} drapeaux seuls ; {forms} formes touchées", out.len());
+    println!("{} formes, {n} vecteurs ({skip} écartés) : {bad} faux, {flags} drapeaux seuls ; {forms} formes touchées", out.len());
     let _ = MASK_F;
     assert_eq!(bad + flags, 0);
 }
 
 // --- Programmes au hasard ---
 
-fn random_state(rng: &mut Rng) -> State {
+pub fn random_state(rng: &mut Rng) -> State {
     let mut st = State::default();
     for i in 0..20 {
         st.r[i] = match rng.next() % 4 {

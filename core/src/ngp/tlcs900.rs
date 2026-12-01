@@ -185,6 +185,23 @@ impl<S: Sem> Op<'_, S> {
         self.s.set(XSP, sp);
         self.store(sp, sz, v);
     }
+    /// La pile descend avant que le registre soit lu (PUSH SP range sa nouvelle valeur)...
+    fn push_reg(&mut self, r: Reg, sz: u32) {
+        let sp = self.s.get(XSP);
+        let sp = self.s.addk(sp, (1u32 << sz).wrapping_neg());
+        self.s.set(XSP, sp);
+        let v = self.rd(r, sz);
+        self.store(sp, sz, v);
+    }
+    /// ... et remonte une fois le registre écrit.
+    fn pop_reg(&mut self, r: Reg, sz: u32) {
+        let sp = self.s.get(XSP);
+        let v = self.load(sp, sz);
+        self.wr(r, sz, v);
+        let sp = self.s.get(XSP);
+        let n = self.s.addk(sp, 1 << sz);
+        self.s.set(XSP, n);
+    }
     fn pop(&mut self, sz: u32) -> S::V {
         let sp = self.s.get(XSP);
         let v = self.load(sp, sz);
@@ -289,8 +306,11 @@ impl<S: Sem> Op<'_, S> {
         let t = self.s.bit(v, (8 << sz) - 1);
         self.flag(SF, t);
     }
-    /// V : parité (paire : 1), sur 8 ou 16 bits.
-    fn parity(&mut self, v: S::V) {
+    /// V : parité (paire : 1), sur 8 ou 16 bits ; indéfinie sur 32.
+    fn parity(&mut self, v: S::V, sz: u32) {
+        if sz == 2 {
+            return self.flagk(VF, 0);
+        }
         let p = self.s.popcnt(v);
         let p = self.s.andk(p, 1);
         let p = self.s.not01(p);
@@ -361,7 +381,10 @@ impl<S: Sem> Op<'_, S> {
     /// S, Z et H d'une addition ou d'une soustraction.
     fn arith(&mut self, a: S::V, b: S::V, r: S::V, sz: u32) {
         self.sz_flags(r, sz);
-        // H est indéfini sur 32 bits : calculé comme sur 16.
+        // H est indéfini sur 32 bits.
+        if sz == 2 {
+            return self.flagk(HF, 0);
+        }
         let h = self.s.xor(a, b);
         let h = self.s.xor(h, r);
         let h = self.s.bit(h, 4);
@@ -387,7 +410,7 @@ impl<S: Sem> Op<'_, S> {
                 };
                 self.sz_flags(r, sz);
                 self.flagk(HF, (op == 4) as u32);
-                self.parity(r);
+                self.parity(r, sz);
                 self.flagk(NF, 0);
                 self.flagk(CF, 0);
                 r
@@ -543,7 +566,7 @@ impl<S: Sem> Op<'_, S> {
         };
         self.sz_flags(r, sz);
         self.flagk(HF, 0);
-        self.parity(r);
+        self.parity(r, sz);
         self.flagk(NF, 0);
         self.flag(CF, c);
         r
@@ -564,13 +587,15 @@ impl<S: Sem> Op<'_, S> {
         let t = self.s.shr(v, n);
         self.s.andk(t, 1)
     }
-    /// Z : complément du bit ; H = 1, N = 0 (S et V indéfinis : inchangés).
+    /// Z : complément du bit ; H = 1, N = 0 (S et V indéfinis : mis à 0).
     fn test_bit(&mut self, v: S::V, n: u32) {
         let t = self.s.bit(v, n);
         let z = self.s.not01(t);
         self.flag(ZF, z);
         self.flagk(HF, 1);
         self.flagk(NF, 0);
+        self.flagk(SF, 0);
+        self.flagk(VF, 0);
     }
     /// RES, SET, CHG, BIT, TSET dans l'ordre des codes ; rend la valeur à ranger.
     fn bit_op(&mut self, op: u32, v: S::V, n: u32) -> Option<S::V> {
@@ -666,6 +691,10 @@ impl<S: Sem> Op<'_, S> {
         self.push(2, pc);
         let sr = self.s.call(C_GET_F, pc, pc);
         self.push(1, sr);
+        let nest = self.s.get(INTNEST);
+        let nest = self.s.addk(nest, 1);
+        let nest = self.s.andk(nest, 0xFFFF);
+        self.s.set(INTNEST, nest);
         let v = self.s.k(0xFF_FF00 + 4 * n);
         let t = self.load(v, 2);
         let t = self.addr(t);
@@ -792,6 +821,7 @@ fn exec<S: Sem>(o: &mut Op<S>) -> bool {
                     o.flag(CF, z);
                 }
             }
+            o.flagk(HF, 0);
             o.flagk(NF, 0);
             o.done(2);
             true
@@ -880,16 +910,14 @@ fn exec<S: Sem>(o: &mut Op<S>) -> bool {
         0x28..=0x2F | 0x38..=0x3F => {
             let sz = (op >> 4) - 1;
             let r = o.cur(op & 7, sz);
-            let v = o.rd(r, sz);
-            o.push(sz, v);
+            o.push_reg(r, sz);
             o.done(if sz == 1 { 3 } else { 5 });
             true
         }
         0x48..=0x4F | 0x58..=0x5F => {
             let sz = (op >> 4) - 3;
-            let v = o.pop(sz);
             let r = o.cur(op & 7, sz);
-            o.wr(r, sz, v);
+            o.pop_reg(r, sz);
             o.done(if sz == 1 { 4 } else { 6 });
             true
         }
@@ -990,7 +1018,7 @@ fn src<S: Sem>(o: &mut Op<S>, a: S::V, sz: u32, first: u32) -> bool {
             o.store(a, 0, nm);
             o.sz_flags(na, 0);
             o.flagk(HF, 0);
-            o.parity(na);
+            o.parity(na, 0);
             o.flagk(NF, 0);
             o.done(14);
             true
@@ -999,8 +1027,8 @@ fn src<S: Sem>(o: &mut Op<S>, a: S::V, sz: u32, first: u32) -> bool {
         0x10..=0x13 if sz < 2 && first & 0xF8 & 0x88 == 0x80 => {
             let n = 1u32 << sz;
             let d = if op & 2 != 0 { n.wrapping_neg() } else { n };
-            let rs = o.cur(first & 7, 2);
-            let rd = o.cur((first & 7).wrapping_sub(1) & 7, 2);
+            // XIX et XIY, ou XDE et XHL.
+            let (rs, rd) = if first & 7 == 5 { (o.cur(5, 2), o.cur(4, 2)) } else { (o.cur(3, 2), o.cur(2, 2)) };
             let (vs, vd) = (o.rd(rs, 2), o.rd(rd, 2));
             let v = o.load(vs, sz);
             let nd = o.s.addk(vd, d);
@@ -1065,8 +1093,9 @@ fn src<S: Sem>(o: &mut Op<S>, a: S::V, sz: u32, first: u32) -> bool {
         0x40..=0x5F if sz < 2 => {
             let v = o.load(a, sz);
             let rr = double(o, op & 7, sz);
-            let x = o.rd(rr, sz + 1);
             let k = op >> 3 & 3;
+            let c = o.cur(op & 7, sz);
+            let x = if k < 2 { o.rd(c, sz) } else { o.rd(rr, sz + 1) };
             let r = o.muldiv(k, x, v, sz);
             o.wr(rr, sz + 1, r);
             o.muldiv_done(k, sz, [2, 2, 1, 1][k as usize]);
@@ -1198,10 +1227,15 @@ fn dst<S: Sem>(o: &mut Op<S>, a: S::V) -> bool {
         0x28..=0x2B => {
             let v = o.load(a, 0);
             let ra = o.a();
-            let n = o.rd(ra, 0);
-            let n = o.s.andk(n, 7);
+            let ra = o.rd(ra, 0);
+            let n = o.s.andk(ra, 7);
+            let old = o.s.get(CF);
             let b = o.bit_v(v, n);
             o.carry_op(op & 3, b);
+            let new = o.s.get(CF);
+            let none = o.s.bit(ra, 3);
+            let k = o.s.select(none, old, new);
+            o.flag(CF, k);
             o.done(6);
             true
         }
@@ -1209,9 +1243,11 @@ fn dst<S: Sem>(o: &mut Op<S>, a: S::V) -> bool {
         0x2C => {
             let v = o.load(a, 0);
             let ra = o.a();
-            let n = o.rd(ra, 0);
-            let n = o.s.andk(n, 7);
+            let ra = o.rd(ra, 0);
+            let n = o.s.andk(ra, 7);
             let r = put_bit(o, v, n);
+            let none = o.s.bit(ra, 3);
+            let r = o.s.select(none, v, r);
             o.store(a, 0, r);
             o.done(7);
             true
@@ -1299,6 +1335,11 @@ fn put_bit<S: Sem>(o: &mut Op<S>, v: S::V, n: S::V) -> S::V {
     o.s.or(v, c)
 }
 
+/// Moitié basse d'un registre (EXTZ, EXTS).
+fn half<S: Sem>(o: &Op<S>, r: Reg, code: Option<u32>, sz: u32) -> Reg {
+    code.map_or(r, |c| o.full(c, sz - 1))
+}
+
 /// Instructions « reg » : registre `r` de taille `sz` ; `code` : code complet du registre, s'il est donné.
 fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
     let first = if code.is_some() { o.s.code(o.start + 1) as u32 } else { o.s.code(o.start) as u32 & 7 };
@@ -1311,13 +1352,11 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
             o.done([3, 4, 6][sz as usize]);
         }
         0x04 => {
-            let v = o.rd(r, sz);
-            o.push(sz, v);
+            o.push_reg(r, sz);
             o.done([4, 4, 6][sz as usize]);
         }
         0x05 => {
-            let v = o.pop(sz);
-            o.wr(r, sz, v);
+            o.pop_reg(r, sz);
             o.done([5, 5, 7][sz as usize]);
         }
         0x06 if sz < 2 => {
@@ -1341,16 +1380,15 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
                 Some(c) => o.full(c, sz + 1),
                 None => double(o, first, sz),
             };
-            let x = o.rd(rr, sz + 1);
             let k = op & 3;
+            let x = if k < 2 { o.rd(r, sz) } else { o.rd(rr, sz + 1) };
             let v = o.muldiv(k, x, i, sz);
             o.wr(rr, sz + 1, v);
             o.muldiv_done(k, sz, [1, 1, 0, 0][k as usize]);
         }
         0x0C if sz == 2 => {
             let d = o.imm(2) as i16 as u32;
-            let v = o.rd(r, 2);
-            o.push(2, v);
+            o.push_reg(r, 2);
             let sp = o.s.get(XSP);
             o.wr(r, 2, sp);
             let sp = o.s.get(XSP);
@@ -1361,8 +1399,7 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
         0x0D if sz == 2 => {
             let v = o.rd(r, 2);
             o.s.set(XSP, v);
-            let v = o.pop(2);
-            o.wr(r, 2, v);
+            o.pop_reg(r, 2);
             o.done(7);
         }
         0x0E | 0x0F if sz == 1 => {
@@ -1380,13 +1417,14 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
             o.done(6);
         }
         0x12 if sz > 0 => {
-            let v = o.rd(r, sz);
-            let v = o.s.andk(v, mask(sz - 1));
+            let h = half(o, r, code, sz);
+            let v = o.rd(h, sz - 1);
             o.wr(r, sz, v);
             o.done(3);
         }
         0x13 if sz > 0 => {
-            let v = o.rd(r, sz);
+            let h = half(o, r, code, sz);
+            let v = o.rd(h, sz - 1);
             let v = o.s.sext(v, bits / 2);
             o.wr(r, sz, v);
             o.done(3);
@@ -1420,6 +1458,8 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
             let v = o.rd(rr, 2);
             let v = o.s.call(C_MULA, v, p);
             o.wr(rr, 2, v);
+            let back = o.rd(rr, 2);
+            o.sz_flags(back, 2);
             let h = o.rd(hl, 2);
             let h = o.s.addk(h, 2u32.wrapping_neg());
             o.wr(hl, 2, h);
@@ -1441,38 +1481,54 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
         }
         // ANDCF, ORCF, XORCF, LDCF, STCF
         0x20..=0x24 | 0x28..=0x2C if sz < 2 => {
-            let n = if op & 8 == 0 {
+            let store = op & 7 == 4;
+            let (n, none) = if op & 8 == 0 {
                 let n = o.byte() & 15;
-                o.s.k(n)
+                // STCF sur un bit de 8 à 15 d'un octet : rien ne change ; les autres le réduisent.
+                let skip = store && n >= bits;
+                (o.s.k(n & (bits - 1)), skip.then(|| o.s.k(1)))
             } else {
                 let a = o.a();
-                let n = o.rd(a, 0);
-                o.s.andk(n, 15)
+                let a = o.rd(a, 0);
+                let none = (sz == 0).then(|| o.s.bit(a, 3));
+                (o.s.andk(a, bits - 1), none)
             };
             let v = o.rd(r, sz);
-            if op & 7 == 4 {
-                // Bit 8 à 15 d'un octet : rien n'est écrit.
+            if store {
                 let w = put_bit(o, v, n);
+                let w = match none {
+                    Some(c) => o.s.select(c, v, w),
+                    None => w,
+                };
                 o.wr(r, sz, w);
             } else {
+                let old = o.s.get(CF);
                 let b = o.bit_v(v, n);
                 o.carry_op(op & 7, b);
+                if let Some(c) = none {
+                    let new = o.s.get(CF);
+                    let k = o.s.select(c, old, new);
+                    o.flag(CF, k);
+                }
             }
             o.done(3);
         }
         0x2E | 0x2F => {
             let cr = o.byte();
             let i = (cr >> 2 & 3) as usize;
-            // (case, décalage, taille) du registre de commande.
-            let slot = match (cr, sz) {
-                (0x00 | 0x04 | 0x08 | 0x0C, 2) => Some((DMAS + i, 0)),
-                (0x10 | 0x14 | 0x18 | 0x1C, 2) => Some((DMAD + i, 0)),
-                (0x20 | 0x24 | 0x28 | 0x2C, 1) => Some((DMAC + i, 0)),
-                (0x22 | 0x26 | 0x2A | 0x2E, 0) => Some((DMAC + i, 16)),
-                (0x3C, 1) => Some((INTNEST, 0)),
-                _ => None,
+            let shift = match sz {
+                0 => (cr & 3) * 8,
+                1 => (cr & 2) * 8,
+                _ => 0,
             };
-            let c = slot.map_or(Reg { slot: NONE, shift: 0 }, |(slot, shift)| Reg { slot, shift });
+            let c = match cr {
+                _ if sz == 2 && cr & 2 != 0 => Reg { slot: NONE, shift: 0 },
+                0x00..=0x0F => Reg { slot: DMAS + i, shift },
+                0x10..=0x1F => Reg { slot: DMAD + i, shift },
+                0x20..=0x2F => Reg { slot: DMAC + i, shift },
+                0x3C..=0x3D => Reg { slot: INTNEST, shift: (cr & 1) * 8 * (sz == 0) as u32 },
+                _ => Reg { slot: NONE, shift: 0 },
+            };
             if op == 0x2E {
                 let v = o.rd(r, sz);
                 o.wr(c, sz, v);
@@ -1487,6 +1543,8 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
             let n = o.byte() & 15;
             let v = o.rd(r, sz);
             let k = op & 7;
+            // Bit 8 à 15 d'un octet : 0 pour BIT, numéro réduit pour les autres.
+            let n = if k == 3 { n } else { n & (bits - 1) };
             if let Some(w) = o.bit_op(k, v, n) {
                 o.wr(r, sz, w);
             }
@@ -1511,8 +1569,9 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
         0x40..=0x5F if sz < 2 => {
             let v = o.rd(r, sz);
             let rr = double(o, op & 7, sz);
-            let x = o.rd(rr, sz + 1);
             let k = op >> 3 & 3;
+            let c = o.cur(op & 7, sz);
+            let x = if k < 2 { o.rd(c, sz) } else { o.rd(rr, sz + 1) };
             let v = o.muldiv(k, x, v, sz);
             o.wr(rr, sz + 1, v);
             o.muldiv_done(k, sz, 0);
@@ -1629,8 +1688,8 @@ pub fn call(f: u32, st: &mut State, a: u32, b: u32) -> u32 {
                 fix |= 0x60;
             }
             let r = if n { a.wrapping_sub(fix) } else { a + fix } & 0xFF;
-            st.r[CF] = (c || a > 0x99) as u32;
-            st.r[HF] = (a ^ fix ^ r) >> 4 & 1;
+            st.r[CF] = (c || if n { r > a } else { r < a }) as u32;
+            st.r[HF] = (a ^ r) >> 4 & 1;
             st.r[SF] = r >> 7;
             st.r[ZF] = (r == 0) as u32;
             st.r[VF] = (r.count_ones() & 1) ^ 1;
