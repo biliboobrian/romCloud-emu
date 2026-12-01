@@ -311,6 +311,7 @@ impl Pvr {
     pub fn store_image(&mut self, px: &[u32], w: usize, h: usize, t: &Target) {
         let (out_w, out_h) = t.out_size(w, h);
         let half = t.scaler >> 16 & 1 != 0;
+        let stretch = t.stretched();
         let vs = (t.scaler & 0xFFFF).max(1) as usize;
         let (x0, x1) = ((t.x_clip & 0x7FF) as usize, (t.x_clip >> 16 & 0x7FF) as usize);
         let (y0, y1) = ((t.y_clip & 0x3FF) as usize, (t.y_clip >> 16 & 0x3FF) as usize);
@@ -326,12 +327,14 @@ impl Pvr {
         let n_x = out_w.min(x1 + 1);
         for y in y0..out_h.min(y1 + 1) {
             // Pixels de la ligne, réduits au besoin.
-            let src: &[u32] = if !half && vs <= 0x401 {
+            let src: &[u32] = if !t.scaled() {
                 &px[y * w..y * w + w]
             } else {
                 line.clear();
                 for x in 0..out_w {
-                    line.push(if vs > 0x401 {
+                    line.push(if stretch && vs < 0x400 {
+                        get(x, (y * vs / 0x400).min(h - 1))
+                    } else if stretch {
                         let sy = y * vs / 0x400;
                         avg(get(x, sy.min(h - 1)), get(x, (sy + 1).min(h - 1)))
                     } else {
@@ -359,7 +362,7 @@ impl Pvr {
             if !self.covered.is_empty() {
                 // Tuile absente de la liste : pixels gardés.
                 for x in x0..n_x {
-                    let (cx, cy) = (if half { 2 * x } else { x }, if vs > 0x401 { y * vs / 0x400 } else { y });
+                    let (cx, cy) = (if half { 2 * x } else { x }, if stretch { (y * vs / 0x400).min(h - 1) } else { y });
                     if !self.covered[cy / 32 * 64 + cx / 32] {
                         for i in 0..size {
                             let at = (a + (x - x0) * size + i) as u32;

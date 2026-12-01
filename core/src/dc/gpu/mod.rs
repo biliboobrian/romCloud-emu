@@ -1084,7 +1084,7 @@ impl Worker {
         let (ow, oh) = (640 * k, 480 * k);
         let vs = s.scaler & 0xFFFF;
         let d = |i: usize, img: &Image| [s.field[i].1, s.field[i].2, s.ctrl & 0xFF_FFFF | (s.scaler >> 16 & 1) << 24, img.w | img.k << 16];
-        let mut u = vec![ow, oh, k, s.inter as u32 | if vs > 0x401 { vs << 8 } else { 0 }, s.lines, s.width, s.depth, s.concat];
+        let mut u = vec![ow, oh, k, s.inter as u32 | if matches!(vs, 0..=0xFF | 0x400 | 0x401) { 0 } else { vs << 8 }, s.lines, s.width, s.depth, s.concat];
         u.extend(d(0, a));
         u.extend(d(1, b));
         let view = self.view.lock().unwrap().clone();

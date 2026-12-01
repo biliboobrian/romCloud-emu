@@ -71,7 +71,7 @@ fn native(second: bool, d: vec4<u32>, x: u32, y: u32, s: vec2<u32>) -> vec4<u32>
     let w = d.w & 0xFFFFu;
     return pixel(second, (y * kk + s.y) * (w * kk) + x * kk + s.x);
 }
-// Réduction verticale : facteur en 1/1024 dans `vs` (0 : aucune) ; horizontale : `half`.
+// Facteur vertical en 1/1024 dans `vs` (0 : aucun) ; horizontale : `half`.
 fn line(second: bool, d: vec4<u32>, x: u32, y: u32, s: vec2<u32>, half: bool) -> vec4<u32> {
     if half {
         return avg(native(second, d, 2u * x, y, s), native(second, d, 2u * x + 1u, y, s));
@@ -103,7 +103,13 @@ fn present(@builtin(global_invocation_id) g: vec3<u32>) {
     var c: vec4<u32>;
     if vs != 0u {
         let y0 = y * vs / 1024u;
-        c = avg(line(second, d, x, y0, s, half), line(second, d, x, y0 + 1u, s, half));
+        if vs < 1024u {
+            // Image agrandie en hauteur : la ligne exacte, à la finesse du dessin.
+            let fy = (y * kk + s.y) * vs / 1024u;
+            c = line(second, d, x, fy / kk, vec2<u32>(s.x, fy % kk), half);
+        } else {
+            c = avg(line(second, d, x, y0, s, half), line(second, d, x, y0 + 1u, s, half));
+        }
     } else {
         c = line(second, d, x, y, s, half);
     }

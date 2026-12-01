@@ -156,13 +156,18 @@ pub struct Target {
     pub scaler: u32,
 }
 impl Target {
-    /// Taille en sortie : réductions, horizontale par deux, verticale par le facteur 6.10.
+    /// Taille en sortie : horizontale réduite par deux, verticale divisée par le facteur 6.10 (au-dessous de 1 :
+    /// agrandie, écrans de 512 lignes).
     pub fn out_size(&self, w: usize, h: usize) -> (usize, usize) {
         let vs = (self.scaler & 0xFFFF) as usize;
-        (if self.scaler >> 16 & 1 != 0 { w / 2 } else { w }, if vs > 0x401 { h * 0x400 / vs } else { h })
+        (if self.scaler >> 16 & 1 != 0 { w / 2 } else { w }, if self.stretched() { h * 0x400 / vs } else { h })
+    }
+    /// Le facteur vertical compte-t-il ?
+    pub fn stretched(&self) -> bool {
+        !matches!(self.scaler & 0xFFFF, 0..=0xFF | 0x400 | 0x401)
     }
     pub fn scaled(&self) -> bool {
-        self.scaler >> 16 & 1 != 0 || self.scaler & 0xFFFF > 0x401
+        self.scaler >> 16 & 1 != 0 || self.stretched()
     }
 }
 
@@ -762,7 +767,7 @@ impl Pvr {
         let sof = if scaler >> 17 & 1 != 0 && scaler >> 18 & 1 != 0 { self.reg(FB_W_SOF2) } else { self.reg(FB_W_SOF1) };
         let target = Target { ctrl: self.reg(FB_W_CTRL), stride: (self.reg(FB_W_LINESTRIDE) as usize & 0x1FF) * 8, sof, x_clip: self.reg(FB_X_CLIP), y_clip: self.reg(FB_Y_CLIP), scaler };
         let mut scene = Builder::new(self).build();
-        if self.gpu.is_none() && target.ctrl & 4 == 0 && scaler >> 16 & 1 == 0 && scaler & 0xFFFF <= 0x401 && scene.tiles.len() * TILE * TILE >= scene.width * scene.height {
+        if self.gpu.is_none() && target.ctrl & 4 == 0 && !target.scaled() && scene.tiles.len() * TILE * TILE >= scene.width * scene.height {
             scene.pack = Some(target.ctrl);
         }
         self.last_tris = scene.tris.len();
