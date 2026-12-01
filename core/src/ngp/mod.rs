@@ -1,5 +1,5 @@
-//! Neo Geo Pocket et Neo Geo Pocket Color : TLCS-900/H recompilé, Z80 du son recompilé (celui des bornes, en
-//! mode exact), K1GE/K2GE, T6W28 et convertisseurs, cartouche flash. BIOS simulé, ou celui de l'utilisateur
+//! Neo Geo Pocket et Neo Geo Pocket Color : TLCS-900/H recompilé, Z80 du son recompilé (celui de la Mega Drive,
+//! en mode exact), K1GE/K2GE, T6W28 et convertisseurs, cartouche flash. BIOS simulé, ou celui de l'utilisateur
 //! (dossier des BIOS : `ngpbios.rom`, ou `ngp.zip`).
 use std::path::{Path, PathBuf};
 
@@ -13,6 +13,7 @@ pub mod sem;
 mod sound;
 pub mod tlcs900;
 mod video;
+mod z80;
 
 use bus::{Bus, CLOCK, INTTC0, SOURCES};
 use cpu::Core;
@@ -106,7 +107,7 @@ impl Ngp {
         let hle = real.is_none();
         let bios = real.unwrap_or_else(bios::image);
         let hash = crate::jit::hash(&rom) ^ crate::jit::hash(&bios).rotate_left(1);
-        let mut bus = Box::new(Bus::new(&rom, bios, hle, mono, dir)?);
+        let mut bus = Box::new(Bus::new(&rom, bios, hle, mono)?);
         let core = Core::new(&mut *bus, dir, hash)?;
         bus.set_clock(clock_now());
         let boot = boot && !hle;
@@ -162,6 +163,7 @@ impl Ngp {
         let v = 0xFF00 + vector as usize;
         st.pc = u32::from_le_bytes(self.bus.bios[v..v + 4].try_into().unwrap()) & 0xFF_FFFF;
         st.halted = 0;
+        st.credit = 0;
         36
     }
     /// Un transfert de micro-DMA ; durées mesurées sur la console.
@@ -278,19 +280,19 @@ impl Machine for Ngp {
             }
         }
         self.core.jit.save_cache();
-        self.bus.z80.blocks.jit.save_cache();
     }
     fn stats(&self) -> String {
         let name = String::from_utf8_lossy(&self.bus.chips[0].data[0x24..0x30]).trim().to_string();
         format!(
-            "Neo Geo Pocket{} « {name} », BIOS {} : {} images, {} blocs exécutés, {} traduits, {} relus du cache ; Z80 {} ; PC {:06X}{}{}",
+            "Neo Geo Pocket{} « {name} », BIOS {} : {} images, {} blocs exécutés, {} traduits, {} relus du cache ; Z80 {} blocs, {} traduits ; PC {:06X}{}{}",
             if self.color { " Color" } else { "" },
             if self.bus.hle { "simulé" } else { "de l'utilisateur" },
             self.frames,
             self.core.run,
             self.core.jit.compiled,
             self.core.jit.loaded,
-            self.bus.z80.blocks.stats(),
+            self.bus.z80.run,
+            self.bus.z80.compiled,
             self.core.st.pc,
             if self.resets > 0 { format!(", chien de garde : {}", self.resets) } else { String::new() },
             if self.bus.off { ", console éteinte" } else { "" },

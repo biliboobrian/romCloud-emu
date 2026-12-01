@@ -1,4 +1,5 @@
 //! Processeur principal : blocs traduits, accès directs, comparaison avec l'interpréteur (`--verify`).
+use std::collections::HashMap;
 use std::path::Path;
 
 use super::sem::{self, Host, Interp, State, H_CALL, H_READ, H_WRITE, PAGES, PAGE_BITS, RFP};
@@ -15,6 +16,8 @@ pub trait Board: Host {
     fn take_code_dirty(&mut self) -> bool;
     /// Écriture qui demande l'arrêt du bloc.
     fn sync_flag(&mut self) -> &mut bool;
+    /// Accès d'un transfert par bloc.
+    fn set_quiet(&mut self, _on: bool) {}
     /// Appel du BIOS simulé.
     fn hle(&mut self, st: &mut State, n: u32);
 }
@@ -33,7 +36,11 @@ pub struct Core<B> {
     write_map: Vec<usize>,
     /// Pages dont l'écriture directe est suspendue : elles portent du code traduit.
     suspended: Vec<(usize, usize)>,
+    /// Traductions des blocs non gardés : octets traduits, code ; reprises si le contenu est le même.
+    known: HashMap<u32, Vec<(Vec<u8>, usize)>>,
+    count: u32,
     pub run: u64,
+    region: u32,
     // --- Comparaison avec l'interpréteur ---
     verify: bool,
     /// Accès du bloc : (adresse, taille, valeur, écriture).
@@ -55,7 +62,10 @@ impl<B: Board> Core<B> {
             read_map: vec![0; PAGES],
             write_map: vec![0; PAGES],
             suspended: Vec::new(),
+            known: HashMap::new(),
+            count: 0,
             run: 0,
+            region: 0,
             verify: false,
             log: Vec::new(),
             bad: 0,
@@ -95,7 +105,6 @@ impl<B: Board> Core<B> {
     /// Blocs non gardés oubliés (code réécrit, ou mémoire changée sous eux).
     pub fn forget(&mut self) {
         for k in self.volatile.drain(..) {
-            self.jit.remove(k | VOLATILE);
             self.table[Self::slot(k)].0 = u32::MAX;
         }
         for (p, w) in self.suspended.drain(..) {
@@ -123,9 +132,16 @@ impl<B: Board> Core<B> {
         let (constant, end) = bus.span(pc);
         // Un bloc de code qui peut changer a sa propre clé.
         let known = if constant { self.jit.get(key) } else { None };
-        if let Some(f) = known.or_else(|| self.jit.get(key | VOLATILE)) {
+        if let Some(f) = known {
             self.table[Self::slot(key)] = (key, f as usize);
             return f;
+        }
+        let old = self.known.get(&key).and_then(|l| l.iter().find(|(code, _)| code.iter().enumerate().all(|(i, &b)| bus.code8(pc + i as u32) == b)));
+        if let Some((n, f)) = old.map(|(code, f)| (code.len() as u32, *f)) {
+            self.watch(key, pc, pc + n);
+            self.table[Self::slot(key)] = (key, f);
+            // SAFETY : adresse d'un bloc traduit plus bas.
+            return unsafe { std::mem::transmute::<usize, BlockFn>(f) };
         }
         let make = |n: usize| sem::build(&*self.jit.isa, &|a| bus.code8(a), pc, n, bank as usize);
         let mut n = sem::MAX_INSTRUCTIONS;
@@ -136,19 +152,29 @@ impl<B: Board> Core<B> {
         }
         let keep = constant && built.end <= end;
         if !keep {
-            bus.mark_code(pc, built.end);
-            for p in pc as usize >> PAGE_BITS..=(built.end - 1) as usize >> PAGE_BITS {
-                let w = std::mem::take(&mut self.write_map[p & (PAGES - 1)]);
-                if w != 0 {
-                    self.suspended.push((p & (PAGES - 1), w));
-                }
-            }
-            self.volatile.push(key);
+            self.watch(key, pc, built.end);
+            self.count += 1;
         }
-        let jit_key = if keep { key } else { key | VOLATILE };
+        let jit_key = if keep { key } else { self.count & 0xFF_FFFF | VOLATILE };
         let f = self.jit.compile_with(jit_key, built.func, keep).unwrap_or_else(|e| panic!("TLCS-900 : bloc {pc:06X} non traduit : {e}"));
+        if !keep {
+            let code = (pc..built.end).map(|a| bus.code8(a)).collect();
+            self.known.entry(key).or_default().push((code, f as usize));
+        }
         self.table[Self::slot(key)] = (key, f as usize);
         f
+    }
+    /// Code de RAM à surveiller : ses pages ne sont plus écrites directement.
+    fn watch(&mut self, key: u32, from: u32, to: u32) {
+        // SAFETY : voir `new`.
+        unsafe { (*self.bus).mark_code(from, to) };
+        for p in from as usize >> PAGE_BITS..=(to - 1) as usize >> PAGE_BITS {
+            let w = std::mem::take(&mut self.write_map[p & (PAGES - 1)]);
+            if w != 0 {
+                self.suspended.push((p & (PAGES - 1), w));
+            }
+        }
+        self.volatile.push(key);
     }
 
     /// Un bloc ; rend ses cycles.
@@ -160,6 +186,12 @@ impl<B: Board> Core<B> {
         }
         let f = self.block();
         self.run += 1;
+        // L'avance prise en lisant une zone ne sert pas dans une autre.
+        let region = self.st.pc >> 20;
+        if region != self.region {
+            self.region = region;
+            self.st.credit = 0;
+        }
         *bus.sync_flag() = false;
         if self.verify {
             return self.exec_verified(f);
@@ -181,13 +213,16 @@ impl<B: Board> Core<B> {
             return cycles;
         }
         let mut replay = Replay { bus: bus as *mut B, log: &self.log, at: 0, wrong: None };
-        let (mut done, mut debt, mut n) = (0, 0, 0);
-        while done < cycles && st.halted == 0 && n < 200 {
-            done += Interp::step(&mut st, &mut replay, done, &mut debt);
+        let (mut done, mut fetch, mut n) = (0, sem::Fetch::default(), 0);
+        let credit = st.credit;
+        while done - credit.min(fetch.early) < cycles && st.halted == 0 && n < 200 {
+            done += Interp::step(&mut st, &mut replay, done, &mut fetch);
             n += 1;
         }
+        done -= credit.min(fetch.early);
+        st.credit = fetch.left();
         let wrong = replay.wrong.take().or_else(|| (replay.at != self.log.len()).then(|| format!("{} accès sur {}", replay.at, self.log.len())));
-        if wrong.is_some() || st.r != self.st.r || st.pc != self.st.pc || st.halted != self.st.halted || done != cycles {
+        if wrong.is_some() || st.r != self.st.r || st.pc != self.st.pc || st.halted != self.st.halted || st.credit != self.st.credit || done != cycles {
             self.bad += 1;
             if self.notes.len() < 20 {
                 self.notes.push(format!("bloc {pc:06X} ({n} instructions, {done} cycles contre {cycles}) {} : interpréteur {:X?} {:06X}, traduit {:X?} {:06X}", wrong.unwrap_or_default(), st.r, st.pc, self.st.r, self.st.pc));
@@ -237,6 +272,7 @@ extern "C" fn h_read<B: Board>(c: *mut Core<B>, a: u32, n: u32, _: u32) -> u32 {
     // SAFETY : appelé par le code recompilé avec l'adresse du processeur qui l'exécute.
     let (core, bus) = unsafe { (&mut *c, &mut *(*c).bus) };
     bus.set_block_cycles(core.st.cycles);
+    bus.set_quiet(core.st.quiet != 0);
     let v = bus.read(a, n);
     if core.verify {
         core.log.push((a, n, v, false));
@@ -248,6 +284,7 @@ extern "C" fn h_write<B: Board>(c: *mut Core<B>, a: u32, v: u32, n: u32) -> u32 
     let (core, bus) = unsafe { (&mut *c, &mut *(*c).bus) };
     let v = if n < 4 { v & ((1 << (8 * n)) - 1) } else { v };
     bus.set_block_cycles(core.st.cycles);
+    bus.set_quiet(core.st.quiet != 0);
     bus.write(a, v, n);
     if core.verify {
         core.log.push((a, n, v, true));

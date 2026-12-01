@@ -44,6 +44,10 @@ pub struct State {
     /// Cycles écoulés dans le bloc, notés avant les accès par le bus.
     pub cycles: u32,
     pub halted: u32,
+    /// Octets du programme lus d'avance à la fin du dernier bloc, en cycles.
+    pub credit: u32,
+    /// Transfert par bloc : la mémoire vidéo n'ajoute pas d'attente.
+    pub quiet: u32,
     pub helpers: [usize; 4],
     pub read_map: usize,
     pub write_map: usize,
@@ -51,7 +55,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> State {
-        State { r: [0; REGS], pc: 0, cycles: 0, halted: 0, helpers: [0; 4], read_map: 0, write_map: 0 }
+        State { r: [0; REGS], pc: 0, cycles: 0, halted: 0, credit: 0, quiet: 0, helpers: [0; 4], read_map: 0, write_map: 0 }
     }
 }
 
@@ -82,6 +86,8 @@ mod off {
     pub const R: i32 = offset_of!(State, r) as i32;
     pub const PC: i32 = offset_of!(State, pc) as i32;
     pub const CYCLES: i32 = offset_of!(State, cycles) as i32;
+    pub const CREDIT: i32 = offset_of!(State, credit) as i32;
+    pub const QUIET: i32 = offset_of!(State, quiet) as i32;
     pub const HALTED: i32 = offset_of!(State, halted) as i32;
     pub const HELPERS: i32 = offset_of!(State, helpers) as i32;
     pub const READ_MAP: i32 = offset_of!(State, read_map) as i32;
@@ -91,6 +97,24 @@ mod off {
 pub const H_READ: usize = 0;
 pub const H_WRITE: usize = 1;
 pub const H_CALL: usize = 2;
+
+/// Lecture du programme dans un bloc, compté à partir d'une file vide ; l'avance du bloc précédent réduit
+/// ensuite les attentes faites avant que la file soit pleine.
+#[derive(Clone, Default)]
+pub struct Fetch {
+    /// Retard sur l'exécution, en cycles (négatif : octets lus d'avance).
+    pub debt: i32,
+    /// Attentes que l'avance du bloc précédent peut encore effacer.
+    pub early: u32,
+    pub full: bool,
+}
+
+impl Fetch {
+    /// Avance restante à la fin du bloc.
+    pub fn left(&self) -> u32 {
+        (-self.debt).max(0) as u32
+    }
+}
 
 /// Opérations dont sont faites les instructions. Les valeurs sont des entiers de 32 bits.
 pub trait Sem {
@@ -130,8 +154,10 @@ pub trait Sem {
     /// Banc de registres courant (connu à la traduction, figé dans la clé du bloc).
     fn bank(&self) -> usize;
     fn set_bank(&mut self, b: usize);
-    /// Retard de la lecture du programme sur l'exécution, en cycles (négatif : octets lus d'avance).
-    fn debt(&mut self) -> &mut i32;
+    fn set_fetch(&mut self, f: Fetch);
+    fn quiet(&mut self, on: bool);
+    /// Lecture du programme : retard sur l'exécution.
+    fn fetch(&mut self) -> &mut Fetch;
 
     // --- Raccourcis ---
     fn addk(&mut self, a: Self::V, n: u32) -> Self::V {
@@ -196,18 +222,18 @@ pub struct Interp<'a, H> {
     /// Cycles du bloc avant cette instruction.
     base: u32,
     pub next: Option<u32>,
-    debt: i32,
+    fetch: Fetch,
 }
 
 impl<'a, H: Host> Interp<'a, H> {
     /// Une instruction à partir de l'état `st` ; rend ses cycles. `base` et `debt` : suite du bloc.
-    pub fn step(st: &'a mut State, bus: &'a mut H, base: u32, debt: &mut i32) -> u32 {
+    pub fn step(st: &'a mut State, bus: &'a mut H, base: u32, fetch: &mut Fetch) -> u32 {
         let pc = st.pc;
-        let mut m = Interp { st, bus, cyc: 0, base, next: None, debt: *debt };
+        let mut m = Interp { st, bus, cyc: 0, base, next: None, fetch: fetch.clone() };
         let (next, _) = tlcs900::step(&mut m, pc);
         let n = m.next.unwrap_or(next);
         m.st.pc = n;
-        *debt = m.debt;
+        *fetch = m.fetch;
         m.cyc
     }
     fn live(&self) -> bool {
@@ -326,8 +352,16 @@ impl<H: Host> Sem for Interp<'_, H> {
             self.st.r[RFP] = b as u32;
         }
     }
-    fn debt(&mut self) -> &mut i32 {
-        &mut self.debt
+    fn fetch(&mut self) -> &mut Fetch {
+        &mut self.fetch
+    }
+    fn quiet(&mut self, on: bool) {
+        self.st.quiet = on as u32;
+    }
+    fn set_fetch(&mut self, f: Fetch) {
+        if self.live() {
+            self.fetch = f;
+        }
     }
 }
 
@@ -358,7 +392,8 @@ struct Trans<'a, 'c> {
     wmap: Value,
     sync: Option<Value>,
     bank: usize,
-    debt: i32,
+    fetch: Fetch,
+    credit: Value,
     end: u32,
     ended: bool,
 }
@@ -395,7 +430,8 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u8, start: u32, limit: u
             var
         })
         .collect();
-    let mut t = Trans { b, code, ctx, regs, known: 0, extra: None, dirty: 0, sig, rmap, wmap, sync: None, bank, debt: 0, end: start, ended: false };
+    let credit = b.ins().load(I32, MemFlagsData::trusted(), ctx, off::CREDIT);
+    let mut t = Trans { b, code, ctx, regs, known: 0, extra: None, dirty: 0, sig, rmap, wmap, sync: None, bank, fetch: Fetch::default(), credit, end: start, ended: false };
     let mut pc = start;
     let mut count = 0;
     loop {
@@ -438,13 +474,19 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u8, start: u32, limit: u
 impl Trans<'_, '_> {
     fn cycles_now(&mut self, more: u32) -> Value {
         let k = self.b.ins().iconst(I32, (self.known + more) as i64);
-        match self.extra {
+        let k = match self.extra {
             Some(v) => {
                 let e = self.b.use_var(v);
                 self.b.ins().iadd(k, e)
             }
             None => k,
+        };
+        if self.fetch.early == 0 {
+            return k;
         }
+        let early = self.b.ins().iconst(I32, self.fetch.early as i64);
+        let off = self.b.ins().umin(self.credit, early);
+        self.b.ins().isub(k, off)
     }
     fn store_regs(&mut self) {
         for r in 0..REGS {
@@ -457,6 +499,8 @@ impl Trans<'_, '_> {
     fn exit(&mut self, pc: Value, more: u32) {
         self.store_regs();
         self.b.ins().store(MemFlagsData::trusted(), pc, self.ctx, off::PC);
+        let left = self.b.ins().iconst(I32, self.fetch.left() as i64);
+        self.b.ins().store(MemFlagsData::trusted(), left, self.ctx, off::CREDIT);
         let c = self.cycles_now(more);
         self.b.ins().return_(&[c]);
     }
@@ -653,7 +697,14 @@ impl Sem for Trans<'_, '_> {
         let k = self.k(b as u32);
         self.set(RFP, k);
     }
-    fn debt(&mut self) -> &mut i32 {
-        &mut self.debt
+    fn set_fetch(&mut self, f: Fetch) {
+        self.fetch = f;
+    }
+    fn quiet(&mut self, on: bool) {
+        let k = self.k(on as u32);
+        self.b.ins().store(MemFlagsData::trusted(), k, self.ctx, off::QUIET);
+    }
+    fn fetch(&mut self) -> &mut Fetch {
+        &mut self.fetch
     }
 }

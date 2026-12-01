@@ -285,7 +285,7 @@ fn manual_lists() {
                 }
                 let before = st.f();
                 let start = st.pc;
-                let cycles = Interp::step(&mut st, &mut bus, 0, &mut 0);
+                let cycles = Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
                 bus.clear();
                 cases += 1;
                 let after = st.f();
@@ -359,7 +359,7 @@ fn manual_jumps() {
             bus.set(pc + i as u32, b);
         }
         let len = op.len() as u32;
-        let cycles = Interp::step(&mut st, &mut bus, 0, &mut 0);
+        let cycles = Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
         assert_eq!((st.pc, st.r[XSP], cycles, st.f()), (to & 0xFF_FFFF, sp.wrapping_add(dsp as u32), 2 * states, f), "{op:02X?} cc {cc} F {f:02X}");
         if dsp == -4 {
             assert_eq!(bus.read(sp - 4, 4), pc + len);
@@ -374,7 +374,7 @@ fn manual_jumps() {
         for (i, b) in [0xCA, 0x1C, 0x10].into_iter().enumerate() {
             bus.set(0x12_0000 + i as u32, b);
         }
-        let c = Interp::step(&mut st, &mut bus, 0, &mut 0);
+        let c = Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
         assert_eq!((st.pc, c, st.r[1] >> 8), (to, 2 * states, v - 1));
         bus.clear();
     }
@@ -385,9 +385,9 @@ fn manual_jumps() {
             (st.r[0], st.r[1], st.r[2], st.r[3]) = (0xEE, count, 0x10_4000, 0x10_8000);
             bus.set(0x12_0000, 0x83);
             bus.set(0x12_0001, code);
-            let mut c = Interp::step(&mut st, &mut bus, 0, &mut 0);
+            let mut c = Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
             while st.pc == 0x12_0000 {
-                c += Interp::step(&mut st, &mut bus, 0, &mut 0);
+                c += Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
             }
             let want = if one { per } else { per * count + 1 };
             assert_eq!(c, 2 * want, "{code:02X} {count}");
@@ -404,10 +404,10 @@ fn manual_jumps() {
         bus.write(0xFF_FF00 + 4 * k, 0x13_3344 + k, 4);
         bus.set(0x12_0000, 0xF8 + k as u8);
         bus.set(0x13_3344 + k, 0x07);
-        let c = Interp::step(&mut st, &mut bus, 0, &mut 0);
+        let c = Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
         assert_eq!((st.pc, c, bus.read(0x10_1FFA, 2), bus.read(0x10_1FFC, 4)), (0x13_3344 + k, 38, sr, 0x12_0001));
         st.set_sr(0);
-        let c = Interp::step(&mut st, &mut bus, 0, &mut 0);
+        let c = Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
         assert_eq!((st.pc, c, st.sr(), st.r[XSP]), (0x12_0001, 24, sr, 0x10_2000));
         bus.clear();
     }
@@ -544,7 +544,7 @@ fn manual_examples() {
         for &(a, v) in *mem {
             bus.set(a, v as u8);
         }
-        Interp::step(&mut st, &mut bus, 0, &mut 0);
+        Interp::step(&mut st, &mut bus, 0, &mut Fetch::default());
         for &(r, v) in *after {
             assert_eq!(st.r[r], v, "{op:02X?} registre {r}");
         }

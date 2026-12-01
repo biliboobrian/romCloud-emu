@@ -1,7 +1,5 @@
 //! Son : T6W28 (trois voies carrées et un bruit, volumes gauche et droit séparés), deux convertisseurs de
 //! 8 bits, et le bus du Z80 (4 Ko partagés avec le processeur principal).
-use crate::arcade::cpu::z80::HostZ80;
-use crate::arcade::cpu::Span;
 use crate::md::z80::BusZ80;
 
 pub const RATE: u32 = 44_100;
@@ -118,7 +116,7 @@ pub struct SoundBus {
     pub ram: Box<[u8; 0x1000]>,
     code: Box<[bool; 0x1000]>,
     code_dirty: bool,
-    sync: bool,
+    pub sync: bool,
     pub psg: T6w28,
     /// Octet échangé avec le processeur principal (BC, 8000H).
     pub comm: u8,
@@ -127,7 +125,7 @@ pub struct SoundBus {
     pub irq: bool,
     /// Instant du début du bloc, et position dans le bloc (cycles du Z80).
     pub start: u64,
-    now: u32,
+    pub now: u32,
 }
 
 impl SoundBus {
@@ -173,37 +171,29 @@ impl BusZ80 for SoundBus {
     }
 }
 
-impl HostZ80 for SoundBus {
-    fn span(&self, pc: u16) -> Span {
-        Span { key: pc as u32, keep: false, end: if pc < 0x1000 { 0x1000 } else { 0x1_0000 } }
-    }
-    fn code8(&self, a: u16) -> u8 {
+/// Ce que le processeur du son demande de plus à son bus.
+impl SoundBus {
+    pub fn code8(&self, a: u16) -> u8 {
         match a {
             0..=0xFFF => self.ram[a as usize],
             0x8000 => self.comm,
             _ => 0,
         }
     }
-    fn mark_code(&mut self, from: u32, to: u32) {
+    pub fn mark_code(&mut self, from: u32, to: u32) {
         for a in from..to.min(0x1000) {
             self.code[a as usize] = true;
         }
-        // Programme exécuté hors de la RAM : jamais gardé.
+        // Programme exécuté hors de la RAM : toujours relu.
         self.code_dirty |= to > 0x1000;
     }
-    fn take_code_dirty(&mut self) -> bool {
+    pub fn take_code_dirty(&mut self) -> bool {
         if self.code_dirty {
             self.code.fill(false);
         }
         std::mem::take(&mut self.code_dirty)
     }
-    fn sync_flag(&mut self) -> &mut bool {
-        &mut self.sync
-    }
-    fn set_block_cycles(&mut self, c: u32) {
-        self.now = c;
-    }
-    fn differs(&self, o: &SoundBus) -> Option<String> {
+    pub fn differs(&self, o: &SoundBus) -> Option<String> {
         (self.ram != o.ram || self.comm != o.comm || self.int5 != o.int5 || self.irq != o.irq || self.psg.period != o.psg.period || self.psg.vol != o.psg.vol).then(|| "RAM ou son".into())
     }
 }

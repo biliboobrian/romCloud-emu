@@ -5,7 +5,7 @@ use super::flash::{Chip, SIZE};
 use super::sem::{Host, State};
 use super::sound::SoundBus;
 use super::video::{Video, H, LINES, LINE_CYCLES};
-use crate::arcade::cpu::z80::Z80Core;
+use super::z80::SoundCpu;
 
 pub const CLOCK: u32 = 6_144_000;
 
@@ -50,7 +50,7 @@ pub struct Bus {
     pub io: [u8; 256],
     pub video: Video,
     pub sound: Box<SoundBus>,
-    pub z80: Box<Z80Core<SoundBus>>,
+    pub z80: Box<SoundCpu>,
     z80_on: bool,
     z80_nmi: bool,
     /// Instant atteint par le Z80 (ses cycles).
@@ -71,6 +71,7 @@ pub struct Bus {
     pub extra: u32,
     /// Position dans le bloc (cycles du processeur).
     cycles: u32,
+    quiet: bool,
     pub frame_done: bool,
     // --- TMP95C061 ---
     prescaler: u32,
@@ -99,10 +100,9 @@ pub fn bcd(v: u32) -> u8 {
 }
 
 impl Bus {
-    pub fn new(rom: &[u8], bios: Vec<u8>, hle: bool, mono: bool, dir: Option<&std::path::Path>) -> Result<Bus, String> {
+    pub fn new(rom: &[u8], bios: Vec<u8>, hle: bool, mono: bool) -> Result<Bus, String> {
         let mut sound = Box::new(SoundBus::new());
-        let hash = crate::jit::hash(concat!(include_str!("../md/z80_recomp.rs"), include_str!("../arcade/cpu/z80.rs")).as_bytes());
-        let z80 = Z80Core::new(&mut *sound, dir, "z80", hash)?;
+        let z80 = SoundCpu::new(&mut *sound)?;
         let cut = rom.len().min(SIZE);
         let mut b = Bus {
             ram: vec![0; 0x8000],
@@ -123,6 +123,7 @@ impl Bus {
             gear: 0,
             extra: 0,
             cycles: 0,
+            quiet: false,
             frame_done: false,
             prescaler: 0,
             counter: [0; 4],
@@ -548,7 +549,7 @@ impl Bus {
     }
     /// Attente d'un accès à la mémoire vidéo pendant l'affichage (mesurée sur la console, par accès).
     fn video_wait(&mut self, a: u32, n: u32) {
-        if a >= 0x8800 && self.video.line < H as u32 {
+        if a >= 0x8800 && !self.quiet && self.video.line < H as u32 {
             self.extra += n;
         }
     }
@@ -712,6 +713,9 @@ impl Board for Bus {
     }
     fn sync_flag(&mut self) -> &mut bool {
         &mut self.sync
+    }
+    fn set_quiet(&mut self, on: bool) {
+        self.quiet = on;
     }
     fn hle(&mut self, st: &mut State, n: u32) {
         super::bios::call(self, st, n);

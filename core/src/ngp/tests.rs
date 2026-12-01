@@ -270,11 +270,11 @@ fn sst_form(path: &std::path::Path, rig: &mut Rig, flat: &mut Flat, limit: u32, 
                 flat.set(x, v as u8);
             }
             let mut s = st;
-            Interp::step(&mut s, flat, 0, &mut 0);
+            Interp::step(&mut s, flat, 0, &mut Fetch::default());
             let mut left = 70_000;
             while repeat && s.pc == start && left > 0 {
                 left -= 1;
-                Interp::step(&mut s, flat, 0, &mut 0);
+                Interp::step(&mut s, flat, 0, &mut Fetch::default());
             }
             let m: Vec<u8> = rb.iter().map(|&(x, _)| flat.ram[x as usize]).collect();
             (s, m, ())
@@ -373,6 +373,7 @@ pub fn random_state(rng: &mut Rng) -> State {
     st.r[ALT] = rng.next() & 0xD7;
     st.r[IFF] = rng.next() & 7;
     st.r[RFP] = rng.next() & 3;
+    st.credit = rng.next() % 17;
     st.r[INTNEST] = rng.next() & 0xFF;
     for i in 0..4 {
         st.r[DMAS + i] = rng.next();
@@ -448,11 +449,14 @@ fn random_programs() {
         let limit = 1 + (round % 8) as usize;
         let c = rig.block(limit);
         let mark = bus.log.len();
-        let (mut done, mut debt, mut n) = (0, 0, 0);
-        while done < c && n < limit && st.halted == 0 {
-            done += Interp::step(&mut st, &mut bus, done, &mut debt);
+        let (mut done, mut fetch, mut n) = (0, Fetch::default(), 0);
+        let credit = st.credit;
+        while done - credit.min(fetch.early) < c && n < limit && st.halted == 0 {
+            done += Interp::step(&mut st, &mut bus, done, &mut fetch);
             n += 1;
         }
+        done -= credit.min(fetch.early);
+        st.credit = fetch.left();
         steps += n as u64;
         let end = start + code.len() as u32 + 16;
         let skip = bus.log[mark..].iter().any(|&a| a >= start && a < end);
@@ -461,7 +465,7 @@ fn random_programs() {
         let mut touched = bus.log.clone();
         touched.extend(&rig.bus.log);
         let mem = touched.iter().find(|&&a| bus.ram[a as usize] != rig.bus.ram[a as usize]);
-        let same = st.r == j.r && st.pc == j.pc && st.halted == j.halted && done == c && mem.is_none();
+        let same = st.r == j.r && st.pc == j.pc && st.halted == j.halted && st.credit == j.credit && done == c && mem.is_none();
         if !same && !skip {
             bad += 1;
             if bad <= 4 {

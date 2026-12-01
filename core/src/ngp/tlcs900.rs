@@ -4,7 +4,7 @@
 //! Durées : états du manuel (un état : deux cycles), plus le coût de la lecture du programme. Celui-ci vient
 //! de mesures publiées faites sur la console (cartouche : 4 cycles par octet, lus d'avance sur 4 octets ;
 //! 4 cycles par donnée et par saut pris). Les zones sans matériel ne coûtent rien de plus que le manuel.
-use super::sem::{Sem, State, *};
+use super::sem::{Fetch, Sem, State, *};
 
 /// Opérations concrètes (`Sem::call`).
 pub const C_DIV8: u32 = 0;
@@ -84,21 +84,31 @@ impl<S: Sem> Op<'_, S> {
         self.done_more(states, 0)
     }
     fn done_more(&mut self, states: u32, more: u32) {
+        let mut f = self.s.fetch().clone();
+        let c = self.cost(&mut f, states, more);
+        self.s.set_fetch(f);
+        self.s.cycles(c);
+    }
+    /// Cycles de l'instruction, et lecture du programme après elle.
+    fn cost(&self, f: &mut Fetch, states: u32, more: u32) -> u32 {
         let mut exec = 2 * (states + self.ea_states);
         let per = fetch_cost(self.start);
         if per != 0 {
             exec += more;
             let len = self.pc.wrapping_sub(self.start) & 0xFF_FFFF;
-            let debt = self.s.debt();
-            *debt += (per * len) as i32 - exec as i32;
-            let stall = (*debt).max(0);
-            *debt = (*debt - stall).max(-QUEUE);
+            f.debt += (per * len) as i32 - exec as i32;
+            let stall = f.debt.max(0);
+            f.full |= f.debt <= -QUEUE;
+            f.debt = (f.debt - stall).max(-QUEUE);
+            if !f.full {
+                f.early += stall as u32;
+            }
             exec += stall as u32;
             if is_cart(self.start) {
                 exec += 4 * self.accesses;
             }
         }
-        self.s.cycles(exec);
+        exec
     }
     /// Cycles d'un saut pris, en plus de ses états.
     fn taken(&self) -> u32 {
@@ -636,7 +646,7 @@ impl<S: Sem> Op<'_, S> {
     fn muldiv_done(&mut self, op: u32, sz: u32, extra: u32) {
         let st = [[11, 14], [9, 12], [15, 23], [18, 26]][op as usize][sz as usize];
         // Mesurés un peu plus lents que le manuel sur la console.
-        let more = [[2, 2], [2, 8], [2, 12], [3, 12]][op as usize][sz as usize];
+        let more = [[2, 10], [2, 8], [2, 12], [3, 12]][op as usize][sz as usize];
         self.done_more(st + extra, more);
     }
 
@@ -658,13 +668,21 @@ impl<S: Sem> Op<'_, S> {
             }
             _ => {
                 let c = self.cond(cc);
-                self.done(states.1);
-                let n = 2 * (states.0 - states.1) + self.taken();
                 let t = self.addr(t);
-                self.s.branch(c, n, t);
+                self.branch(c, t, states);
             }
         }
         true
+    }
+    /// Saut à `t` si `c` : chaque issue a ses états et sa lecture du programme.
+    fn branch(&mut self, c: S::V, t: S::V, states: (u32, u32)) {
+        let (mut yes, mut no) = (self.s.fetch().clone(), self.s.fetch().clone());
+        let cost_yes = self.cost(&mut yes, states.0, 0) + self.taken();
+        let cost_no = self.cost(&mut no, states.1, 0);
+        self.s.set_fetch(yes);
+        self.s.branch(c, cost_yes, t);
+        self.s.set_fetch(no);
+        self.s.cycles(cost_no);
     }
     /// Rien à faire si la condition est fausse ; le bloc finit dans les deux cas.
     fn unless(&mut self, cc: u32, states: (u32, u32)) -> bool {
@@ -675,10 +693,15 @@ impl<S: Sem> Op<'_, S> {
         if cc != 8 {
             let c = self.cond(cc);
             let c = self.s.not01(c);
-            self.done(states.1);
+            // Accès comptés seulement si la condition est vraie.
+            let (mut yes, mut no) = (self.s.fetch().clone(), self.s.fetch().clone());
+            let cost_yes = self.cost(&mut yes, states.0, 0);
+            let cost_no = self.cost(&mut no, states.1, 0) - 4 * self.accesses * is_cart(self.start) as u32;
             let k = self.s.k(self.pc);
-            self.s.branch(c, 0, k);
-            self.s.cycles(2 * (states.0 - states.1));
+            self.s.set_fetch(no);
+            self.s.branch(c, cost_no, k);
+            self.s.set_fetch(yes);
+            self.s.cycles(cost_yes);
         } else {
             self.done(states.0);
         }
@@ -1030,12 +1053,14 @@ fn src<S: Sem>(o: &mut Op<S>, a: S::V, sz: u32, first: u32) -> bool {
             // XIX et XIY, ou XDE et XHL.
             let (rs, rd) = if first & 7 == 5 { (o.cur(5, 2), o.cur(4, 2)) } else { (o.cur(3, 2), o.cur(2, 2)) };
             let (vs, vd) = (o.rd(rs, 2), o.rd(rd, 2));
+            o.s.quiet(true);
             let v = o.load(vs, sz);
             let nd = o.s.addk(vd, d);
             o.wr(rd, 2, nd);
             let ns = o.s.addk(vs, d);
             o.wr(rs, 2, ns);
             o.store(vd, sz, v);
+            o.s.quiet(false);
             block_end(o, sz, None, Some(vs))
         }
         // CPI, CPIR, CPD, CPDR
@@ -1174,7 +1199,9 @@ fn block_end<S: Sem>(o: &mut Op<S>, sz: u32, compare: Option<bool>, from: Option
     }
     // 7n + 1 (ou 6n + 1) états ; le transfert occupe le bus, la file se vide.
     o.done(one);
-    *o.s.debt() = 0;
+    let f = o.s.fetch();
+    f.debt = 0;
+    f.full = true;
     let again = match compare {
         None => more,
         Some(_) => {
@@ -1471,13 +1498,11 @@ fn reg<S: Sem>(o: &mut Op<S>, r: Reg, sz: u32, code: Option<u32>) -> bool {
             let v = o.s.addk(v, u32::MAX);
             let v = o.s.andk(v, mask(sz));
             o.wr(r, sz, v);
-            o.done(4);
             let z = o.s.eqk(v, 0);
             let nz = o.s.not01(z);
             let t = o.pc.wrapping_add(d) & 0xFF_FFFF;
             let t = o.s.k(t);
-            let n = 4 + o.taken();
-            o.s.branch(nz, n, t);
+            o.branch(nz, t, (6, 4));
         }
         // ANDCF, ORCF, XORCF, LDCF, STCF
         0x20..=0x24 | 0x28..=0x2C if sz < 2 => {
