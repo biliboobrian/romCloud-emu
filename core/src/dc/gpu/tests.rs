@@ -640,7 +640,7 @@ fn images_en_memoire() {
     let mut a = Con::new(None);
     let mut b = Con::new(Some(g));
     let mut r = Rng(77);
-    let (mut scans, mut words, mut bad_s, mut bad_w) = (0u64, 0u64, 0u64, 0u64);
+    let (mut scans, mut words, mut bad_s, mut bad_w, mut exact) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for n in 0..count(60) {
         let fmt = r.n(4);
         let same = [0, 1, 2, 0][fmt as usize];
@@ -678,6 +678,7 @@ fn images_en_memoire() {
                 // Le 5-6-5 de la sortie peut basculer d'un cran (8) pour un écart de 1.
                 let far = (0..3).any(|i| (x >> (8 * i) & 255).abs_diff(y >> (8 * i) & 255) > 8);
                 scans += 1;
+                exact += (x == y) as u64;
                 bad_s += far as u64;
             } else {
                 words += 1;
@@ -693,9 +694,10 @@ fn images_en_memoire() {
             println!("{n} fmt {} tex {} entrelacée {} partielle {} demi {} v {:x} décalage {} écran {} écriture {} alpha {} : écran {bad_s}, mots {bad_w}, relectures {}", q.fmt, q.tex_fmt, q.twiddled, q.partial, q.half_x, q.vscale, q.shift, q.fb_fmt, q.poke, q.alpha, b.p.gpu_reads - before);
         }
     }
-    println!("écran : {bad_s} pixels différents sur {scans} ; mémoire : {bad_w} mots sur {words}");
+    println!("écran : {bad_s} pixels différents sur {scans}, {:.3} % identiques ; mémoire : {bad_w} mots sur {words}", exact as f64 * 100.0 / scans as f64);
     println!("{}", b.p.gpu.as_ref().unwrap().sync());
-    assert!(bad_s * 1500 < scans && bad_w * 400 < words);
+    // Identiques : le tramage suit la place à l'écran.
+    assert!(exact * 1000 > scans * 985 && bad_s * 1500 < scans && bad_w * 400 < words);
 }
 
 #[test]
