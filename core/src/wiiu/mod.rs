@@ -2,15 +2,19 @@
 //! dessin logiciel. Aucun micrologiciel de la console ; titres déjà déchiffrés et programmes libres seulement.
 pub mod ax;
 pub mod coreinit;
+pub mod fmath;
 pub mod fs;
 pub mod fsapi;
 pub mod gx2;
 pub mod heap;
+pub mod latte;
 pub mod loader;
 pub mod mem;
 pub mod misc;
 pub mod os;
 pub mod osscreen;
+pub mod tex;
+pub mod tile;
 
 use std::path::Path;
 
