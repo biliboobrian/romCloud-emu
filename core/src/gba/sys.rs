@@ -734,7 +734,7 @@ impl Sys {
         // Interruption déjà demandée : réveil aussitôt, un cycle plus tôt.
         if self.ie & self.iff != 0 {
             self.halted = false;
-            self.woken = false;
+            self.woken = 0;
         }
     }
 
