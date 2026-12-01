@@ -76,6 +76,23 @@ impl Opts {
     }
 }
 
+/// Ligne de mesure ou d'erreur : journal d'Android (étiquette romcloud-emu), sortie d'erreur ailleurs.
+fn log(s: &str) {
+    #[cfg(target_os = "android")]
+    {
+        #[link(name = "log")]
+        extern "C" {
+            fn __android_log_write(prio: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+        }
+        if let Ok(text) = std::ffi::CString::new(s) {
+            // SAFETY : chaînes terminées par un zéro, valables pendant l'appel.
+            unsafe { __android_log_write(4, c"romcloud-emu".as_ptr(), text.as_ptr()) };
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    eprintln!("{s}");
+}
+
 fn caps_tag(c: &Caps) -> u32 {
     c.dual as u32 | (c.early as u32) << 1 | (c.bbox as u32) << 2 | (c.exact_tex as u32) << 3 | (c.exact_blend as u32) << 4
 }
@@ -231,6 +248,12 @@ impl Front {
                     }
                 }
                 let _free = Free(d.clone());
+                // Comme le fil de l'émulation : sur un cœur rapide.
+                #[cfg(target_os = "android")]
+                // SAFETY : appel sans pointeur ; un refus est sans effet.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8);
+                }
                 let mut w = Worker { core: Core::new(g.clone(), 1, &o, dir.as_deref()), xf: Xf::new(), out: Vec::new(), done: d, tag: caps_tag(&g.caps), setup: 0.0 };
                 w.core.init_bbox();
                 for mut p in rx {
@@ -608,6 +631,9 @@ impl Front {
     pub fn save(&mut self) {
         self.pkt.cmds.push(Cmd::Save);
         self.send();
+        if cfg!(target_os = "android") {
+            log(&self.report());
+        }
     }
     /// Attend la compilation des programmes connus ; rend leur nombre.
     pub fn precompile(&mut self) -> usize {
@@ -733,7 +759,7 @@ impl Worker {
                     *self.done.0.lock().unwrap() += 1;
                     self.done.1.notify_all();
                 }
-                Cmd::Save => self.core.pipes.save(self.tag, self.core.track),
+                Cmd::Save => self.core.pipes.save(self.tag, self.core.track, false),
                 Cmd::Wait(tx) => drop(tx.send(self.core.pipes.wait_all())),
                 Cmd::Stats(tx) => {
                     let t = &self.core.t;

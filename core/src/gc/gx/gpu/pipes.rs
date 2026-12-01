@@ -186,29 +186,41 @@ impl Pipes {
         self.s.start.notify_all();
     }
 
-    pub fn save(&self, tag: u32, bbox: bool) {
-        let (data, keys) = {
+    /// Réglages et code compilé gardés, s'il y en a de nouveaux ; `background` : par un fil à part (en cours de partie).
+    pub fn save(&self, tag: u32, bbox: bool, background: bool) {
+        {
             let mut w = self.s.w.lock().unwrap();
             if std::mem::take(&mut w.fresh) == 0 && bbox == self.bbox_seen {
                 return;
             }
-            let mut v = vec![version() ^ tag, bbox as u32];
-            let mut ks: Vec<&Key> = w.map.keys().collect();
-            ks.sort();
-            ks.iter().for_each(|k| v.extend_from_slice(*k));
-            (self.s.cache.as_ref().and_then(|c| c.get_data()), v)
-        };
-        let put = |p: &PathBuf, d: &[u8]| {
-            let t = p.with_extension("tmp");
-            if std::fs::write(&t, d).is_ok() {
-                let _ = std::fs::rename(&t, p);
+        }
+        let (s, cp, kp) = (self.s.clone(), self.cache_path.clone(), self.keys_path.clone());
+        let job = move || {
+            let keys = {
+                let w = s.w.lock().unwrap();
+                let mut v = vec![version() ^ tag, bbox as u32];
+                let mut ks: Vec<&Key> = w.map.keys().collect();
+                ks.sort_by_key(|k| (k[G_FLAGS], **k));
+                ks.iter().for_each(|k| v.extend_from_slice(*k));
+                v
+            };
+            let put = |p: &PathBuf, d: &[u8]| {
+                let t = p.with_extension("tmp");
+                if std::fs::write(&t, d).is_ok() {
+                    let _ = std::fs::rename(&t, p);
+                }
+            };
+            if let (Some(p), Some(d)) = (&cp, s.cache.as_ref().and_then(|c| c.get_data())) {
+                put(p, &d);
+            }
+            if let Some(p) = &kp {
+                put(p, bytemuck::cast_slice(&keys));
             }
         };
-        if let (Some(p), Some(d)) = (&self.cache_path, data) {
-            put(p, &d);
-        }
-        if let Some(p) = &self.keys_path {
-            put(p, bytemuck::cast_slice(&keys));
+        if background {
+            let _ = std::thread::Builder::new().name("programmes gx (écriture)".into()).spawn(job);
+        } else {
+            job();
         }
     }
 

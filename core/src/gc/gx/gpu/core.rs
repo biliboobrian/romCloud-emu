@@ -194,6 +194,7 @@ pub struct Core {
     scr: Vec<(Scr, u8)>,
     map: Vec<u32>,
     poly: (Vec<OutVertex>, Vec<OutVertex>),
+    over: Vec<[[i32; 2]; 3]>,
 }
 
 struct Util {
@@ -240,7 +241,7 @@ impl Gpu {
         }
         let down = adapter.get_downlevel_capabilities().flags;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("gx"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| eprintln!("gx, processeur graphique : {e}")));
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| super::log(&format!("gx, processeur graphique : {e}"))));
         let caps = Caps {
             dual: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             early: features.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST),
@@ -402,6 +403,7 @@ impl Core {
             scr: Vec::new(),
             map: Vec::new(),
             poly: Default::default(),
+            over: Vec::new(),
             g,
         }
     }
@@ -556,7 +558,17 @@ impl Core {
         self.v.resize(n, 0);
         let vp: [f32; 6] = std::array::from_fn(|i| xf.f[0x101A + i]);
         let first = self.i.len();
-        let mut d = Emit { st: &st, vp, k: self.k, stride, first, rect: NO_BOUNDS, dst: st.key[G_OUT] & O_DST != 0, boxed: None, splits: Vec::new() };
+        let dst = st.key[G_OUT] & O_DST != 0;
+        // Mélange sur copie : suite du précédent si les réglages sont les mêmes (la copie sert encore, tant qu'aucun
+        // triangle n'en recouvre un autre).
+        let scissor = st.scissor.map(|x| x as u32);
+        let follow = dst && matches!((self.runs.last(), &self.cur), (Some(Run { kind: Kind::Draw(r), first: f, count, scissor: sc, dst: Some(_) }), Some((_, Some(now)))) if r.u == now.u && *sc == scissor && *f + *count == first as u32);
+        let mut over = std::mem::take(&mut self.over);
+        if !follow {
+            over.clear();
+        }
+        let boxed = if follow { self.runs.last().and_then(|r| r.dst) } else { None };
+        let mut d = Emit { st: &st, vp, k: self.k, stride, first, rect: NO_BOUNDS, dst, boxed, over, splits: Vec::new() };
         match prim {
             5..=7 => self.wide(&mut d, prim, v),
             _ => {
@@ -582,6 +594,7 @@ impl Core {
             }
         }
         let (rect, splits, boxed) = (d.rect, std::mem::take(&mut d.splits), d.boxed);
+        self.over = d.over;
         if self.i.len() == first {
             return;
         }
@@ -592,9 +605,11 @@ impl Core {
         self.need.0 = self.need.0.max(rect[1] as u32 + 1);
         self.need.1 = self.need.1.max(rect[3] as u32 + 1);
         let ready = self.cur.as_ref().unwrap().1.clone().unwrap();
-        let scissor = st.scissor.map(|x| x as u32);
         if boxed.is_some() {
             let mut a = first;
+            if follow {
+                a = self.runs.pop().unwrap().first as usize;
+            }
             for (end, b) in splits {
                 self.runs.push(Run { kind: Kind::Draw(ready.clone()), scissor, first: a as u32, count: (end - a) as u32, dst: Some(b) });
                 a = end;
@@ -1054,6 +1069,11 @@ impl Core {
     fn trim(&mut self) {
         self.frame += 1;
         let f = self.frame;
+        // Programmes nouveaux gardés en cours de partie (un arrêt brutal de l'application les perdrait).
+        if f % 600 == 0 {
+            let tag = super::caps_tag(&self.g.caps);
+            self.pipes.save(tag, self.track, true);
+        }
         if f % 64 == 0 {
             let n = self.bgs.len();
             self.bgs.retain(|_, b| f - b.1 < 120);
@@ -1228,6 +1248,19 @@ fn pass<'a>(enc: &'a mut wgpu::CommandEncoder, c: &wgpu::TextureView, z: Option<
     })
 }
 
+/// Deux triangles ont-ils une partie commune (plus qu'une arête) ? Axes séparateurs.
+fn overlap(a: &[[i32; 2]; 3], b: &[[i32; 2]; 3]) -> bool {
+    let cross = |p: [i32; 2], q: [i32; 2], r: [i32; 2]| (q[0] - p[0]) as i64 * (r[1] - p[1]) as i64 - (q[1] - p[1]) as i64 * (r[0] - p[0]) as i64;
+    let split = |a: &[[i32; 2]; 3], b: &[[i32; 2]; 3]| {
+        (0..3).any(|i| {
+            let (p, q) = (a[i], a[(i + 1) % 3]);
+            let s = cross(p, q, a[(i + 2) % 3]).signum();
+            b.iter().all(|&r| cross(p, q, r) * s <= 0)
+        })
+    };
+    !split(a, b) && !split(b, a)
+}
+
 /// Triangles d'un dessin.
 struct Emit<'a> {
     st: &'a GState,
@@ -1239,6 +1272,7 @@ struct Emit<'a> {
     dst: bool,
     /// Mélange sur copie : rectangle des triangles depuis la dernière copie.
     boxed: Option<[i32; 4]>,
+    over: Vec<[[i32; 2]; 3]>,
     splits: Vec<(usize, [i32; 4])>,
 }
 
@@ -1309,14 +1343,16 @@ impl Emit<'_> {
         if self.dst {
             // Un triangle qui recouvre un précédent demande une nouvelle copie de l'image.
             match &mut self.boxed {
-                Some(o) if b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3] => {
+                Some(o) if b[0] < o[2] && o[0] < b[2] && b[1] < o[3] && o[1] < b[3] && (self.over.len() >= 200 || self.over.iter().any(|q| overlap(q, &p))) => {
                     let o = *o;
                     self.splits.push((self.first, o));
                     self.boxed = Some(b);
+                    self.over.clear();
                 }
                 Some(o) => *o = [o[0].min(b[0]), o[1].min(b[1]), o[2].max(b[2]), o[3].max(b[3])],
                 None => self.boxed = Some(b),
             }
+            self.over.push(p);
         }
         true
     }

@@ -561,6 +561,19 @@ fn copies() {
             _ => 3,
         };
         let what = format!("format {f} {w}×{h} moitié {half} lum {intensity} efb {pf}");
+        // Le processeur remplace parfois la copie (par d'autres octets, ou ceux d'avant) : c'est eux qu'il faut voir.
+        let over = i % 5 == 4;
+        if over {
+            let len = (h.div_ceil(bh) * row) as usize;
+            let keep = i % 2 == 0;
+            for k in 0..len {
+                let v = if keep { (k * 3) as u8 } else { r.next() as u8 };
+                p.sram[at as usize + k] = v;
+                p.gram[at as usize + k] = v;
+            }
+            p.bp(0x66, 0);
+            p.run();
+        }
         if i & 16 == 0 {
             p.proj(false);
             p.layout(1, 1);
