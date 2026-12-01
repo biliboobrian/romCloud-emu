@@ -47,8 +47,9 @@ fn run_thread(os: &mut Os) {
 pub fn default_threads(os: &mut Os, entry: u32, stack: u32) {
     for k in [0u32, 2, 1] {
         let a = os.sys_alloc(T_SIZE, 64);
-        let n = if k == 1 { stack.max(0x1_0000) } else { 0x1_0000 };
-        let sp = if n > 0x10_0000 {
+        // Le titre hôte des programmes libres donne une grande pile au fil principal.
+        let n = if k == 1 { stack.max(0x10_0000) } else { 0x1_0000 };
+        let sp = if n >= 0x10_0000 {
             os.ld.data_next = (os.ld.data_next + n + 0xFFF) & !0xFFF;
             os.ld.data_next
         } else {

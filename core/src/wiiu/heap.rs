@@ -2,6 +2,8 @@
 use super::mem::*;
 use super::os::*;
 
+const MODULES: u32 = 48 << 20;
+
 #[derive(Default)]
 pub struct Heaps {
     /// Tas de base : MEM1, MEM2, premier plan.
@@ -265,7 +267,8 @@ fn frm_free(os: &Os, h: u32, mode: u32) {
 
 /// Crée les tas de base une fois les modules chargés.
 pub fn init(os: &mut Os) {
-    let a = (os.ld.data_next + 0xFFFF) & !0xFFFF;
+    // Place gardée pour les modules chargés en cours de route.
+    let a = ((os.ld.data_next + 0xFFFF) & !0xFFFF) + MODULES;
     os.heap.base[0] = frm_create(os, MEM1, MEM1_LEN, 4);
     os.heap.base[2] = frm_create(os, FG, 0x0280_0000, 4);
     os.heap.base[1] = exp_create(os, a, MEM2 + MEM2_LEN - a, 4);

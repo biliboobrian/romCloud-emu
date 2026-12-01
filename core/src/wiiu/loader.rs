@@ -480,7 +480,9 @@ fn find_module(os: &mut Os, name: &str) -> Option<usize> {
         os.ld.modules.push(m);
         return Some(os.ld.modules.len() - 1);
     }
-    let d = os.fs.read_all(&format!("/vol/code/{n}.rpl"))?;
+    // Dans code/, ou à côté du programme (« ~/wiiu/libs/x.rpl » du chargeur de programmes libres : carte SD).
+    let sd = format!("/vol/external01/{}", name.trim_start_matches("~/"));
+    let d = os.fs.read_all(&format!("/vol/code/{n}.rpl")).or_else(|| os.fs.read_all(&sd))?;
     let first = os.ld.modules.len();
     match os.load_module(&n, &d) {
         Ok(i) => {

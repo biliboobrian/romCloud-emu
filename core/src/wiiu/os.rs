@@ -159,6 +159,7 @@ pub struct Os {
     pub ld: super::loader::Loader,
     pub fs: super::fsapi::Fs,
     pub io: super::misc::Io,
+    pub net: super::net::Net,
     pub ax: super::ax::Ax,
     pub gx: super::gx2::Gx2,
     pub warned: std::collections::HashSet<String>,
@@ -239,11 +240,12 @@ impl Os {
             ld: Default::default(),
             fs: super::fsapi::Fs::new(content, dir),
             io: super::misc::Io::new(),
+            net: Default::default(),
             ax: super::ax::Ax::new(),
             gx: super::gx2::Gx2::new(dir),
             warned: Default::default(),
         });
-        for t in [TABLE, super::coreinit::TABLE, super::heap::TABLE, super::loader::TABLE, super::fsapi::TABLE, super::fsapi::FS, super::misc::TABLE, super::ax::TABLE, super::gx2::TABLE, super::osscreen::TABLE] {
+        for t in [TABLE, super::coreinit::TABLE, super::heap::TABLE, super::loader::TABLE, super::fsapi::TABLE, super::fsapi::FS, super::misc::TABLE, super::net::TABLE, super::ax::TABLE, super::gx2::TABLE, super::osscreen::TABLE] {
             for (lib, name, f) in t {
                 let i = os.fns.len() as u32;
                 os.fns.push((lib, name.to_string(), *f));

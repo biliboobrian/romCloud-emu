@@ -104,6 +104,18 @@ unsafe extern "C" fn h_tex(c: *mut Ctx, index: u32) {
 }
 pub fn tex_op(c: &mut Ctx, t: &isa::Tex) {
     let b = unsafe { &*c.binds };
+    // Cas le plus courant : image simple, filtre unique, sans décalage (même résultat que le chemin général).
+    if matches!(t.op, 0x10 | 0x11 | 0x13) && t.off == [0; 3] && !t.raw[0] && !t.raw[1] {
+        if let (Some(Some(x)), Some(s)) = (b.tex.get(t.resource as usize), b.samplers.get(t.sampler as usize)) {
+            if s.min == s.mag && (s.mip == 0 || x.tex.levels.len() == 1) {
+                let (u, v) = (c.tin[0].map(f32::from_bits), c.tin[1].map(f32::from_bits));
+                if let Some(o) = x.sample_fast(s, &u, &v, 0.0) {
+                    c.tout = o.map(|v| v.map(f32::to_bits));
+                    return;
+                }
+            }
+        }
+    }
     let f: [[f32; 4]; 4] = std::array::from_fn(|i| c.tin[i].map(f32::from_bits));
     let raw = [t.raw[0], t.raw[1], t.raw[2]];
     let put = |c: &mut Ctx, k: usize, v: [f32; 4]| {
@@ -162,13 +174,24 @@ pub fn tex_op(c: &mut Ctx, t: &isa::Tex) {
         _ => {
             // SAMPLE, _L, _LB, _LZ, _G, _G_L, _G_LB, _G_LZ ; +8 : comparaison de profondeur.
             let kind = t.op & 7;
-            let g: [[[f32; 4]; 3]; 2] = std::array::from_fn(|d| std::array::from_fn(|i| c.grad[d][i].map(f32::from_bits)));
             let mut lod = match kind {
                 1 | 5 => f[3],
                 3 | 7 => [0.0; 4],
-                4 | 6 => x.quad_lod(&f, raw, Some(&g)),
+                4 | 6 => {
+                    let g: [[[f32; 4]; 3]; 2] = std::array::from_fn(|d| std::array::from_fn(|i| c.grad[d][i].map(f32::from_bits)));
+                    x.quad_lod(&f, raw, Some(&g))
+                }
+                // Sans mipmaps et sans différence entre les deux filtres, la LOD ne change rien.
+                _ if (smp.mip == 0 || x.tex.levels.len() == 1) && smp.min == smp.mag => [0.0; 4],
                 _ => x.quad_lod(&f, raw, None),
             };
+            if matches!(kind, 0 | 1 | 3) && t.op & 8 == 0 && t.off == [0; 3] && !raw[0] && !raw[1] && (kind != 1 || lod == [lod[0]; 4]) {
+                let l = if kind == 0 { lod[0] + t.bias as f32 / 16.0 + smp.lod[2] } else { lod[0] };
+                if let Some(o) = x.sample_fast(&smp, &f[0], &f[1], l) {
+                    c.tout = o.map(|v| v.map(f32::to_bits));
+                    return;
+                }
+            }
             for k in 0..4 {
                 if matches!(kind, 2 | 6) {
                     lod[k] += f[3][k];

@@ -81,7 +81,7 @@ pub fn build(isa: &dyn TargetIsa, p: &Program, unknown: &mut Vec<String>) -> Fun
             }
         }
     }
-    t.run(0);
+    t.run(0, p.cf.len());
     if p.kill {
         let k = t.get(V_KILLED);
         t.st(k, offset_of!(Ctx, killed) as i32);
@@ -694,16 +694,67 @@ impl T<'_, '_> {
         }
     }
 
+    /// Partie qui ne s'exécute que pour les fils actifs en `i` : passée d'un coup s'il n'y en a aucun (sans effet alors).
+    /// Rend l'indice de la dernière instruction traduite.
+    fn skip(&mut self, i: usize) -> usize {
+        let (mut depth, mut loops) = (0i32, 0);
+        let mut j = i + 1;
+        while let Some(c) = self.p.cf.get(j) {
+            match c {
+                Cf::Alu { push, pops, .. } => {
+                    depth += *push as i32;
+                    if depth < *pops as i32 {
+                        break;
+                    }
+                    depth -= *pops as i32;
+                }
+                Cf::Push => depth += 1,
+                Cf::Pop { pops } => {
+                    if depth < *pops as i32 {
+                        break;
+                    }
+                    depth -= *pops as i32;
+                }
+                Cf::Else { .. } if depth == 0 => break,
+                Cf::LoopStart { .. } => loops += 1,
+                Cf::LoopEnd if loops == 0 => break,
+                Cf::LoopEnd => loops -= 1,
+                Cf::Return => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        // ALU_PUSH_BEFORE qui dépilerait aussi : cas non produit, laissé tel quel.
+        if j <= i + 1 {
+            return i;
+        }
+        let (body, next) = (self.b.create_block(), self.b.create_block());
+        let m = self.get(V_M);
+        let any = self.b.ins().vany_true(m);
+        self.b.ins().brif(any, body, &[], next, &[]);
+        self.b.switch_to_block(body);
+        self.run(i + 1, j);
+        self.b.ins().jump(next, &[]);
+        self.b.switch_to_block(next);
+        self.full = false;
+        j - 1
+    }
+
     /// Traduit depuis `i` jusqu'à un retour, une fin de boucle ou la fin ; rend l'indice suivant.
-    fn run(&mut self, mut i: usize) -> usize {
+    fn run(&mut self, mut i: usize, end: usize) -> usize {
         let p = self.p;
-        while i < p.cf.len() {
+        while i < end {
             self.cf = i;
             match &p.cf[i] {
                 Cf::Alu { groups, push, pops, kind } => {
                     if *push {
                         self.push();
                     }
+                    let (z, o) = (self.k(0), self.k(u32::MAX));
+                    for v in V_AR..=V_PS {
+                        self.set(v, z);
+                    }
+                    self.set(V_PRED, o);
                     let mut next = None;
                     for g in groups {
                         self.group(g, &mut next);
@@ -798,12 +849,16 @@ impl T<'_, '_> {
                     self.full = false;
                 }
                 Cf::Push => self.push(),
-                Cf::Else { .. } => self.invert(),
+                Cf::Else { .. } => {
+                    self.invert();
+                    i = self.skip(i);
+                }
+                Cf::Jump => i = self.skip(i),
                 Cf::Pop { pops } => self.pop(*pops),
                 Cf::Call(a) => {
                     self.calls += 1;
                     if self.calls < 64 {
-                        self.run(*a as usize);
+                        self.run(*a as usize, p.cf.len());
                     }
                     self.calls -= 1;
                 }
@@ -818,7 +873,7 @@ impl T<'_, '_> {
                     let k = self.b.ins().bor(m, k);
                     self.set(V_KILLED, k);
                 }
-                Cf::Nop | Cf::Jump | Cf::CallFs => {}
+                Cf::Nop | Cf::CallFs => {}
             }
             i += 1;
         }
@@ -888,7 +943,7 @@ impl T<'_, '_> {
         let z = self.k(0);
         self.set(V_BROKE, z);
         let d = self.depth;
-        let end = self.run(i + 1);
+        let end = self.run(i + 1, self.p.cf.len());
         self.depth = d;
         self.fulls.truncate(d as usize);
         self.full = false;

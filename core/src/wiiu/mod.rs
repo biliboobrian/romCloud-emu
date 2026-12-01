@@ -13,6 +13,7 @@ pub mod latte;
 pub mod loader;
 pub mod mem;
 pub mod misc;
+pub mod net;
 pub mod os;
 pub mod osscreen;
 pub mod raster;
@@ -93,7 +94,7 @@ impl WiiU {
     }
 
     /// Image d'un écran (0 TV, 1 GamePad) : largeur, hauteur, pixels 0xAABBGGRR.
-    fn screen(&self, k: usize) -> Option<(usize, usize, Vec<u32>)> {
+    fn screen(&self, k: usize) -> Option<gx2::Image> {
         if let Some(a) = osscreen::front(&self.os, k) {
             let (pitch, w, h) = osscreen::DIM[k];
             let mut v = Vec::with_capacity((w * h) as usize);
@@ -102,7 +103,7 @@ impl WiiU {
                     v.push(p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | 0xFF00_0000);
                 }
             }
-            return (v.len() == (w * h) as usize).then_some((w as usize, h as usize, v));
+            return (v.len() == (w * h) as usize).then_some((w as usize, h as usize, std::sync::Arc::new(v)));
         }
         self.os.gx.shown(k)
     }

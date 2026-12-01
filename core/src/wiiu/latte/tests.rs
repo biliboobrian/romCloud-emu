@@ -87,6 +87,9 @@ fn rnd_body(r: &mut Rng, rel: bool, depth: u32, in_loop: bool, out: &mut Vec<Cf>
         match r.below(if depth < 3 { 9 } else { 4 }) {
             5 | 6 => {
                 out.push(Cf::Alu { groups, push: true, pops: 0, kind: 9 });
+                if r.below(2) == 0 {
+                    out.push(Cf::Jump);
+                }
                 rnd_body(r, rel, depth + 1, in_loop, out);
                 if r.below(2) == 0 {
                     out.push(Cf::Else { pops: 0 });

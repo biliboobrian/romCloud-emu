@@ -52,7 +52,7 @@ pub struct Gpu {
     pub shaders: Mutex<latte::Cache>,
     queue: Vec<Draw>,
     ctx: Box<Ctx>,
-    threads: usize,
+    pool: raster::Pool,
     pub frame: u64,
     version: u64,
     pub stats: Stats,
@@ -87,7 +87,7 @@ fn mem_hash(mem: &Mem, r: &[(u32, u32)], full: bool) -> u64 {
 impl Gpu {
     pub fn new(dir: Option<&Path>) -> Gpu {
         let threads = std::env::var("WIIU_THREADS_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
-        Gpu { regs: vec![0; 0xE000], contexts: HashMap::new(), context: 0, surfs: Vec::new(), textures: HashMap::new(), shaders: latte::Cache::new(dir), queue: Vec::new(), ctx: Ctx::new(), threads, frame: 0, version: 0, stats: Stats::default(), log: Vec::new(), index_type: 0, instances: 1 }
+        Gpu { regs: vec![0; 0xE000], contexts: HashMap::new(), context: 0, surfs: Vec::new(), textures: HashMap::new(), shaders: latte::Cache::new(dir), queue: Vec::new(), ctx: Ctx::new(), pool: raster::Pool::new(threads.saturating_sub(1)), frame: 0, version: 0, stats: Stats::default(), log: Vec::new(), index_type: 0, instances: 1 }
     }
     #[inline]
     pub fn r(&self, a: u32) -> u32 {
@@ -522,7 +522,7 @@ impl Gpu {
         }
         let t0 = std::time::Instant::now();
         self.stats.flushes += 1;
-        self.stats.pixels += raster::run(&self.queue, self.threads);
+        self.stats.pixels += raster::run(&self.queue, &self.pool);
         self.queue.clear();
         self.stats.t_raster += t0.elapsed().as_secs_f64();
     }

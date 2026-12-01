@@ -514,6 +514,10 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     ("coreinit", "OSDriver_Deregister", ZERO),
     ("coreinit", "OSDriver_CopyFromSaveArea", ZERO),
     ("coreinit", "OSDriver_CopyToSaveArea", ZERO),
+    ("avm", "AVMSetTVEnable", ONE),
+    ("avm", "AVMSetDRCEnable", ONE),
+    ("avm", "AVMGetDRCScanMode", ZERO),
+    ("tve", "TVEGetCurrentPort", ZERO),
     // Copies par DMA : immédiates
     ("dmae", "DMAECopyMem", |os| {
         let (d, s, n, sw) = (os.a(0), os.a(1), os.a(2), os.a(3));
@@ -545,26 +549,7 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     ("dmae", "DMAESetTimeout", NOP),
     ("dmae", "DMAEGetTimeout", ZERO),
     ("dmae", "DMAESemaphore", |os| os.ret64(1)),
-    // Réseau : absent
-    ("nsysnet", "socket_lib_init", ZERO),
-    ("nsysnet", "socket_lib_finish", ZERO),
-    ("nsysnet", "socketlasterr", |os| os.ret(50)),
-    ("nsysnet", "socket", FAIL),
-    ("nsysnet", "accept", FAIL),
-    ("nsysnet", "bind", FAIL),
-    ("nsysnet", "connect", FAIL),
-    ("nsysnet", "listen", FAIL),
-    ("nsysnet", "recv", FAIL),
-    ("nsysnet", "recvfrom", FAIL),
-    ("nsysnet", "send", FAIL),
-    ("nsysnet", "sendto", FAIL),
-    ("nsysnet", "select", ZERO),
-    ("nsysnet", "shutdown", FAIL),
-    ("nsysnet", "socketclose", ZERO),
-    ("nsysnet", "setsockopt", FAIL),
-    ("nsysnet", "getsockopt", FAIL),
-    ("nsysnet", "getaddrinfo", |os| os.ret(0xFE)),
-    ("nsysnet", "freeaddrinfo", NOP),
+    // Réseau : voir `net`
     ("nsysnet", "gethostbyname", ZERO),
     ("nsysnet", "htonl", |os| {
         let v = os.a(0);

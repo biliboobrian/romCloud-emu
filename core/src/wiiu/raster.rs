@@ -302,8 +302,54 @@ pub fn swap_in(sw: u32, n: usize, c: [f32; 4]) -> [f32; 4] {
     }
 }
 
+/// Fils de dessin, gardés d'un dessin à l'autre (en créer coûte plus cher que beaucoup de dessins).
+pub struct Pool {
+    tx: Vec<std::sync::mpsc::Sender<Job>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+/// Travail commun : pointeur vers une fermeture qui vit jusqu'à la fin de `Pool::run`.
+struct Job(*const (dyn Fn() + Sync));
+// SAFETY : `run` attend la fin de tous les fils avant de rendre la main.
+unsafe impl Send for Job {}
+
+impl Pool {
+    pub fn new(n: usize) -> Pool {
+        let (dtx, done) = std::sync::mpsc::channel();
+        let tx = (0..n)
+            .map(|_| {
+                let (tx, rx) = std::sync::mpsc::channel::<Job>();
+                let d = dtx.clone();
+                std::thread::spawn(move || {
+                    while let Ok(j) = rx.recv() {
+                        // SAFETY : voir `Job`.
+                        unsafe { (*j.0)() };
+                        if d.send(()).is_err() {
+                            return;
+                        }
+                    }
+                });
+                tx
+            })
+            .collect();
+        Pool { tx, done }
+    }
+    /// Exécute `f` sur ce fil et sur `n` autres.
+    fn run(&self, n: usize, f: &(dyn Fn() + Sync)) {
+        let n = n.min(self.tx.len());
+        // SAFETY : la durée de vie est étendue jusqu'à la fin de cette fonction, qui attend tous les fils.
+        let p: *const (dyn Fn() + Sync) = unsafe { std::mem::transmute(f as *const (dyn Fn() + Sync)) };
+        for t in &self.tx[..n] {
+            t.send(Job(p)).expect("fil de dessin");
+        }
+        f();
+        for _ in 0..n {
+            self.done.recv().expect("fil de dessin");
+        }
+    }
+}
+
 /// Exécute les dessins ; rend le nombre de pixels écrits.
-pub fn run(draws: &[Draw], threads: usize) -> u64 {
+pub fn run(draws: &[Draw], pool: &Pool) -> u64 {
     if draws.is_empty() {
         return 0;
     }
@@ -312,28 +358,26 @@ pub fn run(draws: &[Draw], threads: usize) -> u64 {
     let area: i64 = draws.iter().flat_map(|d| &d.tris).map(|t| (t.x1 - t.x0) as i64 * (t.y1 - t.y0) as i64).sum();
     let bands = ((y1 - y0 + 31) / 32).max(0) as usize;
     let next = AtomicUsize::new(0);
+    let total = std::sync::atomic::AtomicU64::new(0);
     let work = || {
         let mut ctx = Ctx::new();
         let mut n = 0;
         loop {
             let k = next.fetch_add(1, Ordering::Relaxed);
             if k >= bands {
-                return n;
+                break;
             }
             let (a, b) = (y0 + 32 * k as i32, y0 + 32 * (k as i32 + 1));
             for d in draws {
                 n += band(d, &mut ctx, a, b);
             }
         }
+        total.fetch_add(n, Ordering::Relaxed);
     };
-    let threads = threads.min(bands);
-    if threads <= 1 || area < 8000 {
-        return work();
-    }
-    std::thread::scope(|s| {
-        let h: Vec<_> = (1..threads).map(|_| s.spawn(work)).collect();
-        work() + h.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
-    })
+    // Petit dessin : sur ce fil seulement ; sinon un fil par tranche de 4000 pixels, au plus un par bande.
+    let threads = pool.tx.len().min(bands.saturating_sub(1)).min((area / 4000) as usize);
+    pool.run(threads, &work);
+    total.load(Ordering::Relaxed)
 }
 
 fn band(d: &Draw, ctx: &mut Ctx, ya: i32, yb: i32) -> u64 {
@@ -441,7 +485,7 @@ fn quad(st: &State, t: &Tri, ctx: &mut Ctx, x: i32, y: i32, mut cov: u32, par: &
             return 0;
         }
     }
-    let mut color = [[[0f32; 4]; 4]; 8];
+    let mut color = [[[0f32; 4]; 4]; 2];
     let mut zo = z;
     if let Some(ps) = &st.ps {
         let pw: [f32; 4] = std::array::from_fn(|l| 1.0 / (w.0 + b1[l] * w.1 + b2[l] * w.2));
@@ -488,7 +532,7 @@ fn quad(st: &State, t: &Tri, ctx: &mut Ctx, x: i32, y: i32, mut cov: u32, par: &
             }
         }
         let f = |v: &V, l: usize| f32::from_bits(v[l]);
-        for (k, o) in color.iter_mut().enumerate().take(st.colors.len().max(2)) {
+        for (k, o) in color.iter_mut().enumerate() {
             for (l, c) in o.iter_mut().enumerate() {
                 *c = [f(&ctx.color[k][0], l), f(&ctx.color[k][1], l), f(&ctx.color[k][2], l), f(&ctx.color[k][3], l)];
             }
@@ -517,12 +561,24 @@ fn quad(st: &State, t: &Tri, ctx: &mut Ctx, x: i32, y: i32, mut cov: u32, par: &
             continue;
         }
         let o = st.out[k];
+        // Recopie simple d'un quadruplet entier.
+        if cov == 15 && mask == 15 && o < 2 && st.rop == 0xCC && !st.blends[k].on && tg.format == 26 && tg.num == tex::UNORM && st.swaps[k] == 0 {
+            if let (Some(a), Some(b)) = (at(0, tg), at(3, tg)) {
+                let d = tg.bytes();
+                for (l, i) in [(0, a), (1, a + 1), (2, b - 1), (3, b)] {
+                    let c = &color[o][l];
+                    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    d[4 * i..4 * i + 4].copy_from_slice(&(q(c[0]) | q(c[1]) << 8 | q(c[2]) << 16 | q(c[3]) << 24).to_le_bytes());
+                }
+                continue;
+            }
+        }
         for l in 0..4 {
             if cov >> l & 1 == 0 {
                 continue;
             }
             let Some(i) = at(l, tg) else { continue };
-            let mut c = color[o][l];
+            let mut c = if o < 2 { color[o][l] } else { std::array::from_fn(|j| f32::from_bits(ctx.color[o][j][l])) };
             let bytes = tg.bytes();
             let e = &mut bytes[i * tg.bpp..][..tg.bpp];
             let b = &st.blends[k];
@@ -696,7 +752,7 @@ mod tests {
                 }
                 Draw { st: st.clone(), verts, params: Vec::new(), n: 0, tris }
             }).collect();
-            n += run(&draws, threads);
+            n += run(&draws, &Pool::new(threads - 1));
             assert!(n <= brute);
             images.push((z.pack_depth(), n));
             // Sans test de profondeur : tous les pixels comptés un par un.
@@ -704,7 +760,7 @@ mod tests {
             s2.depth = None;
             let st2 = Arc::new(s2);
             let all: Vec<Draw> = draws.into_iter().map(|d| Draw { st: st2.clone(), ..d }).collect();
-            assert_eq!(run(&all, threads), brute);
+            assert_eq!(run(&all, &Pool::new(threads - 1)), brute);
         }
         assert!(images[0] == images[1]);
     }

@@ -28,7 +28,7 @@ pub struct Gx2 {
     apertures: Vec<(u32, u32, u32, u32)>,
     pub swapped: u64,
 }
-type Image = (usize, usize, std::sync::Arc<Vec<u32>>);
+pub type Image = (usize, usize, std::sync::Arc<Vec<u32>>);
 
 const CTX: u32 = 0x2_8000;
 
@@ -36,9 +36,8 @@ impl Gx2 {
     pub fn new(dir: Option<&Path>) -> Gx2 {
         Gx2 { screen: Screen::default(), gpu: Gpu::new(dir), list: None, scan: [None, None], queue: Vec::new(), show: [None, None], enabled: [true, true], swaps: 0, flips: 0, interval: 1, since: 0, last_flip: 0, last_vsync: 0, stamp: 0, callbacks: [(0, 0); 5], alloc: (0, 0), apertures: Vec::new(), swapped: 0 }
     }
-    pub fn shown(&self, k: usize) -> Option<(usize, usize, Vec<u32>)> {
-        let (w, h, p) = self.show[k].as_ref().filter(|_| self.enabled[k])?;
-        Some((*w, *h, p.to_vec()))
+    pub fn shown(&self, k: usize) -> Option<Image> {
+        self.show[k].clone().filter(|_| self.enabled[k])
     }
     pub fn flush(&mut self) {
         self.gpu.shaders.lock().unwrap().save();
@@ -46,7 +45,7 @@ impl Gx2 {
     pub fn describe(&self) -> String {
         let s = &self.gpu.stats;
         let c = self.gpu.shaders.lock().unwrap();
-        let mut o = format!(" ; GX2 : {} échanges, {} dessins, {} sommets, {} triangles, {} pixels, {} nuanceurs traduits ({} du cache), {} textures ; sommets {:.2} s, dessin {:.2} s, textures {:.2} s", self.swapped, s.draws, s.verts, s.tris, s.pixels, c.compiled, c.loaded, s.decoded, s.t_vertex, s.t_raster, s.t_tex);
+        let mut o = format!(" ; GX2 : {} échanges, {} dessins, {} sommets, {} triangles, {} pixels en {} fois, {} nuanceurs traduits ({} du cache), {} textures ; sommets {:.2} s, dessin {:.2} s, textures {:.2} s", self.swapped, s.draws, s.verts, s.tris, s.pixels, s.flushes, c.compiled, c.loaded, s.decoded, s.t_vertex, s.t_raster, s.t_tex);
         for l in self.gpu.log.iter().chain(c.unknown.iter()).take(12) {
             o += &format!("\nGX2 : {l}");
         }
@@ -327,8 +326,20 @@ fn sampler_bits(os: &Os, p: u32, w: u32, shift: u32, n: u32, v: u32) {
 }
 fn uniform_block(os: &mut Os, cache: u32, size: u32) {
     let (i, n, p) = (os.a(0), os.a(1), os.a(2));
+    put_block(os, cache, size, i, n, p);
+}
+/// Bloc de constantes : cache de constantes, et tampon lu par VFETCH (indices calculés).
+fn put_block(os: &mut Os, cache: u32, size: u32, i: u32, n: u32, p: u32) {
+    let i = i & 15;
     regs(os, size + 4 * i, &[n.div_ceil(256)]);
     regs(os, cache + 4 * i, &[p >> 8]);
+    let stage = match cache {
+        0x2_8940 => 0x80,
+        0x2_8980 => 0x120,
+        _ => 0x1D0,
+    };
+    // Quatre flottants par élément, petit-boutiste.
+    regs(os, 0x3_8000 + (stage + i) * 28, &[p, n.wrapping_sub(1), 16 << 8 | 35 << 20 | 2 << 26, 0, 0, 0, 3 << 30]);
 }
 fn uniform_reg(os: &mut Os, base: u32) {
     let (o, n, p) = (os.a(0), os.a(1), os.a(2));
@@ -660,6 +671,8 @@ fn buf(os: &Os, k: usize) -> (u32, u32, u32, u32) {
     let p = os.a(k);
     (os.mem.r32(p), os.mem.r32(p + 4), os.mem.r32(p + 8), os.mem.r32(p + 12))
 }
+/// Mémoire allouée par GX2R (à rendre à la destruction).
+const ALLOCATED: u32 = 1 << 29;
 fn invalidate(os: &mut Os, a: u32, n: u32) {
     os.gx.gpu.written(a, n, false)
 }
@@ -1268,17 +1281,20 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
         os.ret(1);
         gx2r_alloc(os, f, (s * n).next_multiple_of(64), 256, move |os, a| {
             os.mem.w32(p + 12, a);
+            os.mem.w32(p, f | ALLOCATED);
             os.ret((a != 0) as u32)
         })
     }),
     ("gx2", "GX2RCreateBufferUserMemory", |os| {
-        os.mem.w32(os.a(0) + 12, os.a(1));
+        let p = os.a(0);
+        os.mem.w32(p, os.mem.r32(p) & !ALLOCATED);
+        os.mem.w32(p + 12, os.a(1));
         os.ret(1)
     }),
     ("gx2", "GX2RDestroyBufferEx", |os| {
         let (f, _, _, a) = buf(os, 0);
         os.mem.w32(os.a(0) + 12, 0);
-        if f & (1 << 29) == 0 {
+        if f & ALLOCATED != 0 {
             gx2r_free(os, f, a)
         }
     }),
@@ -1310,18 +1326,15 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     }),
     ("gx2", "GX2RSetVertexUniformBlock", |os| {
         let (b, i, o) = (buf(os, 0), os.a(1), os.a(2));
-        regs(os, 0x2_8180 + 4 * i, &[(b.1 * b.2 - o).div_ceil(256)]);
-        regs(os, 0x2_8980 + 4 * i, &[(b.3 + o) >> 8])
+        put_block(os, 0x2_8980, 0x2_8180, i, (b.1 * b.2).saturating_sub(o), b.3 + o)
     }),
     ("gx2", "GX2RSetPixelUniformBlock", |os| {
         let (b, i, o) = (buf(os, 0), os.a(1), os.a(2));
-        regs(os, 0x2_8140 + 4 * i, &[(b.1 * b.2 - o).div_ceil(256)]);
-        regs(os, 0x2_8940 + 4 * i, &[(b.3 + o) >> 8])
+        put_block(os, 0x2_8940, 0x2_8140, i, (b.1 * b.2).saturating_sub(o), b.3 + o)
     }),
     ("gx2", "GX2RSetGeometryUniformBlock", |os| {
         let (b, i, o) = (buf(os, 0), os.a(1), os.a(2));
-        regs(os, 0x2_81C0 + 4 * i, &[(b.1 * b.2 - o).div_ceil(256)]);
-        regs(os, 0x2_89C0 + 4 * i, &[(b.3 + o) >> 8])
+        put_block(os, 0x2_89C0, 0x2_81C0, i, (b.1 * b.2).saturating_sub(o), b.3 + o)
     }),
     ("gx2", "GX2RDrawIndexed", |os| {
         // (primitive, tampon, type, nombre, premier indice, premier sommet, instances)
@@ -1330,7 +1343,7 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     }),
     ("gx2", "GX2RCreateSurface", |os| {
         let (p, f) = (os.a(0), os.a(1));
-        os.mem.w32(p + 0x1C, f);
+        os.mem.w32(p + 0x1C, f | ALLOCATED);
         calc_surface(os, p);
         let (n, m, al) = (os.mem.r32(p + 0x20), os.mem.r32(p + 0x28), os.mem.r32(p + 0x38));
         let off = n.next_multiple_of(al.max(1));
@@ -1343,7 +1356,7 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
     }),
     ("gx2", "GX2RCreateSurfaceUserMemory", |os| {
         let (p, a, m, f) = (os.a(0), os.a(1), os.a(2), os.a(3));
-        os.mem.w32(p + 0x1C, f);
+        os.mem.w32(p + 0x1C, f & !ALLOCATED);
         calc_surface(os, p);
         os.mem.w32(p + 0x24, a);
         os.mem.w32(p + 0x2C, m);
@@ -1354,7 +1367,7 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
         let (f, a, n) = (os.mem.r32(p + 0x1C), os.mem.r32(p + 0x24), os.mem.r32(p + 0x20));
         os.mem.w32(p + 0x24, 0);
         os.gx.gpu.written(a, n, true);
-        if f & (1 << 29) == 0 {
+        if f & ALLOCATED != 0 {
             gx2r_free(os, f, a)
         }
     }),
@@ -1383,7 +1396,7 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
         invalidate(os, a, n)
     }),
     ("gx2", "GX2RIsUserMemory", |os| {
-        let v = os.a(0) >> 29 & 1;
+        let v = os.a(0) >> 29 & 1 ^ 1;
         os.ret(v)
     }),
     ("gx2", "GX2RIsGX2RResource", |os| {

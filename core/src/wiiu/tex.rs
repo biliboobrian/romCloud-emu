@@ -669,6 +669,68 @@ pub const OP_FETCH4: u32 = 15;
 pub const OP_SAMPLE: u32 = 16;
 
 impl Bound {
+    /// Cas courant : image 2D de quatre octets, un seul niveau, coordonnées normalisées, sans comparaison ; quatre fils à
+    /// la fois. Mêmes calculs que `sample` ; None : autre cas.
+    pub fn sample_fast(&self, s: &Sampler, u: &[f32; 4], v: &[f32; 4], lod: f32) -> Option<[[f32; 4]; 4]> {
+        let t = &*self.tex;
+        if t.dim != 1 || t.levels.len() != 1 && s.mip != 0 {
+            return None;
+        }
+        let l = t.levels.get(if s.mip == 0 { self.first_level as usize } else { 0 })?;
+        let Texels::Rgba(px) = &l.px else { return None };
+        if t.srgb || s.clamp[0] > 2 || s.clamp[1] > 2 {
+            return None;
+        }
+        let (w, h) = (l.w as i32, l.h as i32);
+        let lod = lod.clamp(s.lod[0], s.lod[1].max(s.lod[0]));
+        let linear = if lod > 0.0 { s.min } else { s.mag };
+        let wr = |i: i32, n: i32, m: u32| -> i32 {
+            if i >= 0 && i < n {
+                return i;
+            }
+            match m {
+                0 => i.rem_euclid(n),
+                1 => {
+                    let k = i.rem_euclid(2 * n);
+                    if k < n {
+                        k
+                    } else {
+                        2 * n - 1 - k
+                    }
+                }
+                _ => i.clamp(0, n - 1),
+            }
+        };
+        let get = |x: i32, y: i32| -> u32 { px.get((y * w + x) as usize).copied().unwrap_or(0) };
+        let un = |p: u32| -> [f32; 4] { [(p & 255) as f32, (p >> 8 & 255) as f32, (p >> 16 & 255) as f32, (p >> 24) as f32].map(|x| x * (1.0 / 255.0)) };
+        let mut o = [[0f32; 4]; 4];
+        for k in 0..4 {
+            let c: [f32; 4] = if linear {
+                let (a, b) = (u[k] * w as f32 - 0.5, v[k] * h as f32 - 0.5);
+                let (x, y) = (a.floor(), b.floor());
+                let (fx, fy) = (((a - x) * 256.0).floor() / 256.0, ((b - y) * 256.0).floor() / 256.0);
+                let (x, y) = (x as i32, y as i32);
+                let (x0, x1) = (wr(x, w, s.clamp[0]), wr(x.wrapping_add(1), w, s.clamp[0]));
+                let (y0, y1) = (wr(y, h, s.clamp[1]), wr(y.wrapping_add(1), h, s.clamp[1]));
+                let (p, q, r, z) = (un(get(x0, y0)), un(get(x1, y0)), un(get(x0, y1)), un(get(x1, y1)));
+                std::array::from_fn(|i| {
+                    let t = p[i] + (q[i] - p[i]) * fx;
+                    let b = r[i] + (z[i] - r[i]) * fx;
+                    t + (b - t) * fy
+                })
+            } else {
+                un(get(wr((u[k] * w as f32).floor() as i32, w, s.clamp[0]), wr((v[k] * h as f32).floor() as i32, h, s.clamp[1])))
+            };
+            for i in 0..4 {
+                o[i][k] = match self.sel[i] {
+                    j @ 0..=3 => c[j as usize],
+                    5 => 1.0,
+                    _ => 0.0,
+                };
+            }
+        }
+        Some(o)
+    }
     pub fn select(&self, c: [f32; 4]) -> [f32; 4] {
         let one = if self.tex.int { f32::from_bits(1) } else { 1.0 };
         std::array::from_fn(|i| match self.sel[i] {

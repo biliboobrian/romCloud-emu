@@ -308,6 +308,8 @@ impl Ex<'_> {
                     if *push {
                         self.stack.push(self.m);
                     }
+                    // PV, PS, AR et le prédicat ne passent pas une limite de clause.
+                    (self.pv, self.ps, self.ar, self.pred) = ([[0; 4]; 4], [0; 4], [[0; 4]; 4], ONES);
                     let mut next = None;
                     for g in groups {
                         self.group(g, &mut next);
