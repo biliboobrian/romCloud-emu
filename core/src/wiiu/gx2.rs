@@ -642,8 +642,7 @@ fn gx2r_alloc(os: &mut Os, flags: u32, size: u32, align: u32, then: impl FnOnce(
     if f != 0 {
         return os.call(f, &[flags, size, align], Box::new(then));
     }
-    let p = super::heap::default_alloc(os, size, align);
-    then(os, p)
+    super::heap::alloc_via(os, size, align, then)
 }
 fn gx2r_free(os: &mut Os, flags: u32, p: u32) {
     let f = os.gx.alloc.1;
@@ -654,7 +653,7 @@ fn gx2r_free(os: &mut Os, flags: u32, p: u32) {
         let old = os.c().s.r[3];
         return os.call(f, &[flags, p], Box::new(move |os, _| os.ret(old)));
     }
-    super::heap::default_free(os, p)
+    super::heap::free_via(os, p)
 }
 /// GX2RBuffer : drapeaux, taille d'élément, nombre, adresse.
 fn buf(os: &Os, k: usize) -> (u32, u32, u32, u32) {
@@ -715,8 +714,11 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
         }
         os.gx.swaps += 1;
         os.gx.swapped += 1;
-        // Une image déjà affichée assez longtemps laisse passer la suivante au prochain retour.
-        os.gx.stamp += 1
+        os.gx.stamp += 1;
+        // Deux échanges en attente : la puce, donc le programme, attend le retour du balayage.
+        if os.gx.queue.len() >= 2 {
+            os.block(Wait::Vsync, None)
+        }
     }),
     ("gx2", "GX2SetSwapInterval", |os| os.gx.interval = os.a(0).max(1)),
     ("gx2", "GX2GetSwapInterval", |os| {

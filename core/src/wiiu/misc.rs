@@ -18,6 +18,8 @@ pub struct Io {
     pub io_queue: u32,
     pub system_info: u32,
     pub save_path: u32,
+    /// Police partagée : adresse, taille.
+    pub font: (u32, u32),
     pub ints_off: [bool; 3],
     pub lc_used: [u32; 3],
     report_line: String,
@@ -44,7 +46,7 @@ pub const TV_H: u32 = 720;
 
 impl Io {
     pub fn new() -> Io {
-        Io { buttons: 0, touch: None, sticks: [0; 4], clicks: (false, false), view: std::env::var("WIIU_VIEW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), last_special: false, held: 0, default_thread: [0; 3], system_queue: 0, io_queue: 0, system_info: 0, save_path: 0, ints_off: [false; 3], lc_used: [0; 3], report_line: String::new(), reports: Vec::new(), exiting: 0, next_handle: 0x100, swkbd: (0, 0), erreula: false, zstreams: BTreeMap::new() }
+        Io { buttons: 0, touch: None, sticks: [0; 4], clicks: (false, false), view: std::env::var("WIIU_VIEW").ok().and_then(|v| v.parse().ok()).unwrap_or(0), last_special: false, held: 0, default_thread: [0; 3], system_queue: 0, io_queue: 0, system_info: 0, save_path: 0, font: (0, 0), ints_off: [false; 3], lc_used: [0; 3], report_line: String::new(), reports: Vec::new(), exiting: 0, next_handle: 0x100, swkbd: (0, 0), erreula: false, zstreams: BTreeMap::new() }
     }
     /// Masque de l'application : A 1, B 2, X 4, Y 8, Plus 16, Moins 32, haut 64, bas 128, gauche 256, droite 512, L 1024,
     /// R 2048, ZL 4096, ZR 8192, Home 16384. Bit 15 nul : bâtons en quartets signés (-7 à 7, y positif vers le bas),

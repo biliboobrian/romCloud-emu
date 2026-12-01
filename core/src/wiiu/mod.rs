@@ -3,6 +3,7 @@
 pub mod ax;
 pub mod coreinit;
 pub mod fmath;
+pub mod font;
 pub mod fs;
 pub mod fsapi;
 pub mod gpu;

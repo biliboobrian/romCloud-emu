@@ -1573,7 +1573,22 @@ pub const TABLE: &[(&str, &str, Hle)] = &[
         }
         os.ret(1)
     }),
-    ("coreinit", "OSGetSharedData", ZERO),
+    // Polices du système (0 chinois, 1 coréen, 2 standard, 3 taïwanais) : la même police de remplacement.
+    ("coreinit", "OSGetSharedData", |os| {
+        let (k, p, n) = (os.a(0), os.a(2), os.a(3));
+        if k > 3 {
+            return os.ret(0);
+        }
+        if os.io.font.0 == 0 {
+            let f = super::font::ttf();
+            let a = os.sys_alloc(f.len() as u32, 64);
+            os.mem.put(a, &f);
+            os.io.font = (a, f.len() as u32);
+        }
+        os.mem.w32(p, os.io.font.0);
+        os.mem.w32(n, os.io.font.1);
+        os.ret(1)
+    }),
     // Cache verrouillé
     ("coreinit", "LCHardwareIsAvailable", ONE),
     ("coreinit", "LCIsEnabled", ONE),

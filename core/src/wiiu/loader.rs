@@ -64,6 +64,13 @@ pub struct Loader {
     vars: HashMap<String, u32>,
 }
 
+impl Loader {
+    /// Variable exportée déjà importée par le programme.
+    pub fn var(&self, lib: &str, name: &str) -> Option<u32> {
+        self.vars.get(&format!("{lib}.{name}")).copied()
+    }
+}
+
 fn be16(d: &[u8], o: usize) -> u32 {
     d.get(o..o + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as u32)
 }
@@ -451,11 +458,12 @@ fn tls_get_addr(os: &mut Os) {
     }
     let Some(m) = os.ld.modules.iter().position(|m| m.tls_index == module && m.tls_size > 0) else { return os.ret(0) };
     let (n, al) = (os.ld.modules[m].tls_size, os.ld.modules[m].tls_align.max(8));
-    let b = super::heap::default_alloc(os, n, al);
-    let img = os.ld.modules[m].tls_image.clone();
-    os.mem.put(b, &img);
-    os.threads[t].tls.insert(module, b);
-    os.ret(b + off)
+    super::heap::alloc_via(os, n, al, move |os, b| {
+        let img = os.ld.modules[m].tls_image.clone();
+        os.mem.put(b, &img);
+        os.threads[t].tls.insert(module, b);
+        os.ret(b + off)
+    })
 }
 
 const ERR_NOT_FOUND: u32 = 0xBAD1_0015;

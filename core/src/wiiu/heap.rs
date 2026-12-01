@@ -280,6 +280,31 @@ pub fn default_free(os: &mut Os, p: u32) {
         exp_free(os, h, p)
     }
 }
+/// Alloue par le pointeur MEMAllocFromDefaultHeapEx, que le programme a pu remplacer, puis `then(adresse)`.
+pub fn alloc_via(os: &mut Os, n: u32, al: u32, then: impl FnOnce(&mut Os, u32) + Send + 'static) {
+    match replaced(os, "MEMAllocFromDefaultHeapEx") {
+        Some(f) => os.call(f, &[n, al], Box::new(then)),
+        None => {
+            let p = default_alloc(os, n, al);
+            then(os, p)
+        }
+    }
+}
+pub fn free_via(os: &mut Os, p: u32) {
+    match replaced(os, "MEMFreeToDefaultHeap") {
+        Some(f) => {
+            let r = os.c().s.r[3];
+            os.call(f, &[p], Box::new(move |os, _| os.ret(r)))
+        }
+        None => default_free(os, p),
+    }
+}
+fn replaced(os: &mut Os, name: &str) -> Option<u32> {
+    let v = os.ld.var("coreinit", name)?;
+    let f = os.mem.r32(v);
+    let own = os.stub("coreinit", &format!("_{name}"));
+    (f != 0 && f != own).then_some(f)
+}
 fn arena(k: u32) -> usize {
     match k {
         0 => 0,
