@@ -737,7 +737,41 @@ object Systems {
         analog = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC)
+    /** Neo Geo Pocket et Neo Geo Pocket Color (bits de core/src/ngp). */
+    val NGP = EmuSystem(
+        id = "ngp",
+        name = "Neo Geo Pocket",
+        shortName = "NGP",
+        extensions = listOf("ngp", "ngc", "npc"),
+        buttons = listOf(
+            PadButton("UP", "↑", 0x01),
+            PadButton("DOWN", "↓", 0x02),
+            PadButton("LEFT", "←", 0x04),
+            PadButton("RIGHT", "→", 0x08),
+            PadButton("A", "A", 0x10),
+            PadButton("B", "B", 0x20),
+            PadButton("OPTION", "OPTION", 0x40),
+        ),
+        pad = PadLayout(face = listOf("A", "B"), center = listOf("OPTION")),
+        defaultKeys = mapOf(
+            KeyEvent.KEYCODE_BUTTON_A to "A",
+            KeyEvent.KEYCODE_BUTTON_X to "A",
+            KeyEvent.KEYCODE_BUTTON_B to "B",
+            KeyEvent.KEYCODE_BUTTON_Y to "B",
+            KeyEvent.KEYCODE_BUTTON_START to "OPTION",
+            KeyEvent.KEYCODE_DPAD_UP to "UP",
+            KeyEvent.KEYCODE_DPAD_DOWN to "DOWN",
+            KeyEvent.KEYCODE_DPAD_LEFT to "LEFT",
+            KeyEvent.KEYCODE_DPAD_RIGHT to "RIGHT",
+            KeyEvent.KEYCODE_Z to "A",
+            KeyEvent.KEYCODE_X to "B",
+            KeyEvent.KEYCODE_ENTER to "OPTION",
+        ),
+        aspect = 160f / 152f,
+        recompiled = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

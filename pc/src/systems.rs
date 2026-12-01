@@ -585,6 +585,30 @@ pub const ALL: &[System] = &[
         analog: true,
         disc: true,
     },
+    System {
+        id: "ngp",
+        name: "Neo Geo Pocket",
+        short: "NGP",
+        extensions: &["ngp", "ngc", "npc"],
+        buttons: &[
+            b("UP", "Haut", 0x01),
+            b("DOWN", "Bas", 0x02),
+            b("LEFT", "Gauche", 0x04),
+            b("RIGHT", "Droite", 0x08),
+            b("A", "A", 0x10),
+            b("B", "B", 0x20),
+            b("OPTION", "Option", 0x40),
+        ],
+        keys: keys! {
+            PAD_A => "A", PAD_X => "A", PAD_B => "B", PAD_Y => "B", PAD_START => "OPTION",
+            K_Z => "A", K_X => "B", K_ENTER => "OPTION",
+        },
+        aspect: 160.0 / 152.0,
+        layers: false,
+        touch: false,
+        analog: false,
+        disc: false,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).

@@ -18,6 +18,7 @@ pub mod n64;
 pub mod gba;
 pub mod nds;
 pub mod nes;
+pub mod ngp;
 pub mod ppc;
 pub mod psp;
 pub mod psx;
