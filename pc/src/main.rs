@@ -625,11 +625,13 @@ impl App {
             .filter_map(|(_, b)| g.sys.button(b))
             .fold(0, |m, b| m | b.bit);
         let keys = if g.sys.analog { keys | (self.input.stick.0 as u8 as u32) << 16 | (self.input.stick.1 as u8 as u32) << 24 } else { keys };
-        keys | if g.sys.touch { self.pen(g.sys.aspect) } else { 0 }
+        let pen = if g.sys.touch { self.pen(g.sys) } else { 0 };
+        // Doigt posé : ses bits prennent la place de ceux des sticks.
+        if pen != 0 { keys & 0xFFF | pen } else { keys }
     }
 
     /// Stylet : souris au-dessus de la moitié basse de l'image, bouton gauche enfoncé.
-    fn pen(&self, aspect: f32) -> u32 {
+    fn pen(&self, sys: &System) -> u32 {
         if !PEN.get() {
             return 0;
         }
@@ -639,9 +641,12 @@ impl App {
             ScreenToClient(self.hwnd, &mut p);
             GetClientRect(self.hwnd, &mut rc);
         }
-        let (x, y, w, h) = image_rect(rc.right, rc.bottom, aspect);
-        let (fx, fy) = ((p.x - x) as f32 / w.max(1) as f32, (p.y - y) as f32 / h.max(1) as f32 * 2.0 - 1.0);
-        if (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy) { systems::touch_mask(fx, fy) } else { 0 }
+        let (x, y, w, h) = image_rect(rc.right, rc.bottom, sys.aspect);
+        // Toute l'image (PS Vita), ou sa moitié basse (DS).
+        let full = sys.id == "vita";
+        let (fx, fy) = ((p.x - x) as f32 / w.max(1) as f32, (p.y - y) as f32 / h.max(1) as f32);
+        let fy = if full { fy } else { fy * 2.0 - 1.0 };
+        if (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy) { systems::touch_mask(full, fx, fy) } else { 0 }
     }
 
     /// Une image si c'est l'heure ; sinon attend (en restant à l'écoute des messages).

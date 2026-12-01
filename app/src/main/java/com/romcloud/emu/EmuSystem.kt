@@ -35,8 +35,9 @@ data class EmuSystem(
     val aspect: Float,
     /** Code traduit en natif ; sinon le jeu tourne sur l'interpréteur (recompilateur à venir). */
     val recompiled: Boolean = false,
-    /** Écran tactile : moitié basse de l'image (Nintendo DS). */
+    /** Écran tactile : moitié basse de l'image (Nintendo DS), ou toute l'image ([touchFull], PS Vita). */
     val touch: Boolean = false,
+    val touchFull: Boolean = false,
     /** Stick analogique gauche : x en bits 16-23, y en bits 24-31 (octets signés). */
     val analog: Boolean = false,
 ) {
@@ -365,9 +366,10 @@ object Systems {
         touch = true,
     )
 
-    /** Bits du stylet posé en ([x], [y]) de l'écran tactile (0 à 1). */
-    fun touchMask(x: Float, y: Float): Int =
-        (1 shl 12) or ((x * 256).toInt().coerceIn(0, 255) shl 13) or ((y * 192).toInt().coerceIn(0, 191) shl 21)
+    /** Bits du doigt posé en ([x], [y]) de l'écran tactile (0 à 1). */
+    fun touchMask(system: EmuSystem, x: Float, y: Float): Int = if (system.touchFull) {
+        (1 shl 12) or ((x * 1024).toInt().coerceIn(0, 1023) shl 13) or ((y * 512).toInt().coerceIn(0, 511) shl 23)
+    } else (1 shl 12) or ((x * 256).toInt().coerceIn(0, 255) shl 13) or ((y * 192).toInt().coerceIn(0, 191) shl 21)
 
     /** Manette de Sony, par position : croix en bas, rond à droite, carré à gauche, triangle en haut. */
     private val sonyKeys = mapOf(
@@ -771,7 +773,35 @@ object Systems {
         recompiled = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP)
+    /** PS Vita (bits de core/src/vita) : programmes libres ou déjà en clair. */
+    val VITA = EmuSystem(
+        id = "vita",
+        name = "PS Vita",
+        shortName = "VITA",
+        extensions = listOf("vpk", "velf", "elf"),
+        buttons = listOf(
+            PadButton("SELECT", "SELECT", 1 shl 0),
+            PadButton("START", "START", 1 shl 1),
+            PadButton("UP", "↑", 1 shl 2),
+            PadButton("RIGHT", "→", 1 shl 3),
+            PadButton("DOWN", "↓", 1 shl 4),
+            PadButton("LEFT", "←", 1 shl 5),
+            PadButton("L1", "L", 1 shl 6),
+            PadButton("R1", "R", 1 shl 7),
+            PadButton("TRIANGLE", "△", 1 shl 8),
+            PadButton("CIRCLE", "○", 1 shl 9),
+            PadButton("CROSS", "✕", 1 shl 10),
+            PadButton("SQUARE", "□", 1 shl 11),
+        ),
+        pad = PadLayout(face = listOf("SQUARE", "CROSS", "TRIANGLE", "CIRCLE"), center = listOf("SELECT", "START"), shoulders = listOf("L1", "R1")),
+        defaultKeys = sonyKeys,
+        aspect = 960f / 544f,
+        recompiled = true,
+        touch = true,
+        touchFull = true,
+    )
+
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP, VITA)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 

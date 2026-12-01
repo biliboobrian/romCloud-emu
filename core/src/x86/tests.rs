@@ -770,7 +770,7 @@ fn campaign(who: Who, per_form: usize, filter: impl Fn(&Form) -> bool) {
             // l'essai natif est alors refait.
             let mut nat = t.nat.run(&s);
             for _ in 0..4 {
-                if r.is_ok() && nat == Err(0xC000_0005) {
+                if nat == Err(0xC000_0005) && !matches!(r, Err(Stop::Fault(v)) if fault_matches(v, 0xC000_0005)) {
                     t.nat.mem().copy_from_slice(&m);
                     nat = t.nat.run(&s);
                 }

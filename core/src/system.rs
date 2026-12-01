@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "ngp"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "ngp", "vita"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -144,6 +144,7 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "ngp" => Ok(crate::ngp::Ngp::new(rom, dir)?),
         "psp" => Ok(crate::psp::Psp::open_rom(rom, dir)?),
         "xbox" => Ok(crate::xbox::Xbox::new(rom, dir)?),
+        "vita" => Ok(crate::vita::Vita::open_rom(rom, dir)?),
         "n64" => Ok(crate::n64::N64::new(rom, dir, recompile)?),
         _ => Err(format!("système non géré : {system}")),
     }
@@ -159,6 +160,7 @@ pub fn open_path(system: &str, path: &Path, dir: Option<&Path>, recompile: bool)
         "dc" => crate::dc::Dc::open_path(path, dir),
         "saturn" => crate::saturn::Saturn::open_path(path, dir),
         "gc" => Ok(crate::gc::GameCube::open(path, dir)?),
+        "vita" => Ok(crate::vita::Vita::open_path(path, dir)?),
         _ => open(system, std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?, dir, recompile),
     }
 }

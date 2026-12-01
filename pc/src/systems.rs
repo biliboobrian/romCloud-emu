@@ -609,11 +609,54 @@ pub const ALL: &[System] = &[
         analog: false,
         disc: false,
     },
+    System {
+        id: "vita",
+        name: "PS Vita",
+        short: "Vita",
+        extensions: &["vpk", "velf", "elf"],
+        // Bits de core/src/vita ; 13-22 : stick gauche (5 bits signés, sans bit commun entre deux sens).
+        buttons: &[
+            b("SELECT", "Select", 1 << 0),
+            b("START", "Start", 1 << 1),
+            b("UP", "Haut", 1 << 2),
+            b("RIGHT", "Droite", 1 << 3),
+            b("DOWN", "Bas", 1 << 4),
+            b("LEFT", "Gauche", 1 << 5),
+            b("L1", "L", 1 << 6),
+            b("R1", "R", 1 << 7),
+            b("TRIANGLE", "Triangle", 1 << 8),
+            b("CIRCLE", "Rond", 1 << 9),
+            b("CROSS", "Croix", 1 << 10),
+            b("SQUARE", "Carré", 1 << 11),
+            b("SRIGHT", "Stick droite", 0x0F << 13),
+            b("SLEFT", "Stick gauche", 0x10 << 13),
+            b("SDOWN", "Stick bas", 0x0F << 18),
+            b("SUP", "Stick haut", 0x10 << 18),
+        ],
+        keys: &[
+            (K_UP, "UP"), (K_DOWN, "DOWN"), (K_LEFT, "LEFT"), (K_RIGHT, "RIGHT"),
+            (PAD_UP, "UP"), (PAD_DOWN, "DOWN"), (PAD_LEFT, "LEFT"), (PAD_RIGHT, "RIGHT"),
+            (PAD_LS_UP, "SUP"), (PAD_LS_DOWN, "SDOWN"), (PAD_LS_LEFT, "SLEFT"), (PAD_LS_RIGHT, "SRIGHT"),
+            (PAD_A, "CROSS"), (PAD_B, "CIRCLE"), (PAD_X, "SQUARE"), (PAD_Y, "TRIANGLE"), (PAD_LB, "L1"), (PAD_RB, "R1"),
+            (PAD_START, "START"), (PAD_BACK, "SELECT"),
+            (K_I, "SUP"), (K_K, "SDOWN"), (K_J, "SLEFT"), (K_L, "SRIGHT"),
+            (K_Z, "CROSS"), (K_X, "CIRCLE"), (K_A, "SQUARE"), (K_S, "TRIANGLE"), (K_Q, "L1"), (K_W, "R1"),
+            (K_ENTER, "START"), (K_RSHIFT, "SELECT"),
+        ],
+        aspect: 960.0 / 544.0,
+        layers: false,
+        touch: true,
+        analog: false,
+        disc: true,
+    },
 ];
 
 /// Bits du stylet posé en (x, y) de l'écran tactile (0 à 1).
-pub fn touch_mask(x: f32, y: f32) -> u32 {
+pub fn touch_mask(full: bool, x: f32, y: f32) -> u32 {
     let p = |v: f32, n: f32| (v * n).clamp(0.0, n - 1.0) as u32;
+    if full {
+        return 1 << 12 | p(x, 1024.0) << 13 | p(y, 512.0) << 23;
+    }
     1 << 12 | p(x, 256.0) << 13 | p(y, 192.0) << 21
 }
 

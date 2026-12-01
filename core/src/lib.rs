@@ -6,6 +6,7 @@
 //! - `jni` : interface de l'application Android.
 pub mod arcade;
 pub mod arm;
+pub mod arm7;
 pub mod dc;
 pub mod filter;
 pub mod xbrz;
@@ -29,6 +30,7 @@ pub mod snes;
 pub mod system;
 pub mod vk_driver;
 pub mod x86;
+pub mod vita;
 pub mod xbox;
 
 #[cfg(target_os = "android")]

@@ -198,7 +198,7 @@ class PlayActivity : Activity() {
      */
     private fun onPen(e: MotionEvent): Int {
         val r = screen.gameRect
-        val top = r.top + r.height() / 2
+        val top = if (system.touchFull) r.top else r.top + r.height() / 2
         val i = e.actionIndex
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -210,7 +210,7 @@ class PlayActivity : Activity() {
             MotionEvent.ACTION_POINTER_UP -> if (e.getPointerId(i) == penId) penId = -1
         }
         val p = if (penId == -1) -1 else e.findPointerIndex(penId)
-        penMask = if (p < 0) 0 else Systems.touchMask((e.getX(p) - r.left) / r.width(), (e.getY(p) - top) / (r.height() / 2))
+        penMask = if (p < 0) 0 else Systems.touchMask(system, (e.getX(p) - r.left) / r.width(), (e.getY(p) - top) / (r.bottom - top))
         return penId
     }
 
