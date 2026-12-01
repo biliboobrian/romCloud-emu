@@ -187,7 +187,7 @@ fn elf() {
     for p in list {
         let d = std::fs::read(&p).unwrap();
         let want = std::fs::read_to_string(p.with_extension("ref")).unwrap().replace('\r', "");
-        for mode in ["traduit", "interprété", "vérifié"] {
+        for mode in ["interprété", "vérifié", "traduit"] {
             let (_ra, a, _rb, b) = engines(0x400_0000);
             let mut e = if mode == "interprété" { b } else { a };
             e.set_verify(mode == "vérifié");

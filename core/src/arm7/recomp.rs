@@ -610,7 +610,11 @@ pub fn discover(mem: &Mem, start: u32, it: u32, mode: Mode) -> Region {
         if let Some(x) = b.ins.last() {
             let next = x.pc.wrapping_add(x.i.len as u32);
             let end = ends(&x.i.op);
-            let (tg, fall) = if end { targets(x) } else { (None, true) };
+            let (mut tg, fall) = if end { targets(x) } else { (None, true) };
+            // Appel d'un bloc de la région (fonction récursive).
+            if let Op::B { target, link: true } = x.i.op {
+                tg = Some(target);
+            }
             for p in tg.into_iter().chain(fall.then_some(next)) {
                 if let Some(&k) = idx.get(&p) {
                     v.push(k);
