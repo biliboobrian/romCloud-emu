@@ -467,3 +467,190 @@ fn traduit_contre_interprete() {
     }
     eprintln!("{n} instructions comparées");
 }
+
+/// Programmes à plusieurs blocs : boucles comptées, branchements, appels internes (bl … blr), par petites tranches de
+/// temps (sorties aux en-têtes de boucle).
+#[test]
+fn regions_boucles_et_appels() {
+    let rounds: u32 = std::env::var("PPC_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(300) * 4;
+    let mut ram = vec![0u8; 0x20_0000 + 64];
+    let mut e = machine(&mut ram);
+    let mut r = Rng(0xC0FF_EE11_2233);
+    let mut total = 0u64;
+    for round in 0..rounds {
+        let exact = round & 1 != 0;
+        e.cpu.exact = exact;
+        let base = 0x1_0000 + (round % 64) * 0x1000;
+        // Opérations sans effet sur CTR, LR, les adresses et la FPSCR.
+        let ops = |r: &mut Rng, w: &mut Vec<u32>| {
+            for _ in 0..1 + r.below(6) {
+                let k = r.pick(&[0, 1, 2, 3, 6, 7, 9, 10]);
+                loop {
+                    let op = random_op(r, k);
+                    let bad = (op >> 26 == 31 && matches!(op >> 1 & 1023, 467)) || (op >> 26 == 63 && matches!(op >> 1 & 1023, 583));
+                    if !bad {
+                        w.push(op);
+                        break;
+                    }
+                }
+            }
+        };
+        let mut w = Vec::new();
+        w.push(14 << 26 | 29 << 21 | 1 + r.below(5));
+        w.push(0x7FA9_03A6);
+        let top = w.len();
+        ops(&mut r, &mut w);
+        // Branchement conditionnel par-dessus une partie du corps.
+        let at = w.len();
+        w.push(0);
+        ops(&mut r, &mut w);
+        w[at] = 16 << 26 | r.pick(&[4, 12]) << 21 | r.below(32) << 16 | ((w.len() - at) as u32 * 4);
+        // Appel interne.
+        let call = w.len();
+        w.push(0);
+        ops(&mut r, &mut w);
+        w.push(16 << 26 | 16 << 21 | ((top as i32 - w.len() as i32) * 4) as u32 & 0xFFFC);
+        ops(&mut r, &mut w);
+        let end = w.len();
+        w.push(B_SELF);
+        let f = w.len();
+        ops(&mut r, &mut w);
+        if r.below(2) == 0 {
+            let at = w.len();
+            w.push(0);
+            ops(&mut r, &mut w);
+            w[at] = 16 << 26 | r.pick(&[4, 12]) << 21 | r.below(32) << 16 | ((w.len() - at) as u32 * 4);
+        }
+        w.push(0x4E80_0020);
+        w[call] = 18 << 26 | ((f - call) as u32 * 4) | 1;
+        let c = &mut *e.cpu;
+        let mut s = c.s.clone();
+        for i in 0..32 {
+            s.r[i] = r.gpr();
+            s.f[i] = [r.fpr(), r.fpr()];
+        }
+        for i in 0..8 {
+            s.cr[i] = cr_make(r.below(16));
+        }
+        (s.ca, s.ov, s.so, s.xer) = (r.below(2), r.below(2), r.below(2), 0);
+        s.fprf_kind = 0;
+        s.fcc = u64::MAX;
+        s.fpscr = if r.below(3) == 0 { fpu::NI } else { 0 };
+        s.msr = MSR_FP;
+        s.pc = base;
+        for (i, x) in w.iter().enumerate() {
+            c.store(base + 4 * i as u32, 4, *x as u64).unwrap();
+        }
+        c.s = s.clone();
+        c.code.clear();
+        c.mode_changed();
+        for _ in 0..4000 {
+            let t = e.cpu.now();
+            let n = 1 + r.below(40) as u64;
+            e.run(t + n).unwrap();
+            if e.cpu.s.pc == base + 4 * end as u32 {
+                break;
+            }
+        }
+        let after = e.cpu.s.clone();
+        let c = &mut *e.cpu;
+        c.s = s.clone();
+        c.mode_changed();
+        let mut g = 0;
+        while c.s.pc != base + 4 * end as u32 && g < 5000 {
+            c.step();
+            g += 1;
+        }
+        total += g;
+        if let Some(d) = diff(&after, &c.s, exact) {
+            panic!("tour {round} : {d}\n{}", w.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" "));
+        }
+    }
+    eprintln!("boucles et appels : {total} instructions comparées");
+}
+
+/// Adresses traduites par segments et pages : même résultat traduit et interprété, fautes comprises.
+#[test]
+fn pages_et_fautes() {
+    let mut ram = vec![0u8; 0x40_0000 + 64];
+    let mut e = machine(&mut ram);
+    let mut r = Rng(0xFACE_0FF0);
+    let c = &mut *e.cpu;
+    // Table de 64 Ko en 0x20_0000 ; segment 4 : VSID 0x123 ; pages 0 à 63 → 0x30_0000, une sur quatre absente.
+    let table = 0x20_0000u32;
+    for p in 0..64u32 {
+        if p & 3 == 3 {
+            continue;
+        }
+        let h = 0x123 ^ p;
+        let g = table + ((h & 0x3FF) << 6);
+        let k = (p >> 4) & 7;
+        // Page 5 : lecture seule.
+        let pp = if p == 5 { 3 } else { 2 };
+        c.store(g + 8 * k, 4, (0x8000_0000u32 | 0x123 << 7) as u64).unwrap();
+        c.store(g + 8 * k + 4, 4, (0x30_0000 + p * 0x1000 | pp) as u64).unwrap();
+    }
+    // Code et vecteurs par BAT (adresses basses), données par pages.
+    c.sprs[SPR_IBAT0] = 0x1FFF;
+    c.sprs[SPR_IBAT0 + 1] = 2;
+    c.sr[4] = 0x123;
+    c.sprs[SPR_SDR1] = table;
+    let (mut ok, mut faults) = (0, 0);
+    for round in 0..4000u32 {
+        let c = &mut *e.cpu;
+        c.s.msr = 0;
+        c.rebuild(false);
+        let base = 0x1_0000 + (round % 64) * 0x1000;
+        let ea = 0x4000_0000 + r.below(64) * 0x1000 + r.below(0xFF8);
+        let mut words = Vec::new();
+        for _ in 0..4 {
+            let op = r.pick(&[32, 34, 36, 38, 40, 42, 44, 48, 50, 52, 54, 33, 37]);
+            let d = if op >= 48 { r.below(32) } else { 5 + r.below(8) };
+            words.push(op << 26 | d << 21 | 4 << 16 | r.below(64));
+        }
+        words.push(B_SELF);
+        for (i, w) in words.iter().enumerate() {
+            c.store(base + 4 * i as u32, 4, *w as u64).unwrap();
+        }
+        for i in 0..32 {
+            c.s.r[i] = r.next();
+            c.s.f[i] = [fpu::to_double(r.next() & 0x3FFF_FFFF); 2];
+        }
+        c.s.r[4] = ea;
+        c.s.fprf_kind = 0;
+        c.s.fcc = u64::MAX;
+        c.s.msr = MSR_FP | MSR_DR | MSR_IR;
+        c.s.pc = base;
+        let s = c.s.clone();
+        let save = unsafe { std::slice::from_raw_parts(c.phys(0x30_0000).unwrap(), 0x4_0000).to_vec() };
+        c.code.clear();
+        c.rebuild(true);
+        let t = c.now();
+        e.run(t + 200).unwrap();
+        let c = &mut *e.cpu;
+        let (a, sa) = (c.s.clone(), [c.sprs[SPR_DAR], c.sprs[SPR_DSISR], c.sprs[SPR_SRR0], c.sprs[SPR_SRR1]]);
+        let ma = unsafe { std::slice::from_raw_parts(c.phys(0x30_0000).unwrap(), 0x4_0000).to_vec() };
+        unsafe { std::ptr::copy_nonoverlapping(save.as_ptr(), c.phys(0x30_0000).unwrap(), save.len()) };
+        c.s = s;
+        c.mode_changed();
+        let mut g = 0;
+        while c.s.pc != base + 16 && c.s.pc >= 0x1_0000 && g < 100 {
+            c.step();
+            g += 1;
+        }
+        let sb = [c.sprs[SPR_DAR], c.sprs[SPR_DSISR], c.sprs[SPR_SRR0], c.sprs[SPR_SRR1]];
+        let mb = unsafe { std::slice::from_raw_parts(c.phys(0x30_0000).unwrap(), 0x4_0000) };
+        assert!(ma == mb, "tour {round} : mémoire");
+        if c.s.pc < 0x1_0000 {
+            faults += 1;
+            assert_eq!(sa, sb, "tour {round} {words:08x?} ea {ea:x}");
+        } else {
+            ok += 1;
+        }
+        if let Some(d) = diff(&a, &c.s, false) {
+            panic!("tour {round} : {d} {words:08x?} ea {ea:08x}");
+        }
+    }
+    eprintln!("pages : {ok} suites sans faute, {faults} avec");
+    assert!(ok > 500 && faults > 500);
+}
