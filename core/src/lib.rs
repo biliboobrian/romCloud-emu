@@ -17,6 +17,7 @@ pub mod nds;
 pub mod nes;
 pub mod psp;
 pub mod psx;
+pub mod saturn;
 pub mod sms;
 pub mod snes;
 pub mod system;

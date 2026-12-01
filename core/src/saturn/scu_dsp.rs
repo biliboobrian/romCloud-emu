@@ -147,7 +147,7 @@ impl Dsp {
         self.alu_op(op);
         let mut inc = 0;
         let mul = sx48(self.rx as i32 as i64 * self.ry as i32 as i64);
-        let x = self.src(op >> 20 & 7, &mut (if op >> 25 & 1 != 0 || op >> 23 & 3 == 3 { 0 } else { 0 }));
+        let x = self.src(op >> 20 & 7, &mut 0);
         if op >> 22 & 1 != 0 && (op >> 25 & 1 != 0 || op >> 23 & 3 == 3) {
             inc |= 1 << (op >> 20 & 3);
         }
