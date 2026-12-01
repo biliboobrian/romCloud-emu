@@ -856,6 +856,9 @@ fn vfp_xfer(w: u32) -> Op {
             (true, false) => 0,
             _ => return Op::Udf,
         };
+        if bit(w, 21) && d & 1 != 0 {
+            return Op::Udf;
+        }
         return Op::VdupR { q: bit(w, 21), size, rt, d };
     }
     let o = b(w, 22, 21) << 2 | b(w, 6, 5);

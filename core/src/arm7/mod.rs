@@ -7,14 +7,14 @@
 //! Indépendant de `arm` (ARMv4T/v5TE) : réutilisable par toute console à cœur ARMv7.
 
 pub mod decode;
-//ENG pub mod engine;
+pub mod engine;
 pub mod interp;
 pub mod neon;
-//REC pub mod recomp;
-//C #[cfg(test)]
-//T mod tests;
-//C #[cfg(test)]
-//O mod oracles;
+pub mod recomp;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod oracles;
 pub mod vfp;
 
 pub const EV_NONE: u32 = 0;
@@ -195,7 +195,8 @@ pub struct Cpu {
     /// Moniteur exclusif.
     pub ex_on: u32,
     pub ex_addr: u32,
-    pub pad: u32,
+    pub faulted: u32,
+    pub fault_addr: u32,
     pub tmp: [u64; 4],
     /// Vérification : écritures (adresse, ancien octet).
     pub log: Vec<(u32, u8)>,
@@ -204,13 +205,16 @@ pub struct Cpu {
 
 impl Cpu {
     pub fn new(mem: Mem) -> Cpu {
-        Cpu { s: Regs::new(), mem, table: std::ptr::null_mut(), helpers: [0; 8], left: 0, event: 0, code: 0, ex_on: 0, ex_addr: 0, pad: 0, tmp: [0; 4], log: Vec::new(), logging: false }
+        Cpu { s: Regs::new(), mem, table: std::ptr::null_mut(), helpers: [0; 8], left: 0, event: 0, code: 0, ex_on: 0, ex_addr: 0, faulted: 0, fault_addr: 0, tmp: [0; 4], log: Vec::new(), logging: false }
     }
     pub fn fault(&mut self, a: u32) {
-        if self.event == EV_NONE {
-            self.event = EV_FAULT;
-            self.code = a;
+        // Le code traduit finit sa région : la faute est gardée à part jusqu'à son retour.
+        if self.faulted == 0 {
+            self.faulted = 1;
+            self.fault_addr = a;
         }
+        self.event = EV_FAULT;
+        self.code = self.fault_addr;
     }
     /// Plage accessible ; sinon la faute est notée.
     pub fn check(&mut self, a: u32, n: u32) -> bool {
