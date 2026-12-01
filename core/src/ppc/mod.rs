@@ -60,12 +60,14 @@ pub struct Config {
     pub tb_div: u64,
     /// Cycles comptés par instruction.
     pub cpi: u32,
+    /// Passer le temps jusqu'au prochain événement quand les fils ne font que se céder la main.
+    pub yield_idle: bool,
     /// Registres spéciaux propres au modèle, tenus par la machine (lecture ou écriture rapportée à `Bus::spr`).
     pub extra_sprs: &'static [u16],
 }
 
 impl Config {
-    pub const GEKKO: Config = Config { pvr: 0x0008_3214, paired: true, bats8: false, core: 0, cores: 1, tb_div: 12, cpi: 1, extra_sprs: &[] };
+    pub const GEKKO: Config = Config { pvr: 0x0008_3214, paired: true, bats8: false, core: 0, cores: 1, tb_div: 12, cpi: 1, yield_idle: true, extra_sprs: &[] };
 }
 
 /// Zone de mémoire vive (ou de cache verrouillé) vue du processeur, gros-boutiste ; `ptr` reste valable.
@@ -333,6 +335,11 @@ pub struct Cpu {
     pub unknown: Vec<(u32, u32)>,
     /// Instructions passées par l'interpréteur depuis le code traduit (statistique).
     pub slow_ops: u64,
+    /// Contextes repris par rfi depuis le dernier événement, et reprises consécutives déjà vues.
+    yields: [u64; 16],
+    yield_at: usize,
+    yield_n: u32,
+    pub yields_skipped: u64,
     /// Essais (PPC_SLOW) : instructions passées par l'interpréteur.
     pub slow_map: Option<HashMap<u32, u64>>,
 }
@@ -393,6 +400,10 @@ impl Cpu {
             bad: Vec::new(),
             unknown: Vec::new(),
             slow_ops: 0,
+            yields: [0; 16],
+            yield_at: 0,
+            yield_n: 0,
+            yields_skipped: 0,
             slow_map: std::env::var("PPC_SLOW").is_ok().then(HashMap::new),
         };
         c.rebuild(true);
@@ -720,6 +731,7 @@ impl Cpu {
             }
             return;
         }
+        self.activity();
         if let Some(l) = &mut self.log {
             l.push(Log::IoWrite(pa, n, v));
         }
@@ -738,6 +750,7 @@ impl Cpu {
         if let Some(l) = &mut self.log {
             l.push(Log::Gather(n, v));
         }
+        self.yield_n = 0;
         let g = self.gather_n as usize;
         unsafe { wr_be(self.gather_buf.as_mut_ptr().add(g), n, v) };
         self.gather_n += n;
@@ -779,10 +792,40 @@ impl Cpu {
         self.mode_changed();
     }
 
+    /// Quelque chose a pu changer pour les fils qui attendent.
+    fn activity(&mut self) {
+        self.yields = [0; 16];
+        self.yield_n = 0;
+    }
+    /// Reprise d'un fil (rfi). Vrai : les seize dernières reprises ont toutes été vues avec les mêmes registres depuis
+    /// le dernier événement ; aucun fil n'avance.
+    pub fn yielded(&mut self) -> bool {
+        let mut h = self.sprs[SPR_SRR0] as u64 ^ 0x9E37_79B9_7F4A_7C15;
+        for p in self.s.r.chunks_exact(2) {
+            h = (h ^ (p[0] as u64) << 32 ^ p[1] as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            h ^= h >> 29;
+        }
+        if self.yields.contains(&h) {
+            self.yield_n += 1;
+        } else {
+            self.yields[self.yield_at] = h;
+            self.yield_at = (self.yield_at + 1) & 15;
+            self.yield_n = 0;
+        }
+        if self.yield_n >= 16 {
+            self.yields_skipped += 1;
+            return true;
+        }
+        false
+    }
+
     /// Interruption à servir avant l'instruction courante.
     pub fn interrupts(&mut self) {
         if self.s.msr & MSR_EE == 0 {
             return;
+        }
+        if self.ext || self.dec_pending {
+            self.activity();
         }
         if self.ext {
             self.exception(0x500, self.s.pc, 0);

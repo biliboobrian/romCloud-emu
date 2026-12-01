@@ -28,6 +28,7 @@ pub const H_INTERP: usize = 2;
 pub const H_FP: usize = 3;
 pub const H_FCMP: usize = 4;
 pub const H_TOS: usize = 5;
+pub const H_YIELD: usize = 6;
 
 /// Opérations de H_FP en plus des codes d'`arith` : arrondi de passage (ps_sum), frsp, fctiw, fctiwz, frsqrte.
 pub const FK_PASS: u32 = 40;
@@ -137,6 +138,7 @@ pub struct Mode {
     pub faults: bool,
     pub cpi: u32,
     pub paired: bool,
+    pub yield_idle: bool,
     pub gqr: [u32; 8],
 }
 
@@ -590,6 +592,7 @@ struct Em<'a> {
     sig_fp: SigRef,
     sig_fcmp: SigRef,
     sig_tos: SigRef,
+    sig_yield: SigRef,
     sig_tail: SigRef,
     blocks: std::collections::HashMap<u32, Block>,
     idle: bool,
@@ -618,6 +621,7 @@ pub fn build(isa: &dyn TargetIsa, region: &Region, mode: Mode) -> Function {
     let sig_fp = mk(&mut b, &[I64, I32, F64, F64, F64], Some(F64));
     let sig_fcmp = mk(&mut b, &[I64, I32, F64, F64], None);
     let sig_tos = mk(&mut b, &[I64, F64], Some(I32));
+    let sig_yield = mk(&mut b, &[I64], None);
     let sig_tail = b.import_signature(tail_sig());
     let fl = MemFlagsData::trusted();
     let dtab = b.ins().load(I64, fl, ctx, O_DTAB);
@@ -670,6 +674,7 @@ pub fn build(isa: &dyn TargetIsa, region: &Region, mode: Mode) -> Function {
         sig_fp,
         sig_fcmp,
         sig_tos,
+        sig_yield,
         sig_tail,
         blocks,
         idle: false,
@@ -1843,6 +1848,15 @@ impl Em<'_> {
         self.b.ins().return_(&[]);
         self.b.switch_to_block(fast);
         self.st(v, O_MSR);
+        if self.mode.yield_idle && !self.mode.verify {
+            self.flush();
+            let c = self.ctx;
+            let sig = self.sig_yield;
+            self.call(sig, H_YIELD, &[c]);
+            let l = self.ld(I32, O_LEFT);
+            let left = self.left;
+            self.b.def_var(left, l);
+        }
         let t = self.read_plain(SPR_SRR0);
         let t = self.b.ins().band_imm_u(t, 0xFFFF_FFFC);
         self.goto_dyn(t);

@@ -204,9 +204,13 @@ impl Machine for GameCube {
         let (e, h) = (&self.engine, &self.hw);
         let s = &h.gx.stats;
         let mut o = format!(
-            "{} : {} régions traduites ({} instructions, {:.1} s), {} du cache, {} blocs lents ; GX : {} dessins, {} sommets, {} triangles, {} copies, {} programmes TEV, {} textures ; sommets {:.2} s, dessin {:.2} s, copies {:.2} s",
-            self.title, e.compiled, e.translated, e.compile_time, e.loaded, e.cpu.slow_ops, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
+            "{} : {} régions traduites ({} instructions, {:.1} s), {} du cache, {} blocs lents, {} attentes passées ; GX : {} dessins, {} sommets, {} triangles, {} copies, {} programmes TEV, {} textures ; sommets {:.2} s, dessin {:.2} s, copies {:.2} s",
+            self.title, e.compiled, e.translated, e.compile_time, e.loaded, e.cpu.slow_ops, e.cpu.yields_skipped, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
         );
+        if h.dsp.lle.executed > 0 {
+            o += &format!("
+DSP recompilé : {} instructions, pc {:04x}, {:?}", h.dsp.lle.executed, h.dsp.lle.c.s.pc, h.dsp.lle.c.log);
+        }
         for l in h.dsp.log.iter().take(6) {
             o += &format!("\nDSP : {l}");
         }

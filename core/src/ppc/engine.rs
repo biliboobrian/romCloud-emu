@@ -102,6 +102,12 @@ unsafe extern "C" fn h_fcmp(c: *mut Cpu, ordered: u32, a: f64, b: f64) {
     fpu::compare(f, a.to_bits(), b.to_bits(), ordered != 0);
     *f = *f & !0xF000 | keep;
 }
+unsafe extern "C" fn h_yield(c: *mut Cpu) {
+    let c = unsafe { &mut *c };
+    if c.yielded() {
+        c.left = c.left.min(0);
+    }
+}
 unsafe extern "C" fn h_tos(_: *mut Cpu, a: f64) -> u32 {
     fpu::to_single(a.to_bits())
 }
@@ -121,6 +127,7 @@ impl Engine {
         cpu.helpers[recomp::H_FP] = h_fp as *const () as usize;
         cpu.helpers[recomp::H_FCMP] = h_fcmp as *const () as usize;
         cpu.helpers[recomp::H_TOS] = h_tos as *const () as usize;
+        cpu.helpers[recomp::H_YIELD] = h_yield as *const () as usize;
         let mut e = Engine {
             cpu,
             jit,
@@ -154,7 +161,7 @@ impl Engine {
         let t = std::time::Instant::now();
         let c = &mut *self.cpu;
         let index = recomp::mode_index(c);
-        let mode = Mode { index, verify: self.verify, faults: c.faults, cpi: c.cfg.cpi, paired: c.cfg.paired, gqr: c.gqr };
+        let mode = Mode { index, verify: self.verify, faults: c.faults, cpi: c.cfg.cpi, paired: c.cfg.paired, yield_idle: c.cfg.yield_idle, gqr: c.gqr };
         let region = recomp::discover(&mut |a| c.fetch(a).ok(), pc, mode);
         if region.instructions == 0 {
             return Ok(0);
