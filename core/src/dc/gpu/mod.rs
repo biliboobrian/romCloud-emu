@@ -420,8 +420,8 @@ impl Worker {
             })
             .collect();
         let max_bind = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
-        // Listes : 128 Mo au plus (moins si l'appareil ne permet pas de tampons si grands) .
-        let cap = choices.nodes.unwrap_or((max_bind / 16).min(8 << 20));
+        // Listes : 256 Mo au plus, 128 sur un téléphone (moins si l'appareil ne permet pas de tampons si grands) .
+        let cap = choices.nodes.unwrap_or((max_bind / 16).min(if cfg!(target_os = "android") { 8 << 20 } else { 16 << 20 }));
         let buffer = |size: u64, usage: wgpu::BufferUsages| device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage: usage | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         use wgpu::BufferUsages as B;
         let dummy_tex = device

@@ -677,7 +677,21 @@ impl Prep {
             let early = !slow && (!presort || lists[2].iter().all(|l| matches!(poly(l.0).isp >> 29, 4 | 6)));
             let tvols = !lists[3].is_empty() && lists[2].iter().any(|l| poly(l.0).shadow);
             if tvols {
+                // Seulement là où vont des transparents sensibles aux volumes.
+                let mut zone: Tiles = [63, 63, 0, 0];
+                for &(t, clip) in lists[2].iter().filter(|l| poly(l.0).shadow) {
+                    let (x0, x1, y0, y1) = s.tris[t as usize].bounds();
+                    let lim = |v: i32, n: u32| (v >> 5).clamp(0, n as i32 / 32 - 1) as u8;
+                    let b = clip.unwrap_or([lim(x0, o.w), lim(y0, o.h), lim(x1, o.w), lim(y1, o.h)]);
+                    zone = [zone[0].min(b[0]), zone[1].min(b[1]), zone[2].max(b[2]), zone[3].max(b[3])];
+                }
                 for &(t, clip) in &lists[3] {
+                    let c = clip.unwrap_or([0, 0, 63, 63]);
+                    let c = [c[0].max(zone[0]), c[1].max(zone[1]), c[2].min(zone[2]), c[3].min(zone[3])];
+                    if c[0] > c[2] || c[1] > c[3] {
+                        continue;
+                    }
+                    let clip = Some(c);
                     let n = self.prim(&Poly { tsp: [0; 2], two: false, ..poly(t).clone() }, 5, false, 0);
                     if let Some(r) = self.emit(s, t, 0, n) {
                         // Un volume derrière l'opaque ne contient aucun transparent visible.
@@ -801,7 +815,13 @@ impl Prep {
                     continue;
                 }
                 let w = (x1.min(x * 32 + 31) - x0.max(x * 32) + 1) as u64;
-                self.cost[(y * 64 + x) as usize] += (w * h * k * k).min(whole) * n;
+                let mut m = (w * h * k * k).min(whole);
+                if tri.fourth == NONE {
+                    // Part du triangle dans la tuile : aire, pourtour et arrondis.
+                    let a = clip_area(p.map(|v| [v.x as f64, v.y as f64]), [x as f64 * 32.0 - 1.0, y as f64 * 32.0 - 1.0], 34.0);
+                    m = m.min((a * (k * k) as f64) as u64 + (w + h + 4) * k * 2);
+                }
+                self.cost[(y * 64 + x) as usize] += m * n;
             }
         }
     }
@@ -843,6 +863,36 @@ impl Prep {
         }
         out.nodes = max;
     }
+}
+
+/// Aire de la partie d'un triangle dans un carré.
+fn clip_area(p: [[f64; 2]; 3], at: [f64; 2], size: f64) -> f64 {
+    let mut v = [[0.0; 2]; 10];
+    v[..3].copy_from_slice(&p);
+    let mut n = 3;
+    for (axis, sign, lim) in [(0, 1.0, -at[0]), (0, -1.0, at[0] + size), (1, 1.0, -at[1]), (1, -1.0, at[1] + size)] {
+        let mut w = [[0.0; 2]; 10];
+        let mut m = 0;
+        for i in 0..n {
+            let (a, b) = (v[i], v[(i + 1) % n]);
+            let (da, db) = (a[axis] * sign + lim, b[axis] * sign + lim);
+            if da >= 0.0 {
+                w[m] = a;
+                m += 1;
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let k = da / (da - db);
+                w[m] = [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
+                m += 1;
+            }
+        }
+        (v, n) = (w, m);
+        if n == 0 {
+            return 0.0;
+        }
+    }
+    let s: f64 = (0..n).map(|i| v[i][0] * v[(i + 1) % n][1] - v[(i + 1) % n][0] * v[i][1]).sum();
+    s.abs() * 0.5
 }
 
 fn push(draws: &mut Vec<Draw>, pipe: Pipe, bind: Bind, r: (u32, u32), clip: Option<Tiles>) {
