@@ -112,7 +112,7 @@ impl Bus {
             wram: vec![0; 0x20000],
             wram_addr: 0,
             ppu: Ppu::new(pal),
-            apu: Apu::new(),
+            apu: { let mut a = Apu::new(); if pal { a.master = 21_281_370; } a },
             pal,
             clock: 0,
             hpos: 0,

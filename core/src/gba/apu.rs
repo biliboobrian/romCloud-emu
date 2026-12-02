@@ -260,6 +260,8 @@ pub struct Apu {
     t: u64,
     end: u64,
     acc: [i64; 2],
+    /// Composante continue de la sortie (× 65536), par voie.
+    dc: [i64; 2],
     pub out: Vec<i16>,
 }
 
@@ -277,6 +279,7 @@ impl Apu {
             t: 0,
             end: STEP,
             acc: [0; 2],
+            dc: [0; 2],
             out: Vec::new(),
         }
     }
@@ -309,7 +312,10 @@ impl Apu {
                 self.end += STEP;
                 for k in 0..2 {
                     let v = std::mem::take(&mut self.acc[k]) / (STEP as i64 / 16) / 16;
-                    self.out.push((v.clamp(-512 * 64, 511 * 64)) as i16);
+                    // Sortie couplée par un condensateur : la composante continue (voies à un seul signe, biais
+                    // des échantillons) est retirée, constante de temps d'un huitième de seconde.
+                    self.dc[k] += ((v << 16) - self.dc[k]) >> 13;
+                    self.out.push((v - (self.dc[k] >> 16)).clamp(-32768, 32767) as i16);
                 }
             }
         }

@@ -681,7 +681,7 @@ impl App {
         let info = g.machine.info();
         self.sound.clear();
         g.machine.take_audio(&mut self.sound);
-        // Cadence : période de la console, ajustée de ±0,5 % selon le son d'avance (horloges différentes).
+        // Cadence : période de la console, ajustée de ±2 % selon le son d'avance (horloges différentes).
         let mut period = 1.0 / info.fps.max(1.0);
         if let Some(a) = &mut self.audio {
             if !self.fast {
@@ -689,7 +689,7 @@ impl App {
                 if !self.sound.is_empty() {
                     let target = a.rate as f64 * AUDIO_LATENCY;
                     let err = ((a.queued() as f64 - target) / target).clamp(-1.0, 1.0);
-                    period *= 1.0 + 0.005 * err;
+                    period *= 1.0 + 0.02 * err;
                 }
             }
         }

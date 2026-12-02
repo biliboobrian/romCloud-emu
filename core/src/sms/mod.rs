@@ -48,6 +48,11 @@ struct Bus {
     out: Vec<i16>,
     psg_cycles: i32,
     audio_frac: f64,
+    /// Sorties du PSG cumulées depuis le dernier échantillon (gauche, droite, nombre de pas) : l'échantillon est
+    /// leur moyenne, pas la sortie d'un seul instant (sons aigus sans repliement).
+    acc: [i32; 3],
+    /// Composante continue de la sortie (× 65536) : retirée, comme par le condensateur de sortie de la console.
+    dc: [i64; 2],
 }
 
 impl Bus {
@@ -77,16 +82,24 @@ impl Bus {
         while self.psg_cycles >= 16 {
             self.psg_cycles -= 16;
             self.psg.clock();
+            let (l, r) = if self.gg {
+                self.psg.output_stereo(self.pan)
+            } else {
+                let v = self.psg.output();
+                (v, v)
+            };
+            self.acc[0] += l;
+            self.acc[1] += r;
+            self.acc[2] += 1;
             self.audio_frac += RATE as f64 * 16.0 / CLOCK;
             if self.audio_frac >= 1.0 {
                 self.audio_frac -= 1.0;
-                let (l, r) = if self.gg {
-                    self.psg.output_stereo(self.pan)
-                } else {
-                    let v = self.psg.output();
-                    (v, v)
-                };
-                self.out.extend([l, r].map(|v| (v * 3).clamp(-32768, 32767) as i16));
+                let [l, r, n] = std::mem::take(&mut self.acc);
+                for (k, v) in [l, r].into_iter().enumerate() {
+                    let v = (v * 3 / n) as i64;
+                    self.dc[k] += ((v << 16) - self.dc[k]) >> 11;
+                    self.out.push((v - (self.dc[k] >> 16)).clamp(-32768, 32767) as i16);
+                }
             }
         }
     }
@@ -221,6 +234,8 @@ impl MasterSystem {
             out: Vec::new(),
             psg_cycles: 0,
             audio_frac: 0.0,
+            acc: [0; 3],
+            dc: [0; 2],
         };
         let mut m = Box::new(MasterSystem {
             z80: Z80::default(),

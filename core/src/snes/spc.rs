@@ -108,6 +108,8 @@ pub struct Apu {
     boot_last: u8,
     /// Cycles de l'horloge maîtresse pas encore rattrapés.
     pub pending: u64,
+    /// Fréquence de l'horloge maîtresse de la console (celle du son est à part : même hauteur en PAL).
+    pub master: u64,
     frac: u64,
     /// Cycles du SPC700 exécutés (mise au point).
     pub total: u64,
@@ -171,6 +173,7 @@ impl Apu {
             boot_last: 0,
             halted: false,
             pending: 0,
+            master: 21_477_272,
             frac: 0,
             total: 0,
             budget: 0,
@@ -184,13 +187,13 @@ impl Apu {
         self.port_in[port as usize] = v;
     }
 
-    /// Temps à rattraper : `pending` cycles de l'horloge maîtresse (21,477 MHz) → 1,024 MHz, ajoutés à
+    /// Temps à rattraper : `pending` cycles de l'horloge maîtresse (21,477 MHz, 21,281 en PAL) → 1,024 MHz, ajoutés à
     /// `budget` (la machine fait ensuite tourner le programme son, voir `Snes::run_apu`).
     pub fn catch_up(&mut self) {
         // 1 024 000 / 21 477 272 ≈ 1 / 20,97.
         let total = self.pending * 1_024_000 + self.frac;
-        let cycles = total / 21_477_272;
-        self.frac = total % 21_477_272;
+        let cycles = total / self.master;
+        self.frac = total % self.master;
         self.pending = 0;
         self.total += cycles;
         self.budget += cycles as i64;

@@ -204,6 +204,11 @@ pub struct Apu {
     /// Échantillons produits (gauche, droite entrelacés), lus par l'application.
     pub samples: Vec<i16>,
     sample_acc: u64,
+    /// Sorties cumulées depuis le dernier échantillon (gauche, droite, cycles) : l'échantillon est leur moyenne, pas
+    /// la sortie d'un seul instant (sons aigus sans repliement).
+    acc: [i64; 3],
+    /// Composante continue de la sortie (× 65536) : retirée, comme par le condensateur de sortie de la console.
+    dc: [i64; 2],
 }
 
 impl Apu {
@@ -221,6 +226,8 @@ impl Apu {
             seq_step: 0,
             samples: Vec::with_capacity(4096),
             sample_acc: 0,
+            acc: [0; 3],
+            dc: [0; 2],
         }
     }
 
@@ -254,7 +261,7 @@ impl Apu {
             let on = v & 0x80 != 0;
             if !on && self.power {
                 let ram = self.ch3.ram;
-                *self = Apu { power: false, samples: std::mem::take(&mut self.samples), ..Apu::new() };
+                *self = Apu { power: false, samples: std::mem::take(&mut self.samples), sample_acc: self.sample_acc, acc: self.acc, dc: self.dc, ..Apu::new() };
                 self.ch3.ram = ram;
             }
             self.power = on;
@@ -417,6 +424,10 @@ impl Apu {
                 self.ch3.step(step);
                 self.ch4.step(step);
             }
+            let (l, r) = self.level();
+            self.acc[0] += l as i64 * step as i64;
+            self.acc[1] += r as i64 * step as i64;
+            self.acc[2] += step as i64;
             left -= step;
             self.seq_timer -= step;
             if self.seq_timer <= 0 {
@@ -434,9 +445,19 @@ impl Apu {
     }
 
     fn mix(&mut self) {
-        if self.samples.len() >= 48_000 {
+        let [l, r, n] = std::mem::take(&mut self.acc);
+        if self.samples.len() >= 48_000 || n == 0 {
             return; // personne ne lit : pas d'accumulation sans fin
         }
+        for (k, v) in [l, r].into_iter().enumerate() {
+            let v = v / n;
+            self.dc[k] += ((v << 16) - self.dc[k]) >> 11;
+            self.samples.push((v - (self.dc[k] >> 16)).clamp(-32768, 32767) as i16);
+        }
+    }
+
+    /// Niveau de sortie de l'instant (gauche, droite) : environ 16 000 au plus.
+    fn level(&self) -> (i32, i32) {
         let outs = [self.ch1.output(), self.ch2.output(), self.ch3.output(), self.ch4.output()];
         let (mut l, mut r) = (0i32, 0i32);
         for (k, &o) in outs.iter().enumerate() {
@@ -450,8 +471,7 @@ impl Apu {
         let lv = ((self.nr50 >> 4) & 7) as i32 + 1;
         let rv = (self.nr50 & 7) as i32 + 1;
         // 4 voies × 15 × 8 = 480 au plus : environ 16 000 en sortie.
-        self.samples.push((l * lv * 34) as i16);
-        self.samples.push((r * rv * 34) as i16);
+        (l * lv * 34, r * rv * 34)
     }
 }
 

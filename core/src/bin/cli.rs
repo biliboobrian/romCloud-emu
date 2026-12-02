@@ -122,7 +122,15 @@ fn main() {
     let secs = t.elapsed().as_secs_f64();
     println!("{frames} images en {:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", secs, frames as f64 / secs, frames as f64 / secs / 59.73);
     println!("{}", gb.stats());
-    println!("son : {} échantillons stéréo", audio.len() / 2);
+    {
+        use romcloud_emu::system::Machine;
+        let info = gb.info();
+        let want = frames as f64 / info.fps * info.sample_rate as f64;
+        println!("son : {} échantillons stéréo ({:+.2} % par rapport aux {frames} images à {:.3} images/s, {} Hz)", audio.len() / 2, (audio.len() as f64 / 2.0 / want - 1.0) * 100.0, info.fps, info.sample_rate);
+        if let Some(p) = wav {
+            write_wav(&p, info.sample_rate, &audio);
+        }
+    }
     if verify {
         println!("vérification : {} blocs différents de l'interpréteur", gb.mismatches);
         for line in gb.verify_report() {
@@ -137,6 +145,29 @@ fn main() {
         println!("image : {p}");
     }
     gb.flush();
+}
+
+/// Son en fichier WAV (16 bits, stéréo).
+fn write_wav(p: &str, rate: u32, audio: &[i16]) {
+    let mut out = Vec::new();
+    let data = audio.len() as u32 * 2;
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 4).to_le_bytes());
+    out.extend_from_slice(&4u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for s in audio {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(p, out).expect("écriture du son");
+    println!("son : {p}");
 }
 
 /// Autres systèmes : par l'interface commune des machines.
@@ -208,27 +239,11 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     }
     let peak = audio.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
     let rms = (audio.iter().map(|s| (*s as f64).powi(2)).sum::<f64>() / audio.len().max(1) as f64).sqrt();
-    println!("son : {} échantillons stéréo, crête {peak}, efficace {rms:.0}", audio.len() / 2);
+    let info = m.info();
+    let want = frames as f64 / info.fps * info.sample_rate as f64;
+    println!("son : {} échantillons stéréo ({:+.2} % par rapport aux {frames} images à {:.3} images/s, {} Hz), crête {peak}, efficace {rms:.0}", audio.len() / 2, (audio.len() as f64 / 2.0 / want - 1.0) * 100.0, info.fps, info.sample_rate);
     if let Some(p) = wav {
-        let mut out = Vec::new();
-        let data = audio.len() as u32 * 2;
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(36 + data).to_le_bytes());
-        out.extend_from_slice(b"WAVEfmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&1u16.to_le_bytes());
-        out.extend_from_slice(&2u16.to_le_bytes());
-        out.extend_from_slice(&info.sample_rate.to_le_bytes());
-        out.extend_from_slice(&(info.sample_rate * 4).to_le_bytes());
-        out.extend_from_slice(&4u16.to_le_bytes());
-        out.extend_from_slice(&16u16.to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&data.to_le_bytes());
-        for s in &audio {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
-        std::fs::write(&p, out).expect("écriture du son");
-        println!("son : {p}");
+        write_wav(&p, info.sample_rate, &audio);
     }
     if let Some(p) = png {
         let (mut out, mut tmp) = (Vec::new(), Vec::new());
