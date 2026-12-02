@@ -107,7 +107,8 @@ extern "C" fn h_soft_int(s: *mut Snes, which: u32) -> u32 {
 impl Snes {
     pub fn new(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<Snes>, String> {
         let bus = Bus::new(rom)?;
-        let jit = Jit::new(dir, crate::jit::hash(&bus.rom))?;
+        // Sans optimisation de Cranelift : traduction plus courte, même vitesse ensuite (mesuré, PC et téléphone).
+        let jit = Jit::with_opt(dir, crate::jit::hash(&bus.rom), "none")?;
         let mut s = Box::new(Snes {
             cpu: Cpu::new(),
             bus,

@@ -230,7 +230,8 @@ impl Engine {
         if let Some(d) = dir {
             let _ = std::fs::create_dir_all(d);
         }
-        let mut jit = Jit::new(dir, 0)?;
+        // Sans optimisation de Cranelift : traduction 15 à 40 % plus courte, même vitesse ensuite (mesuré, PC et téléphone).
+        let mut jit = Jit::with_opt(dir, 0, "none")?;
         let f = recomp::trampoline(&*jit.isa);
         let (t, _) = jit.compile_code(0, f)?;
         let mut cpu = Box::new(Cpu::new(ram, read, write, burst));
