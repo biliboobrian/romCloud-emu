@@ -15,6 +15,7 @@ pub mod cpu;
 pub mod disc;
 pub mod engine;
 pub mod ge;
+pub mod gpu;
 pub mod hle;
 pub mod loader;
 pub mod raster;
@@ -114,7 +115,7 @@ impl Psp {
         let mut ram = vec![0u8; size as usize + 64];
         let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
         let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
-        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: size, pad: 0 };
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: size, pad: 0, watch: std::ptr::null() };
         let e = Engine::new(mem, dir)?;
         let mut p = Box::new(Psp {
             e,
@@ -162,11 +163,28 @@ impl Psp {
         for (i, code) in [SYS_RET_INTR, SYS_RET_CB, SYS_THREAD_EXIT].into_iter().enumerate() {
             p.mem.w32(STUB_BASE + 16 * i as u32, 0x0000_000C | code << 6);
         }
+        if !cfg!(test) && std::env::var("PSP_GPU").as_deref() != Ok("0") {
+            if let Err(e) = p.enable_gpu(&gpu::Opts::from_env()) {
+                gpu::log(&format!("[psp] dessin logiciel : {e}"));
+            }
+        }
         p.table = hle::build_table();
         p.hle_init();
         p.schedule_us(FRAME_US as u64, Ev::Vblank);
         p.schedule_us(1451, Ev::Audio);
         Ok(p)
+    }
+
+    /// Dessin du GE sur le processeur graphique (Err : aucun utilisable, le dessin logiciel reste).
+    pub fn enable_gpu(&mut self, o: &gpu::Opts) -> Result<(), String> {
+        let g = gpu::Gpu::new(self.ge.mem, self.dir.as_deref(), o)?;
+        gpu::log(&format!("[psp] dessin sur le processeur graphique : {}", g.name));
+        // Le programme et le noyau passent par la surveillance de la mémoire vidéo ; le GE garde l'accès direct.
+        self.mem.watch = g.watch_ptr();
+        self.e.cpu.mem.watch = g.watch_ptr();
+        self.ge.r.virt = true;
+        self.ge.gpu = Some(g);
+        Ok(())
     }
 
     /// Jeu ou programme à partir d'un fichier : ISO, CSO, PBP, ELF ou PRX (lu depuis le disque au besoin).
@@ -376,6 +394,15 @@ impl Machine for Psp {
         }
         self.run_to_vblank();
         self.frames += 1;
+        if let Ok(v) = std::env::var("PSP_DUMP_VRAM") {
+            let mut it = v.split(':');
+            if it.next().and_then(|x| x.parse::<u64>().ok()) == Some(self.frames) {
+                if let Some(g) = self.ge.gpu.as_mut() {
+                    g.sync_all();
+                }
+                let _ = std::fs::write(it.next().unwrap_or("vram.bin"), self.ge.mem.slice(0x0400_0000, 0x20_0000));
+            }
+        }
         self.present();
     }
     fn frame(&self) -> &[u32] {
@@ -393,10 +420,21 @@ impl Machine for Psp {
     }
     fn flush(&mut self) {
         self.e.save_cache();
+        if let Some(g) = self.ge.gpu.as_mut() {
+            g.save();
+        }
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        if let Some(g) = self.ge.gpu.as_mut() {
+            g.set_scale(k);
+        }
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.ge.gpu.as_mut().map(|g| g.view())
     }
     fn stats(&self) -> String {
         format!(
-            "{} : {} régions ({} traduites, {} instructions, {:.2} s), GE {:.2} s (pixels {:.2} s, {} vidages, {} Mpixels, {} primitives, {} sommets, {} textures), {} images affichées{}",
+            "{} : {} régions ({} traduites, {} instructions, {:.2} s), GE {:.2} s (pixels {:.2} s, {} vidages, {} Mpixels, {} primitives, {} sommets, {} textures), {} images affichées{}{}",
             self.title,
             self.e.blocks(),
             self.e.compiled,
@@ -410,6 +448,10 @@ impl Machine for Psp {
             self.ge.verts,
             self.ge.tex.decoded,
             self.k.display.flips,
+            match &self.ge.gpu {
+                Some(g) => format!(" ; {}", g.stats_line()),
+                None => String::new(),
+            },
             if self.e.verify { format!(", vérification {} blocs, {} différents", self.e.checked, self.e.mismatches) } else { String::new() }
         )
     }

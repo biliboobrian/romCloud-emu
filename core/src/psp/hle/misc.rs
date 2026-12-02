@@ -107,7 +107,17 @@ impl Psp {
         if self.k.display.addr == 0 {
             return;
         }
+        if let Some(g) = self.ge.gpu.as_mut() {
+            // Avec une vue, l'image reste sur le processeur graphique ; sinon elle revient en mémoire (accès surveillé).
+            let d = &self.k.display;
+            if g.present(d.addr, d.stride, d.fmt) {
+                return;
+            }
+        }
         let f = self.grab_frame();
+        if let Some(v) = self.ge.gpu.as_ref().and_then(|g| g.has_view()) {
+            v.upload(&f, 480, 272);
+        }
         self.frame = f;
     }
     pub fn grab_frame(&mut self) -> Vec<u32> {

@@ -13,6 +13,8 @@ pub struct Level {
 
 pub struct Image {
     pub levels: Vec<Level>,
+    /// Image restée sur le processeur graphique (surface, colonne, ligne) : `levels` n'en donne que la taille.
+    pub fb: Option<(u32, u32, u32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -72,8 +74,9 @@ impl Ge {
         (1 << (s & 15).min(9), 1 << (s >> 8 & 15).min(9))
     }
 
-    /// Texture courante, décodée.
-    pub fn texture(&mut self) -> Option<Arc<Image>> {
+    /// Texture courante, décodée ; `direct` : une image restée sur le processeur graphique peut être désignée
+    /// sans être relue. Les comptes (durée simulée, époques, entrées gardées) ne dépendent pas du dessinateur.
+    pub fn texture(&mut self, direct: bool) -> Option<Arc<Image>> {
         let fmt = self.c(0xC3) & 15;
         if fmt > 10 {
             return None;
@@ -110,10 +113,38 @@ impl Ge {
         self.tex.uses += 1;
         let uses = self.tex.uses;
         let epoch = self.tex.epoch;
+        let mut seen = false;
         if let Some(e) = self.tex.map.get_mut(&key) {
             if e.epoch == epoch {
                 e.used = uses;
-                return Some(e.img.clone());
+                if direct || e.img.fb.is_none() {
+                    return Some(e.img.clone());
+                }
+                seen = true;
+            }
+        }
+        if !seen {
+            self.cost += total as u64 / 16;
+            // Entrées anciennes oubliées : ici plutôt qu'au décodage, qui dépend du contenu de la mémoire.
+            if self.tex.map.len() > 1500 {
+                let limit = uses.saturating_sub(4000);
+                self.tex.map.retain(|_, e| e.used > limit);
+                if self.tex.map.len() > 1400 {
+                    self.tex.map.clear();
+                }
+            }
+        }
+        if self.gpu.is_some() {
+            if direct {
+                if let Some(img) = self.gpu.as_mut().unwrap().surface_image(addr, stride, fmt, w, h) {
+                    self.tex.map.insert(key, Entry { epoch, hash: 0, img: img.clone(), used: uses });
+                    return Some(img);
+                }
+            }
+            for i in 0..n {
+                let (a, b) = size_of(self, i);
+                self.gpu.as_mut().unwrap().why = "texture";
+                self.gpu.as_mut().unwrap().need_mem(a, b);
             }
         }
         let mut hash = 0u64;
@@ -121,9 +152,8 @@ impl Ge {
             let (a, b) = size_of(self, i);
             hash = hash.rotate_left(7) ^ hash_fast(self.mem.slice(a, b));
         }
-        self.cost += total as u64 / 16;
         if let Some(e) = self.tex.map.get_mut(&key) {
-            if e.hash == hash {
+            if e.hash == hash && e.img.fb.is_none() {
                 e.epoch = epoch;
                 e.used = uses;
                 return Some(e.img.clone());
@@ -139,14 +169,7 @@ impl Ge {
             levels.push(self.decode(a, st, lw, lh, fmt, swizzle));
         }
         self.tex.decoded += 1;
-        let img = Arc::new(Image { levels });
-        if self.tex.map.len() > 1500 {
-            let limit = uses.saturating_sub(4000);
-            self.tex.map.retain(|_, e| e.used > limit);
-            if self.tex.map.len() > 1400 {
-                self.tex.map.clear();
-            }
-        }
+        let img = Arc::new(Image { levels, fb: None });
         self.tex.map.insert(key, Entry { epoch, hash, img: img.clone(), used: uses });
         Some(img)
     }

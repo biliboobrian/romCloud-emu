@@ -478,7 +478,7 @@ impl Ge {
             }
         }
         let lod = if st.tex.is_some() { self.lod(st, &s[0], &s[1], &s[2]) } else { 0.0 };
-        self.r.push(st, Prim { kind: Kind::Tri, v: s, state: 0, flat, swap: false, lod });
+        self.emit(st, Prim { kind: Kind::Tri, v: s, state: 0, flat, swap: false, lod });
     }
 
     fn sprite(&mut self, st: &Arc<State>, a: &TV, b: &TV) {
@@ -504,7 +504,7 @@ impl Ge {
             let c = SV { x: p.v[1].x, y: p.v[0].y, u: p.v[1].u, v: p.v[0].v, ..p.v[1] };
             p.lod = self.lod(st, &p.v[0], &p.v[1], &c);
         }
-        self.r.push(st, p);
+        self.emit(st, p);
     }
 
     fn line(&mut self, st: &Arc<State>, a: &TV, b: &TV) {
@@ -513,14 +513,25 @@ impl Ge {
         }
         let (Some(a), Some(b)) = (self.screen(st, a), self.screen(st, b)) else { return };
         let flat = self.c(0x50) & 1 == 0;
-        self.r.push(st, Prim { kind: Kind::Line, v: [a, b, b], state: 0, flat, swap: false, lod: 0.0 });
+        self.emit(st, Prim { kind: Kind::Line, v: [a, b, b], state: 0, flat, swap: false, lod: 0.0 });
     }
     fn point(&mut self, st: &Arc<State>, a: &TV) {
         if !a.through && a.clip[3] <= 0.0 {
             return;
         }
         let Some(a) = self.screen(st, a) else { return };
-        self.r.push(st, Prim { kind: Kind::Point, v: [a, a, a], state: 0, flat: true, swap: false, lod: 0.0 });
+        self.emit(st, Prim { kind: Kind::Point, v: [a, a, a], state: 0, flat: true, swap: false, lod: 0.0 });
+    }
+
+    /// Primitive remise au dessinateur ; avec le processeur graphique, le dessin logiciel ne tient que ses comptes.
+    fn emit(&mut self, st: &Arc<State>, p: Prim) {
+        if self.gpu.is_none() {
+            return self.r.push(st, p);
+        }
+        let copy = Prim { kind: p.kind, v: p.v, state: 0, flat: p.flat, swap: p.swap, lod: p.lod };
+        self.r.push(st, copy);
+        let cmd = self.prims;
+        self.gpu.as_mut().unwrap().push(st, p, cmd);
     }
 
     /// État du dessin, refait si une commande l'a changé.
@@ -533,7 +544,7 @@ impl Ge {
                     return Some(s.clone());
                 }
                 let s = s.clone();
-                let img = self.texture();
+                let img = self.texture(!self.soft_state);
                 let same = match (&img, &s.tex) {
                     (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                     _ => false,
@@ -543,7 +554,6 @@ impl Ge {
                 }
             }
         }
-        let tex = if textured { self.texture() } else { None };
         let through = self.c(0x12) >> 23 & 1 != 0;
         let on = |i: usize| self.c(i) & 1 != 0;
         let clear = on(0xD3);
@@ -576,7 +586,7 @@ impl Ge {
             dither = Some(m);
         }
         let mip_f = self.c(0xC6);
-        let s = State {
+        let mut s = State {
             fb,
             fb_stride: self.c(0x9D) & 0x7FC,
             fmt,
@@ -587,7 +597,7 @@ impl Ge {
             clear_color: cl & 0x100 != 0,
             clear_alpha: cl & 0x200 != 0,
             clear_depth: cl & 0x400 != 0,
-            tex,
+            tex: None,
             mag_linear: mip_f >> 8 & 1 != 0,
             min_linear: mip_f & 1 != 0,
             mip: match mip_f & 7 {
@@ -624,6 +634,10 @@ impl Ge {
             dither,
             through,
         };
+        self.soft_state = self.gpu.as_ref().is_some_and(|g| g.is_soft(&s));
+        if textured {
+            s.tex = self.texture(!self.soft_state);
+        }
         if s.sc.0 > s.sc.2 || s.sc.1 > s.sc.3 {
             return None;
         }
