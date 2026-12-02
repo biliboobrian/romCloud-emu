@@ -183,7 +183,7 @@ impl Dc {
             flash: flash.unwrap_or_default(),
             flash_state: 0,
             flash_dirty: false,
-            oc: vec![0; 0x2000],
+            oc: vec![0; 0x2000 + 8],
             sb: vec![0; 0x400],
             g: vec![0; 0x400],
             istnrm: 0,
@@ -232,6 +232,7 @@ impl Dc {
         });
         let o = &*d as *const Dc as usize;
         d.e.cpu.owner = o;
+        d.e.cpu.oc = d.oc.as_mut_ptr();
         d.e.interp = std::env::var_os("DC_INTERP").is_some();
         match gpu::Gpu::new(dir) {
             Ok(g) => d.pvr.gpu = Some(g),
@@ -676,7 +677,7 @@ impl Machine for Dc {
     fn stats(&self) -> String {
         let s = &self.e.cpu.s;
         let mut t = format!(
-            "Dreamcast « {} » : {} images, {} ; SH-4 pc {:08X} pr {:08X} sr {:08X}, {} régions ({} traduites, {} instructions, {:.2} s, {} invalidées) ; {} ; PVR {} dessins, {} triangles, scènes {:.2} s, attente {:.2} s, écriture {:.2} s, affichage {:.2} s ; total {:.2} s ; son {:.2} s ; disque {} Ko",
+            "Dreamcast « {} » : {} images, {} ; SH-4 pc {:08X} pr {:08X} sr {:08X}, {} régions ({} traduites, {} instructions, {:.2} s, {} invalidées, {} attentes passées) ; {} ; PVR {} dessins, {} triangles, scènes {:.2} s, attente {:.2} s, écriture {:.2} s, affichage {:.2} s ; total {:.2} s ; son {:.2} s ; disque {} Ko",
             self.title,
             self.frames,
             if self.hle.on { "démarrage simulé" } else { "programme de la console" },
@@ -688,6 +689,7 @@ impl Machine for Dc {
             self.e.instructions,
             self.e.compile_time,
             self.e.invalidated,
+            self.e.waits_skipped,
             self.aica.stats(),
             self.pvr.renders,
             self.pvr.tri_count,
@@ -702,6 +704,9 @@ impl Machine for Dc {
         t += &format!(" ; ISTNRM {:08X} EXT {:X} IML6 {:08X} IML4 {:08X} IML2 {:08X}", self.istnrm, self.istext, self.sb[0x930 / 4], self.sb[0x920 / 4], self.sb[0x910 / 4]);
         if let Some(g) = &self.pvr.gpu {
             t += &format!("\n{} : {} images montrées, {} écrans lus en mémoire, {} images ramenées ; {}", g.name, self.shown, self.scanned, self.pvr.gpu_reads, g.sync());
+        }
+        if let Some(f) = std::env::var_os("DC_RAM") {
+            let _ = std::fs::write(f, &self.ram);
         }
         if let Some(p) = &self.e.profile {
             let mut l: Vec<_> = p.iter().collect();

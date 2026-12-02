@@ -152,7 +152,7 @@ impl Dc {
         s.vbr = 0x8C00_0000;
         s.pr = 0x8C01_0000;
         s.pc = pc;
-        c.mmu.ccr = 0x8000_0101 & 0x89AF;
+        c.set_ccr(0x8000_0101 & 0x89AF);
         let _ = (SR_BL, SR_MD, SR_RB);
         // L'ARM boucle sur place jusqu'à ce qu'un pilote soit chargé.
         self.aica.ram_write(0, 4, 0xEAFF_FFFE);

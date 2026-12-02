@@ -867,7 +867,7 @@ impl Dc {
                 self.break_slice();
                 self.e.cpu.write_mmucr(v);
             }
-            0x1C => self.e.cpu.mmu.ccr = v & 0x89AF & !0x808,
+            0x1C => self.e.cpu.set_ccr(v & 0x89AF & !0x808),
             0x20 => self.e.cpu.mmu.tra = v & 0x3FC,
             0x24 => self.e.cpu.mmu.expevt = v & 0xFFF,
             0x28 => self.e.cpu.mmu.intevt = v & 0xFFF,

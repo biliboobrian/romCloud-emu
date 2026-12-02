@@ -54,6 +54,8 @@ const O_SGR: i32 = S + offset_of!(Regs, sgr) as i32;
 const O_DBR: i32 = S + offset_of!(Regs, dbr) as i32;
 const O_VBR: i32 = S + offset_of!(Regs, vbr) as i32;
 const O_RAM: i32 = offset_of!(Cpu, ram) as i32;
+const O_OC: i32 = offset_of!(Cpu, oc) as i32;
+const O_OC_BIT: i32 = offset_of!(Cpu, oc_bit) as i32;
 const O_CODE: i32 = offset_of!(Cpu, code_map) as i32;
 const O_TABLES: i32 = offset_of!(Cpu, tables) as i32;
 const O_HELPERS: i32 = offset_of!(Cpu, helpers) as i32;
@@ -1083,6 +1085,23 @@ impl Em<'_> {
         let r = self.ram;
         self.b.ins().iadd(r, x)
     }
+    /// Mémoire du cache d'opérandes : (l'adresse y tombe et elle existe, sa place).
+    fn oc_at(&mut self, a: Value) -> (Value, Value) {
+        let fl = Self::fl();
+        let oc = self.b.ins().load(I64, fl, self.ctx, O_OC);
+        let x = self.b.ins().ushr_imm_u(a, 26);
+        let x = self.b.ins().icmp_imm_u(IntCC::Equal, x, 0x1F);
+        let y = self.b.ins().icmp_imm_u(IntCC::NotEqual, oc, 0);
+        let ok = self.b.ins().band(x, y);
+        let bit = self.b.ins().load(I32, fl, self.ctx, O_OC_BIT);
+        let k = self.b.ins().ushr(a, bit);
+        let k = self.b.ins().band_imm_u(k, 1);
+        let k = self.b.ins().ishl_imm_u(k, 12);
+        let i = self.b.ins().band_imm_u(a, 0xFFF);
+        let i = self.b.ins().bor(i, k);
+        let i = self.b.ins().uextend(I64, i);
+        (ok, self.b.ins().iadd(oc, i))
+    }
     fn const_ram(&self, c: Option<u32>) -> Option<i32> {
         let c = c?;
         (c & 0x1C00_0000 == 0x0C00_0000 && c < 0xE000_0000).then_some((c & 0xFF_FFFF) as i32)
@@ -1149,6 +1168,15 @@ impl Em<'_> {
         self.b.ins().brif(ok, fast, &[], slow, &[]);
         self.b.switch_to_block(fast);
         let at = self.ram_at(a);
+        let v = self.raw_load(at, 0, size, signed);
+        self.b.ins().jump(done, &[BlockArg::Value(v)]);
+        self.b.switch_to_block(slow);
+        let (ok, at) = self.oc_at(a);
+        let (oc, slow) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(oc);
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(ok, oc, &[], slow, &[]);
+        self.b.switch_to_block(oc);
         let v = self.raw_load(at, 0, size, signed);
         self.b.ins().jump(done, &[BlockArg::Value(v)]);
         self.b.switch_to_block(slow);
@@ -1289,6 +1317,16 @@ impl Em<'_> {
             for (k, &x) in v.iter().enumerate() {
                 self.b.ins().store(Self::fl(), x, at, O_SQ + 4 * k as i32);
             }
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(slow);
+        }
+        if v.len() == 1 {
+            let (ok, at) = self.oc_at(a);
+            let (oc, slow) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(slow);
+            self.b.ins().brif(ok, oc, &[], slow, &[]);
+            self.b.switch_to_block(oc);
+            self.raw_store(at, 0, size, v[0]);
             self.b.ins().jump(done, &[]);
             self.b.switch_to_block(slow);
         }

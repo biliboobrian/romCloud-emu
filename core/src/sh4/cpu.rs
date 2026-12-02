@@ -2,6 +2,7 @@
 //!
 //! Entre deux instructions, `fr` est la banque courante des flottants et `r[0..8]` celle des registres
 //! (`xf` et `rb` : les autres banques). `fr[2k]` est le mot fort de DR2k.
+use std::collections::HashMap;
 use super::decode::{decode, Ins, Op, Sys};
 
 pub const SR_MD: u32 = 1 << 30;
@@ -145,6 +146,10 @@ pub type BurstFn = unsafe extern "C" fn(*mut Cpu, u32, *const u32);
 pub struct Cpu {
     pub s: Regs,
     pub ram: *mut u8,
+    /// Mémoire du cache d'opérandes (0x7C000000 à 0x7FFFFFFF ; 8 Ko, plus une marge) lue et écrite par le code traduit,
+    /// ou nul ; bit de l'adresse qui choisit la moitié (CCR.OIX : 25, sinon 13).
+    pub oc: *mut u8,
+    pub oc_bit: u32,
     /// Un octet par tranche de 256 octets de la RAM : elle porte du code traduit.
     pub code_map: *mut u8,
     /// Tables des régions, par mode (PR, SZ).
@@ -179,6 +184,11 @@ pub struct Cpu {
     pub log: Vec<(u32, u32, u32)>,
     pub replay: Option<usize>,
     pub diverged: bool,
+    /// Tour d'une boucle d'attente suivi (`Engine::waiting`) : accès hors mémoire vive vu, octets écrits (place, valeur
+    /// d'avant).
+    pub probe: Option<(bool, HashMap<usize, u8>)>,
+    /// Lectures du tour suivi faites hors des octets qu'il a écrits : (place, octets, valeur).
+    pub probe_reads: Vec<(usize, u32, u32)>,
 }
 
 /// Mode de la FPU de l'appareil : arrondi (0 proche, 1 zéro) et dénormalisés à zéro.
@@ -292,10 +302,16 @@ pub fn shld(v: u32, by: u32) -> u32 {
 type Res<T> = Result<T, ()>;
 
 impl Cpu {
+    pub fn set_ccr(&mut self, v: u32) {
+        self.mmu.ccr = v;
+        self.oc_bit = if v >> 7 & 1 != 0 { 25 } else { 13 };
+    }
     pub fn new(ram: *mut u8, read: ReadFn, write: WriteFn, burst: BurstFn) -> Cpu {
         let mut c = Cpu {
             s: Regs { fr: [0; 16], xf: [0; 16], r: [0; 16], rb: [0; 8], pc: 0, pr: 0, gbr: 0, vbr: 0, mach: 0, macl: 0, t: 0, m: 0, q: 0, sr: 0, fpscr: 0, fpul: 0, ssr: 0, spc: 0, sgr: 0, dbr: 0 },
             ram,
+            oc: std::ptr::null_mut(),
+            oc_bit: 13,
             code_map: std::ptr::null_mut(),
             tables: [std::ptr::null_mut(); 4],
             helpers: [0; 24],
@@ -319,6 +335,8 @@ impl Cpu {
             flush_code: false,
             log: Vec::new(),
             replay: None,
+            probe: None,
+            probe_reads: Vec::new(),
             diverged: false,
         };
         c.reset();
@@ -331,7 +349,7 @@ impl Cpu {
         self.s.sr = SR_MD | SR_RB | SR_BL | 0xF0;
         self.s.fpscr = 0x0004_0001;
         self.mmu.mmucr = 0;
-        self.mmu.ccr = 0;
+        self.set_ccr(0);
         self.mmu.expevt = 0;
         self.sleeping = 0;
         self.update_special();
@@ -464,6 +482,9 @@ impl Cpu {
             }
             pa = self.translate(a, false)?;
         }
+        if self.probe.is_some() {
+            self.probed(pa, size, false);
+        }
         // SAFETY : routine de la machine qui possède ce processeur.
         Ok(unsafe { (self.read)(self, pa, size) })
     }
@@ -480,8 +501,36 @@ impl Cpu {
             }
             pa = self.translate(a, true)?;
         }
+        if self.probe.is_some() {
+            self.probed(pa, size, true);
+        }
         unsafe { (self.write)(self, pa, v, size) };
         Ok(())
+    }
+    /// Accès noté : mémoire vive ou mémoire du cache d'opérandes (octets d'avant gardés), sinon matériel.
+    fn probed(&mut self, pa: u32, size: u32, write: bool) {
+        let p = if pa < 0xE000_0000 && pa & 0x1C00_0000 == 0x0C00_0000 {
+            self.ram.wrapping_add(pa as usize & 0xFF_FFFF)
+        } else if (0x7C00_0000..0x8000_0000).contains(&pa) && !self.oc.is_null() {
+            self.oc.wrapping_add((((pa >> self.oc_bit & 1) << 12) | (pa & 0xFFF)) as usize)
+        } else {
+            std::ptr::null_mut()
+        };
+        let Some(pr) = &mut self.probe else { return };
+        if p.is_null() || pa as usize & 0xFF_FFFF > 0xFF_FFFC || pa & 0xFFF > 0xFFC {
+            pr.0 = true;
+        } else if !write {
+            // Valeur qui ne vient pas du tour lui-même : à revoir avant de passer une tranche sans refaire le tour.
+            if !(0..size as usize).all(|i| pr.1.contains_key(&(p as usize + i))) && self.probe_reads.len() < 4096 {
+                let v = (0..size as usize).fold(0, |v, i| v | (unsafe { *p.add(i) } as u32) << (8 * i));
+                self.probe_reads.push((p as usize, size, v));
+            }
+        } else {
+            for i in 0..size as usize {
+                // SAFETY : dans la mémoire vive (ou celle du cache), bornes vues ci-dessus.
+                pr.1.entry(p as usize + i).or_insert(unsafe { *p.add(i) });
+            }
+        }
     }
     /// Accès suivant du journal, comparé à celui du code traduit.
     fn replayed(&mut self, k: usize, a: u32, kind: u32, v: Option<u32>) -> u32 {
@@ -512,6 +561,9 @@ impl Cpu {
             dst = (e.lo & 0x1FFF_FC00 & !m | a & m) & !31;
         }
         let q: [u32; 8] = std::array::from_fn(|i| self.sq[8 * k + i]);
+        if let Some(pr) = &mut self.probe {
+            pr.0 = true;
+        }
         unsafe { (self.burst)(self, dst, q.as_ptr()) };
         Ok(())
     }

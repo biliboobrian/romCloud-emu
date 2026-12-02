@@ -55,6 +55,13 @@ pub struct Engine {
     pub compile_time: f64,
     pub invalidated: u64,
     pub profile: Option<HashMap<u32, u64>>,
+    /// Attentes (`waiting`) : par adresse (adresse, passages, échecs), tranches passées, tampon.
+    waits: [(u32, i32, u32); 64],
+    pub waits_skipped: u64,
+    wait_seen: HashMap<usize, u8>,
+    /// Dernier tour prouvé : adresse, registres, files d'attente, lectures (place, octets, valeur).
+    wait_proof: Option<(u32, Regs, [u32; 16], Vec<(usize, u32, u32)>, u64)>,
+    prof_last: (u32, std::time::Instant),
 }
 
 // SAFETY : pointeurs vers la mémoire de la machine qui possède ce moteur.
@@ -257,6 +264,11 @@ impl Engine {
             compile_time: 0.0,
             invalidated: 0,
             profile: std::env::var("SH4_PROFILE").is_ok().then(HashMap::new),
+            prof_last: (0, std::time::Instant::now()),
+            waits: [(0, 0, 0); 64],
+            waits_skipped: 0,
+            wait_seen: HashMap::new(),
+            wait_proof: None,
             cpu: {
                 cpu.helpers[..15].copy_from_slice(&[
                     h_load as *const () as usize,
@@ -503,6 +515,71 @@ impl Engine {
         self.cpu.step(&get)
     }
 
+    /// Boucle d'attente qui appelle des fonctions (attente de l'image suivante par un compteur relu) : le traducteur ne
+    /// la voit pas. Quand la tranche reprend souvent à la même adresse, sans interruption demandée, un tour est fait par
+    /// l'interpréteur, ses accès notés. S'il revient à cette adresse avec le même état, sans accès au matériel, et en
+    /// laissant la mémoire telle qu'elle était, rien ne changera avant le prochain événement : le reste de la tranche est
+    /// passé d'un coup. Vrai : le tour a été fait ici (attente ou non).
+    fn waiting(&mut self) -> bool {
+        let pc = self.cpu.s.pc;
+        let w = &mut self.waits[(pc >> 1) as usize & 63];
+        if w.0 != pc {
+            *w = (pc, 0, 0);
+        }
+        w.1 += 1;
+        // Tour déjà prouvé ici : même état et mêmes octets lus, donc même tour.
+        if let Some((p, regs, sq, reads, inv)) = &self.wait_proof {
+            // SAFETY : places de la mémoire vive notées par les lectures elles-mêmes.
+            // Code réécrit depuis (régions invalidées) : preuve à refaire.
+            if *p == pc && *inv == self.invalidated && *regs == self.cpu.s && *sq == self.cpu.sq && reads.iter().all(|&(a, n, v)| (0..n as usize).fold(0, |x, i| x | (unsafe { *((a + i) as *const u8) } as u32) << (8 * i)) == v) {
+                self.cpu.left = self.cpu.left.min(0);
+                self.waits_skipped += 1;
+                return true;
+            }
+        }
+        if w.1 < 8 {
+            return false;
+        }
+        self.wait_proof = None;
+        self.cpu.probe_reads.clear();
+        let before = self.cpu.s.clone();
+        let (mmu, sq, special) = (self.cpu.mmu.clone(), self.cpu.sq, self.cpu.special);
+        let mut seen = std::mem::take(&mut self.wait_seen);
+        seen.clear();
+        self.cpu.probe = Some((false, seen));
+        let flush = self.cpu.flush_code;
+        let mut back = false;
+        for _ in 0..4000 {
+            let n = self.step();
+            self.cpu.left -= n as i32;
+            if self.cpu.sleeping != 0 || self.cpu.hook != 0 || self.cpu.irq_level != 0 || self.cpu.flush_code != flush {
+                break;
+            }
+            if self.cpu.s.pc == pc {
+                back = true;
+                break;
+            }
+        }
+        let (io, seen) = self.cpu.probe.take().unwrap();
+        let c = &*self.cpu;
+        // SAFETY : places de la mémoire vive notées par les écritures elles-mêmes.
+        let same = back && !io && c.s == before && c.sq == sq && c.special == special && c.mmu.ccr == mmu.ccr && c.mmu.mmucr == mmu.mmucr && c.mmu.pteh == mmu.pteh && seen.iter().all(|(&p, &v)| unsafe { *(p as *const u8) } == v);
+        self.wait_seen = seen;
+        let w = &mut self.waits[(pc >> 1) as usize & 63];
+        if same {
+            self.cpu.left = self.cpu.left.min(0);
+            self.waits_skipped += 1;
+            w.1 = 8;
+            if self.cpu.probe_reads.len() < 4096 {
+                self.wait_proof = Some((pc, before, sq, std::mem::take(&mut self.cpu.probe_reads), self.invalidated));
+            }
+        } else {
+            w.2 = (w.2 + 1).min(10);
+            w.1 = -(64i32 << w.2);
+        }
+        true
+    }
+
     /// Exécute jusqu'à ce que `left` soit épuisé.
     pub fn run(&mut self) -> Result<(), String> {
         self.cpu.host_fp();
@@ -525,13 +602,19 @@ impl Engine {
                 self.cpu.left -= n as i32;
                 continue;
             }
+            if !self.verify && self.cpu.irq_level == 0 && self.waiting() {
+                continue;
+            }
             let f = self.find()?;
             if f == 0 {
                 self.cpu.left -= 8;
                 continue;
             }
             if let Some(p) = &mut self.profile {
-                *p.entry(self.cpu.s.pc).or_insert(0) += 1;
+                // Temps (ns) passé depuis l'entrée précédente, compté à son adresse.
+                let now = std::time::Instant::now();
+                *p.entry(self.prof_last.0).or_insert(0) += (now - self.prof_last.1).as_nanos() as u64;
+                self.prof_last = (self.cpu.s.pc, now);
             }
             if self.verify && !self.cpu.special {
                 self.run_verified(f);
