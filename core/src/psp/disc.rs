@@ -1,13 +1,13 @@
-//! Images de disque lues depuis le fichier : ISO, et CSO (blocs compressés « deflate »). Système de
+//! Images de disque lues depuis le fichier : ISO, CHD, et CSO (blocs compressés « deflate »). Système de
 //! fichiers ISO 9660.
-use std::fs::File;
+use crate::chd::DiscFile;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 pub const SECTOR: usize = 2048;
 
 pub struct Disc {
-    file: File,
+    file: DiscFile,
     /// CSO : positions des blocs, taille d'un bloc, décalage des positions.
     cso: Option<(Vec<u32>, usize, u32)>,
     pub size: u64,
@@ -30,10 +30,10 @@ fn u32_at(d: &[u8], i: usize) -> u32 {
 
 impl Disc {
     pub fn open(path: &Path) -> Result<Disc, String> {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let mut file = DiscFile::open(path)?;
         let mut h = [0u8; 24];
         file.read_exact(&mut h).map_err(|e| e.to_string())?;
-        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        let len = file.size();
         if &h[..4] != b"CISO" {
             return Ok(Disc { file, cso: None, size: len, block: Vec::new(), block_n: usize::MAX });
         }

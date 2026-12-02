@@ -42,7 +42,6 @@ impl Psp {
                 (d.get(at(6)..at(7)).unwrap_or(&[]).to_vec(), "ms0:/PSP/GAME/HOMEBREW/EBOOT.PBP".into())
             }
             b"~PSP" => return Err("programme chiffré : non géré".into()),
-            b"MCom" => return Err("image CHD : non gérée".into()),
             _ => {
                 let mut disc = Disc::open(path)?;
                 if let Some(s) = disc.read_file("PSP_GAME/PARAM.SFO") {
@@ -125,7 +124,9 @@ impl Psp {
             self.mem.write(va, &data[off..off + n]);
         }
         if prx {
-            for i in 0..shnum {
+            // Les mêmes relogements peuvent figurer en segment et en sections : une seule fois.
+            let in_segment = (0..phnum).any(|i| ph(i, 0) & !1 == 0x7000_00A0 && ph(i, 4) > 0);
+            for i in 0..if in_segment { 0 } else { shnum } {
                 let sh = |f: usize| e.u32(shoff + i * shsize + 4 * f);
                 if sh(1) == SHT_PRXRELOC {
                     self.reloc_a(&data[(sh(4) as usize).min(data.len())..((sh(4) + sh(5)) as usize).min(data.len())], &segs);

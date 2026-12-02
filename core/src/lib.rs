@@ -7,6 +7,7 @@
 pub mod arcade;
 pub mod arm;
 pub mod arm7;
+pub(crate) mod chd;
 pub mod dc;
 pub mod filter;
 pub mod xbrz;

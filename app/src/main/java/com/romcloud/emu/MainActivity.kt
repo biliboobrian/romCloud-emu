@@ -24,17 +24,21 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.SportsEsports
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -185,8 +189,9 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
     pending?.let { p ->
         SystemChoice(
             title = "Système de « ${p.title} »",
-            text = if (p.candidates.isEmpty()) "Extension « .${p.extension} » non reconnue : choisissez le système." else "Plusieurs systèmes lisent « .${p.extension} » : choisissez-le.",
-            systems = p.candidates.ifEmpty { Systems.all },
+            text = if (p.candidates.isEmpty()) "Extension « .${p.extension} » non reconnue : choisissez le moteur de recompilation." else "Plusieurs systèmes lisent « .${p.extension} » : choisissez le moteur de recompilation.",
+            initial = p.candidates.firstOrNull(),
+            confirm = "Ajouter",
             onChoose = { addGame(p, it) },
             onDismiss = { pending = null },
         )
@@ -204,7 +209,7 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
                     TextButton(onClick = {
                         menuFor = null
                         changeSystemFor = game
-                    }) { Text("Changer de système (${game.system?.name ?: "?"})") }
+                    }) { Text("Moteur de recompilation (${game.system?.name ?: "?"})") }
                     TextButton(onClick = {
                         menuFor = null
                         library.delete(game)
@@ -218,8 +223,9 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
     changeSystemFor?.let { game ->
         SystemChoice(
             title = "Système de « ${game.title} »",
-            text = "Le code traduit pour l'ancien système sera refait.",
-            systems = Systems.all,
+            text = "Moteur de recompilation du jeu. Le code traduit pour l'ancien système sera refait.",
+            initial = game.system,
+            confirm = "Changer",
             onChoose = { system ->
                 changeSystemFor = null
                 scope.launch {
@@ -247,21 +253,42 @@ private fun LibraryScreen(library: GameLibrary, play: (Game) -> Unit) {
     }
 }
 
+/** Moteur de recompilation du jeu : liste déroulante de tous les systèmes, [initial] choisi d'avance. */
 @Composable
-private fun SystemChoice(title: String, text: String, systems: List<EmuSystem>, onChoose: (EmuSystem) -> Unit, onDismiss: () -> Unit) {
+private fun SystemChoice(title: String, text: String, initial: EmuSystem?, confirm: String, onChoose: (EmuSystem) -> Unit, onDismiss: () -> Unit) {
+    var chosen by remember { mutableStateOf(initial ?: Systems.all.first()) }
+    var open by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
             Column {
                 Text(text)
-                Spacer(Modifier.size(8.dp))
-                systems.forEach { s ->
-                    TextButton(onClick = { onChoose(s) }) { Text("${s.name} (.${s.extensions.joinToString(", .")})") }
+                Spacer(Modifier.size(12.dp))
+                Box {
+                    OutlinedButton(onClick = { open = true }, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text(chosen.name, fontWeight = FontWeight.SemiBold)
+                            Text(".${chosen.extensions.joinToString(", .")}", fontSize = 12.sp, color = Color.Gray)
+                        }
+                        Icon(Icons.Default.ArrowDropDown, null)
+                    }
+                    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                        Systems.all.forEach { s ->
+                            DropdownMenuItem(
+                                text = { Text(if (s == initial) "${s.name} (reconnu)" else s.name) },
+                                onClick = {
+                                    chosen = s
+                                    open = false
+                                },
+                            )
+                        }
+                    }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("Annuler") } },
+        confirmButton = { TextButton(onClick = { onChoose(chosen) }) { Text(confirm) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Annuler") } },
     )
 }
 

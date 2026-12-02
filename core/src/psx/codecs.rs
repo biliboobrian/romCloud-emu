@@ -140,6 +140,93 @@ impl ChdHuffman {
     }
 }
 
+/// Codes canoniques des CHD : table (symbole, longueur) des codes d'au plus `bits` bits.
+fn canonical(len: &[u8], bits: u32) -> Option<Vec<(u8, u8)>> {
+    let mut first = [0u32; 18];
+    for &n in len {
+        if n as u32 > bits {
+            return None;
+        }
+        first[n as usize] += (n > 0) as u32;
+    }
+    let mut start = 0;
+    for n in (1..=bits as usize).rev() {
+        let next = (start + first[n]) >> 1;
+        first[n] = start;
+        start = next;
+    }
+    let mut table = vec![(0u8, 0u8); 1 << bits];
+    for (s, &n) in len.iter().enumerate().filter(|(_, &n)| n > 0) {
+        let at = (first[n as usize] as usize) << (bits - n as u32);
+        first[n as usize] += 1;
+        table.get_mut(at..at + (1 << (bits - n as u32)))?.fill((s as u8, n));
+    }
+    Some(table)
+}
+
+fn symbol(b: &mut BitsMsb, t: &[(u8, u8)], bits: u32) -> Option<u8> {
+    let (s, n) = t[b.peek(bits) as usize];
+    b.skip(n as u32);
+    (n > 0).then_some(s)
+}
+
+/// Codec « huff » : octets en codes de Huffman, longueurs elles-mêmes codées.
+pub fn huff(src: &[u8], out: &mut [u8]) -> Option<()> {
+    let mut b = BitsMsb::new(src);
+    let mut small = [0u8; 24];
+    small[0] = b.read(3) as u8;
+    for i in b.read(3) as usize + 1..24 {
+        let n = b.read(3);
+        if n == 7 {
+            break;
+        }
+        small[i] = n as u8;
+    }
+    let t = canonical(&small, 6)?;
+    let mut len = [0u8; 256];
+    let (mut i, mut last) = (0, 0);
+    while i < 256 {
+        match symbol(&mut b, &t, 6)? {
+            0 => {
+                let mut n = b.read(3) as usize + 2;
+                if n == 9 {
+                    n += b.read(8) as usize;
+                }
+                let end = (i + n).min(256);
+                len[i..end].fill(last);
+                i = end;
+            }
+            v => {
+                last = v - 1;
+                len[i] = last;
+                i += 1;
+            }
+        }
+    }
+    let t = canonical(&len, 16)?;
+    for o in out.iter_mut() {
+        *o = symbol(&mut b, &t, 16)?;
+    }
+    (!b.overrun()).then_some(())
+}
+
+/// Codec « flac » : un octet (boutisme), puis des trames FLAC 16 bits stéréo.
+pub fn flac(src: &[u8], out: &mut [u8]) -> Option<()> {
+    flac_be(src.get(1..)?, out)?;
+    match src[0] {
+        b'L' => out.chunks_exact_mut(2).for_each(|c| c.swap(0, 1)),
+        b'B' => {}
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Codec « zstd ».
+pub fn zstd(src: &[u8], out: &mut [u8]) -> Option<()> {
+    use std::io::Read;
+    ruzstd::decoding::StreamingDecoder::new(src).ok()?.read_exact(out).ok()
+}
+
 // --- inflate ---
 
 struct Huff {

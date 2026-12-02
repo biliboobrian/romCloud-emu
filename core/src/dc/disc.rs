@@ -160,9 +160,6 @@ impl Disc {
 
     fn open_chd(path: &Path) -> Result<Disc, String> {
         let (chd, metas) = Chd::open(path)?;
-        if let Some(c) = chd.codecs.iter().find(|c| **c != 0 && !matches!(&c.to_be_bytes(), b"cdlz" | b"cdzl" | b"cdfl")) {
-            return Err(format!("codec CHD non géré : {}", String::from_utf8_lossy(&c.to_be_bytes())));
-        }
         let mut tracks = Vec::new();
         let (mut fad, mut place) = (150i32, 0u64);
         for m in &metas {

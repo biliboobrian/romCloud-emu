@@ -44,10 +44,8 @@ fn status(p: &mut Psp, kind: u32) {
     let s = d.status;
     match s {
         1 => d.status = 2,
-        4 => {
-            d.status = 0;
-            d.kind = 0;
-        }
+        // Le type reste : les lectures suivantes rendent 0 (mesuré sur console).
+        4 => d.status = 0,
         _ => {}
     }
     p.ret(s);
@@ -79,8 +77,10 @@ fn update(p: &mut Psp, kind: u32) {
                 p.k.util.dlg.status = 3;
             }
         }
+        // Clavier ouvert quelques images, comme sur la console (un jeu peut mal prendre une fin immédiate).
+        K_OSK if n <= 20 => {}
         K_OSK => {
-            // Texte proposé gardé tel quel.
+            // Texte proposé gardé tel quel ; aucun : un nom par défaut (tous les jeux en demandent un).
             let n = p.mem.r32(a + 0x30);
             let d = p.mem.r32(a + 0x34);
             for i in 0..n {
@@ -91,8 +91,15 @@ fn update(p: &mut Psp, kind: u32) {
                     p.mem.w16(out + 2 * k, p.mem.r16(inp + 2 * k));
                     k += 1;
                 }
+                if k == 0 {
+                    for c in "PLAYER".encode_utf16().take(max.saturating_sub(1) as usize) {
+                        p.mem.w16(out + 2 * k, c);
+                        k += 1;
+                    }
+                }
                 p.mem.w16(out + 2 * k, 0);
-                p.mem.w32(f + 44, 1);
+                // Texte validé (1 : annulé).
+                p.mem.w32(f + 44, 2);
             }
             p.mem.w32(a + 0x1C, 0);
             p.k.util.dlg.status = 3;

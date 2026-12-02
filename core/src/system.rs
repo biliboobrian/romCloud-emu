@@ -81,7 +81,8 @@ pub fn detect(path: &Path) -> Option<&'static str> {
     if crate::gc::disc::is_gamecube(path) {
         return Some("gc");
     }
-    let mut f = std::fs::File::open(path).ok()?;
+    let mut f = crate::chd::DiscFile::open(path).ok()?;
+    let size = f.size();
     let mut at = |o: u64, n: usize| -> Option<Vec<u8>> {
         let mut b = vec![0; n];
         f.seek(SeekFrom::Start(o)).ok()?;
@@ -118,7 +119,8 @@ pub fn detect(path: &Path) -> Option<&'static str> {
                 if b[8..].starts_with(b"PSP GAME") {
                     return Some("psp");
                 }
-                if b[8..].starts_with(b"PLAYSTATION") {
+                // PlayStation 2 : même nom de volume, mais un DVD (ou un CD plus gros qu'un CD de PlayStation).
+                if b[8..].starts_with(b"PLAYSTATION") && size < 900 << 20 {
                     return Some("psx");
                 }
             }

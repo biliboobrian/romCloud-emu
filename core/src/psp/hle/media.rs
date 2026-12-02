@@ -157,7 +157,8 @@ fn a_set(p: &mut Psp, half: bool) {
 /// Trames restantes dans le tampon ; -1 : tout est chargé ; -2, -3 : boucle.
 fn remain(t: &Atrac) -> i32 {
     if t.loaded >= t.file_size {
-        return if t.loop_end != u32::MAX && t.loops != 0 { -2 } else { -1 };
+        // Fichier entier dans le tampon : -1, boucle ou non.
+        return if t.buf_size < t.file_size && t.loop_end != u32::MAX && t.loops != 0 { -2 } else { -1 };
     }
     let off = t.offset(t.pos);
     if t.loaded <= off {

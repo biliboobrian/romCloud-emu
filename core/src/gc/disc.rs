@@ -1,6 +1,6 @@
-//! Image de disque GameCube lue au fur et à mesure : ISO / GCM, CISO, WIA et RVZ (zstd, sans compression, PURGE).
+//! Image de disque GameCube lue au fur et à mesure : ISO / GCM, CHD, CISO, WIA et RVZ (zstd, sans compression, PURGE).
 use std::collections::HashMap;
-use std::fs::File;
+use crate::chd::DiscFile as File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -163,8 +163,8 @@ fn rvz_unpack(data: &[u8], size: usize, mut offset: u64) -> Vec<u8> {
 
 impl Disc {
     pub fn open(path: &Path) -> Result<Disc, String> {
-        let mut f = File::open(path).map_err(|e| format!("{} : {e}", path.display()))?;
-        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        let mut f = File::open(path)?;
+        let len = f.size();
         let h = at(&mut f, 0, 0x48).ok_or("image de disque trop courte")?;
         let (kind, size) = match &h[..4] {
             b"CISO" => {
@@ -417,7 +417,7 @@ mod tests {
         };
         for (k, data) in [ciso, wia(0), wia(1)].into_iter().enumerate() {
             let p = dir.join(format!("gc_essai_{}_{k}.bin", std::process::id()));
-            File::create(&p).unwrap().write_all(&data).unwrap();
+            std::fs::File::create(&p).unwrap().write_all(&data).unwrap();
             assert!(is_gamecube(&p));
             let mut d = Disc::open(&p).unwrap();
             for (o, n) in [(0usize, 0x30usize), (0x70, 0x40), (0x1F_FFF0, 0x40), (0x3F_FF00, 0x2_0100), (0x83_2101, 77777)] {

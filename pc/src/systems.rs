@@ -386,7 +386,7 @@ pub const ALL: &[System] = &[
         id: "psp",
         name: "PSP",
         short: "PSP",
-        extensions: &["iso", "cso", "pbp", "elf", "prx"],
+        extensions: &["iso", "cso", "chd", "pbp", "elf", "prx"],
         // Bits de la console (core/src/psp).
         buttons: &[
             b("SELECT", "Select", 0x1),
@@ -420,7 +420,7 @@ pub const ALL: &[System] = &[
         id: "xbox",
         name: "Xbox",
         short: "Xbox",
-        extensions: &["iso", "xiso", "xbe"],
+        extensions: &["iso", "xiso", "chd", "xbe"],
         // Bits de core/src/xbox ; 16-23 : sticks poussés à fond.
         buttons: &[
             b("DUP", "Croix haut", 1 << 0),
@@ -558,7 +558,7 @@ pub const ALL: &[System] = &[
         id: "gc",
         name: "GameCube",
         short: "GC",
-        extensions: &["iso", "gcm", "rvz", "wia", "ciso", "dol", "elf"],
+        extensions: &["iso", "gcm", "rvz", "wia", "ciso", "chd", "dol", "elf"],
         // Bits de core/src/gc/si.rs ; bits 16-31 : stick gauche (octets signés, sans bit commun entre deux sens).
         buttons: &[
             b("A", "A", 1),

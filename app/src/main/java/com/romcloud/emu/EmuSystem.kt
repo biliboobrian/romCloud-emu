@@ -480,7 +480,7 @@ object Systems {
         id = "psp",
         name = "PSP",
         shortName = "PSP",
-        extensions = listOf("iso", "cso", "pbp", "elf", "prx"),
+        extensions = listOf("iso", "cso", "chd", "pbp", "elf", "prx"),
         buttons = listOf(
             PadButton("SELECT", "SELECT", 0x1),
             PadButton("START", "START", 0x8),
@@ -507,7 +507,7 @@ object Systems {
         id = "xbox",
         name = "Xbox",
         shortName = "XBOX",
-        extensions = listOf("iso", "xiso", "xbe"),
+        extensions = listOf("iso", "xiso", "chd", "xbe"),
         buttons = listOf(
             PadButton("DUP", "D↑", 1 shl 0),
             PadButton("DDOWN", "D↓", 1 shl 1),
@@ -685,7 +685,7 @@ object Systems {
         id = "gc",
         name = "GameCube",
         shortName = "GC",
-        extensions = listOf("iso", "gcm", "rvz", "wia", "ciso", "dol", "elf"),
+        extensions = listOf("iso", "gcm", "rvz", "wia", "ciso", "chd", "dol", "elf"),
         buttons = listOf(
             PadButton("A", "A", 1),
             PadButton("B", "B", 2),

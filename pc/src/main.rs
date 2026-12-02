@@ -7,6 +7,7 @@
 
 mod archive;
 mod audio;
+mod choice;
 mod input;
 mod settings;
 mod systems;
@@ -47,7 +48,7 @@ const ID_PAUSE: usize = 200;
 const ID_RESET: usize = 201;
 const ID_INFO: usize = 202;
 const ID_DISC: usize = 240; // 240..250
-const ID_SYSTEM: usize = 210; // 210..240 : rouvrir le jeu comme ce système
+const ID_SYSTEM: usize = 210; // rouvrir le jeu avec un autre moteur
 const ID_FILTER: usize = 300; // 300..314
 const ID_SCALE: usize = 340; // 340..345
 const ID_RELIEF: usize = 350;
@@ -382,12 +383,8 @@ impl App {
         add(game, ID_RESET, "&Redémarrer\tF5", gray(has_game));
         add(game, ID_INFO, "&Informations sur la traduction\tF2", gray(has_game));
         sep(game);
-        let sys = CreatePopupMenu();
-        for (i, s) in systems::ALL.iter().enumerate() {
-            let current = self.game.as_ref().is_some_and(|g| g.sys.id == s.id);
-            add(sys, ID_SYSTEM + i, s.name, check(current) | gray(self.last_path.is_some()));
-        }
-        sub(game, sys, "Ouvrir comme &système");
+        let name = self.game.as_ref().map_or(String::new(), |g| format!(" ({})", g.sys.name));
+        add(game, ID_SYSTEM, &format!("&Moteur de recompilation{name}…"), gray(self.last_path.is_some()));
         let discs = self.game.as_ref().map_or(1, |g| g.machine.disc_count());
         if discs > 1 {
             let m = CreatePopupMenu();
@@ -484,7 +481,15 @@ impl App {
     fn open(&mut self, path: &str, forced: Option<&'static System>) {
         self.close_game();
         self.last_path = Some(path.to_string());
-        if let Err(e) = self.try_open(path, forced) {
+        let mut r = self.try_open(path, forced);
+        // Extension inconnue : le moteur est choisi dans la liste.
+        if matches!(&r, Err(e) if e.starts_with("extension inconnue")) {
+            r = match choice::choose_system(self.hwnd, "Moteur de recompilation", "Extension non reconnue : choisissez le système qui ouvre ce jeu.", None) {
+                Some(i) => self.try_open(path, Some(&systems::ALL[i])),
+                None => Ok(()),
+            };
+        }
+        if let Err(e) = r {
             self.set_center("Fichier ▸ Ouvrir un jeu (Ctrl+O), ou glissez un jeu dans la fenêtre");
             message(self.hwnd, &format!("{path}\n\n{e}"), true);
         }
@@ -508,7 +513,7 @@ impl App {
         };
         let sys = forced
             .or_else(|| systems::for_extension(&archive::extension(&name)))
-            .ok_or("extension inconnue : choisissez le système dans Jeu ▸ Ouvrir comme système.")?;
+            .ok_or("extension inconnue : choisissez le système dans Jeu ▸ Moteur de recompilation.")?;
         let stem = archive::stem(&name);
         let safe: String = stem.chars().map(|c| if c.is_alphanumeric() || " -_.()[]".contains(c) { c } else { '_' }).take(60).collect();
         let dir = settings::root().join("jeux").join(format!("{}-{}-{:016x}", safe.trim(), sys.id, archive::hash(&rom)));
@@ -1071,9 +1076,13 @@ impl App {
                     self.deadline = Instant::now();
                 }
             }
-            _ if (ID_SYSTEM..ID_SYSTEM + systems::ALL.len()).contains(&id) => {
+            ID_SYSTEM => {
                 if let Some(p) = self.last_path.clone() {
-                    self.open(&p, Some(&systems::ALL[id - ID_SYSTEM]));
+                    let cur = self.game.as_ref().map(|g| g.sys.id).or_else(|| romcloud_emu::system::detect(p.as_ref()));
+                    let initial = cur.and_then(|id| systems::ALL.iter().position(|s| s.id == id));
+                    if let Some(i) = choice::choose_system(self.hwnd, "Moteur de recompilation", "Système dont le moteur ouvre ce jeu (le jeu est rouvert) :", initial) {
+                        self.open(&p, Some(&systems::ALL[i]));
+                    }
                 }
             }
             _ if (ID_SMOOTH2D..ID_SMOOTH2D + 3).contains(&id) => {

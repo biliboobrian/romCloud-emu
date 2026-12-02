@@ -1,4 +1,4 @@
-//! Disques : CHD version 5 (codecs CD : cdlz, cdzl, cdfl), BIN/CUE et listes M3U. Les secteurs sont lus à
+//! Disques : CHD version 5 (codecs CD : cdlz, cdzl, cdfl, cdzs), BIN/CUE et listes M3U. Les secteurs sont lus à
 //! la demande dans le fichier ; quelques blocs décompressés sont gardés.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -50,6 +50,10 @@ pub struct Disc {
 
 pub(crate) struct Chd {
     file: File,
+    /// Taille des données, et leur empreinte SHA-1 (essais).
+    pub(crate) logical: u64,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) sha1: [u8; 20],
     pub(crate) hunk_bytes: usize,
     pub(crate) codecs: [u32; 4],
     map: Vec<(u8, u32, u64)>,
@@ -65,7 +69,18 @@ fn be64(d: &[u8], i: usize) -> u64 {
 }
 
 impl Chd {
+    /// Image de CD (trames de 2448 octets).
     pub(crate) fn open(path: &Path) -> Result<(Chd, Vec<String>), String> {
+        let (c, m) = Self::open_any(path)?;
+        if c.hunk_bytes % CHD_FRAME != 0 || c.logical > 1 << 32 {
+            return Err("image CHD qui n'est pas un CD".into());
+        }
+        crate::chd::check_codecs(&c)?;
+        Ok((c, m))
+    }
+
+    /// Image quelconque (CD ou DVD).
+    pub(crate) fn open_any(path: &Path) -> Result<(Chd, Vec<String>), String> {
         let err = |e: std::io::Error| format!("{} : {e}", path.display());
         let mut file = File::open(path).map_err(err)?;
         let mut h = [0u8; 124];
@@ -78,8 +93,8 @@ impl Chd {
         let meta_at = be64(&h, 48);
         let hunk_bytes = be32(&h, 56) as usize;
         let codecs: [u32; 4] = std::array::from_fn(|i| be32(&h, 16 + 4 * i));
-        if hunk_bytes == 0 || hunk_bytes % CHD_FRAME != 0 || hunk_bytes > 1 << 22 || logical > 1 << 32 {
-            return Err("image CHD qui n'est pas un CD".into());
+        if hunk_bytes == 0 || hunk_bytes > 1 << 22 || logical > 1 << 34 || logical / hunk_bytes as u64 > 1 << 24 {
+            return Err("image CHD de taille non gérée".into());
         }
         if h[104..124].iter().any(|&b| b != 0) {
             return Err("image CHD différentielle (parent) non gérée".into());
@@ -92,7 +107,9 @@ impl Chd {
             let mut m = vec![0u8; count * 4];
             file.read_exact(&mut m).map_err(err)?;
             for i in 0..count {
-                map.push((4, hunk_bytes as u32, be32(&m, i * 4) as u64 * hunk_bytes as u64));
+                // Place nulle : bloc vide, absent du fichier.
+                let at = be32(&m, i * 4) as u64 * hunk_bytes as u64;
+                map.push((4, if at == 0 { 0 } else { hunk_bytes as u32 }, at));
             }
         } else {
             let mut mh = [0u8; 16];
@@ -168,7 +185,8 @@ impl Chd {
             }
             at = be64(&mh, 8);
         }
-        Ok((Chd { file, hunk_bytes, codecs, map, cache: Vec::new() }, metas))
+        let sha1 = h[64..84].try_into().unwrap();
+        Ok((Chd { file, logical, sha1, hunk_bytes, codecs, map, cache: Vec::new() }, metas))
     }
 
     pub(crate) fn hunk(&mut self, n: usize) -> Option<&[u8]> {
@@ -185,6 +203,25 @@ impl Chd {
         self.cache.last().map(|c| &c.1[..])
     }
 
+    /// Bloc `n`, ou None s'il est illisible (`hunk` le rend vide).
+    pub(crate) fn hunk_checked(&mut self, n: usize) -> Option<&[u8]> {
+        if let Some(i) = self.cache.iter().position(|c| c.0 == n) {
+            return Some(&self.cache[i].1);
+        }
+        let mut d = if self.cache.len() >= 24 { self.cache.remove(0).1 } else { vec![0; self.hunk_bytes] };
+        self.decode(n, &mut d)?;
+        self.cache.push((n, d));
+        self.cache.last().map(|c| &c.1[..])
+    }
+
+    /// Blocs par codec (0 à 3), sans compression (4), copies (5) (essais).
+    #[cfg(test)]
+    pub(crate) fn kinds(&self) -> [usize; 6] {
+        let mut n = [0; 6];
+        self.map.iter().for_each(|m| n[m.0 as usize] += 1);
+        n
+    }
+
     fn decode(&mut self, n: usize, out: &mut [u8]) -> Option<()> {
         let mut e = *self.map.get(n)?;
         for _ in 0..8 {
@@ -194,6 +231,10 @@ impl Chd {
             e = *self.map.get(e.2 as usize)?;
         }
         let (kind, len, at) = e;
+        if kind == 4 && len == 0 {
+            out.fill(0);
+            return Some(());
+        }
         let mut src = vec![0u8; (len as usize).min(self.hunk_bytes * 2)];
         self.file.seek(SeekFrom::Start(at)).ok()?;
         self.file.read_exact(&mut src).ok()?;
@@ -201,15 +242,23 @@ impl Chd {
             out.copy_from_slice(&src);
             return Some(());
         }
-        let frames = out.len() / CHD_FRAME;
         let codec = *self.codecs.get(kind as usize)?;
+        match &codec.to_be_bytes() {
+            b"lzma" => return codecs::lzma(&src, out),
+            b"zlib" => return codecs::inflate(&src, out),
+            b"huff" => return codecs::huff(&src, out),
+            b"flac" => return codecs::flac(&src, out),
+            b"zstd" => return codecs::zstd(&src, out),
+            _ => {}
+        }
+        let frames = out.len() / CHD_FRAME;
         let mut data = vec![0u8; frames * SECTOR];
         let mut ecc = &[][..];
         match &codec.to_be_bytes() {
             b"cdfl" => {
                 codecs::flac_be(&src, &mut data)?;
             }
-            c @ (b"cdlz" | b"cdzl") => {
+            c @ (b"cdlz" | b"cdzl" | b"cdzs") => {
                 let eb = frames.div_ceil(8);
                 let lb = if out.len() < 65536 { 2 } else { 3 };
                 if src.len() < eb + lb {
@@ -217,10 +266,10 @@ impl Chd {
                 }
                 let n = src[eb..eb + lb].iter().fold(0usize, |a, &b| a << 8 | b as usize);
                 let body = src.get(eb + lb..eb + lb + n)?;
-                if &c[..] == b"cdlz" {
-                    codecs::lzma(body, &mut data)?;
-                } else {
-                    codecs::inflate(body, &mut data)?;
+                match &c[..] {
+                    b"cdlz" => codecs::lzma(body, &mut data)?,
+                    b"cdzl" => codecs::inflate(body, &mut data)?,
+                    _ => codecs::zstd(body, &mut data)?,
                 }
                 ecc = &src[..eb];
             }
@@ -280,9 +329,6 @@ impl Disc {
 
     fn open_chd(path: &Path) -> Result<(Source, Vec<Track>, i32), String> {
         let (chd, metas) = Chd::open(path)?;
-        if let Some(c) = chd.codecs.iter().find(|c| **c != 0 && !matches!(&c.to_be_bytes(), b"cdlz" | b"cdzl" | b"cdfl")) {
-            return Err(format!("codec CHD non géré : {}", String::from_utf8_lossy(&c.to_be_bytes())));
-        }
         let mut tracks = Vec::new();
         let (mut lba, mut place) = (0i32, 0u64);
         for m in &metas {

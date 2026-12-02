@@ -5,6 +5,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::chd::DiscFile;
+
 pub const SECTOR: u64 = 2048;
 
 #[derive(Clone, Debug)]
@@ -18,7 +20,7 @@ pub struct Entry {
 
 /// Image de disque Xbox (XDVDFS), dossiers lus à la demande.
 pub struct Xiso {
-    file: Mutex<File>,
+    file: Mutex<DiscFile>,
     base: u64,
     root: (u32, u32),
 }
@@ -26,7 +28,7 @@ pub struct Xiso {
 impl Xiso {
     /// Cherche le volume dans l'image (seul, ou dans une image complète du disque).
     pub fn open(path: &Path) -> Result<Xiso, String> {
-        let mut f = File::open(path).map_err(|e| format!("{} : {e}", path.display()))?;
+        let mut f = DiscFile::open(path)?;
         for base in [0u64, 0x1830_0000, 0xFD9_0000, 0x208_0000, 0x30600 * SECTOR] {
             let mut h = [0u8; 32];
             if f.seek(SeekFrom::Start(base + 32 * SECTOR)).is_ok() && f.read_exact(&mut h).is_ok() && &h[..20] == b"MICROSOFT*XBOX*MEDIA" {
