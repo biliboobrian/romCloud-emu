@@ -327,7 +327,7 @@ pub struct Cpu {
     tlb: Vec<Tlb>,
     /// Temps (cycles) à la fin de la tranche.
     pub end: u64,
-    tb_off: u64,
+    pub(crate) tb_off: u64,
     dec_base: u64,
     dec_set: u64,
     /// Décrémenteur passé sous zéro et pas encore servi.

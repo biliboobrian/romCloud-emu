@@ -55,6 +55,9 @@ const O_FPRF_VAL: i32 = S + offset_of!(Regs, fprf_val) as i32;
 const O_FCC: i32 = S + offset_of!(Regs, fcc) as i32;
 const O_MSR: i32 = S + offset_of!(Regs, msr) as i32;
 const O_LEFT: i32 = offset_of!(Cpu, left) as i32;
+const O_END: i32 = offset_of!(Cpu, end) as i32;
+const O_TB_OFF: i32 = offset_of!(Cpu, tb_off) as i32;
+const O_TB_DIV: i32 = offset_of!(Cpu, cfg) as i32 + offset_of!(super::Config, tb_div) as i32;
 const O_EVENT: i32 = offset_of!(Cpu, event) as i32;
 const O_DTAB: i32 = offset_of!(Cpu, dtab) as i32;
 const O_CTAB: i32 = offset_of!(Cpu, ctab) as i32;
@@ -1729,6 +1732,20 @@ impl Em<'_> {
                 });
             }
             146 => self.mtmsr(o),
+            // Horloge (mftb) : (fin de tranche − reste) / diviseur + décalage, comme `Cpu::tb`.
+            371 if matches!(o.spr(), 268 | 269) && !self.mode.verify => {
+                let l = self.b.use_var(self.left);
+                let l = self.b.ins().sextend(I64, l);
+                let end = self.ld(I64, O_END);
+                let now = self.b.ins().isub(end, l);
+                let div = self.ld(I64, O_TB_DIV);
+                let t = self.b.ins().udiv(now, div);
+                let off = self.ld(I64, O_TB_OFF);
+                let t = self.b.ins().iadd(t, off);
+                let t = if o.spr() == 269 { self.b.ins().ushr_imm_u(t, 32) } else { t };
+                let v = self.b.ins().ireduce(I32, t);
+                self.set(d, v);
+            }
             339 if is_plain(o.spr()) => {
                 let s = o.spr();
                 self.supervisor_if(op, |e| {

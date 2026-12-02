@@ -26,6 +26,13 @@ pub struct Engine {
     pub checked: u64,
     pub report: Vec<String>,
     pub compiled: u64,
+    /// Attentes (`waiting`) : par adresse (adresse, passages, échecs), tours passés, tampons.
+    waits: [(u32, i32, u32); 64],
+    pub waits_skipped: u64,
+    wait_log: Vec<Log>,
+    wait_seen: HashMap<usize, u8>,
+    /// Profil (PPC_PROF) : temps (ns) et passages par adresse d'entrée.
+    pub prof: Option<HashMap<u32, (u64, u64)>>,
     pub translated: u64,
     pub loaded: u64,
     pub compile_time: f64,
@@ -143,6 +150,11 @@ impl Engine {
             checked: 0,
             report: Vec::new(),
             compiled: 0,
+            waits: [(0, 0, 0); 64],
+            waits_skipped: 0,
+            wait_log: Vec::new(),
+            wait_seen: HashMap::new(),
+            prof: std::env::var_os("PPC_PROF").map(|_| HashMap::new()),
             translated: 0,
             loaded: 0,
             compile_time: 0.0,
@@ -219,12 +231,92 @@ impl Engine {
                     self.cpu.step();
                     continue;
                 }
+                if self.cpu.cfg.yield_idle && !self.verify && self.waiting() {
+                    continue;
+                }
+                if self.prof.is_none() {
+                    self.dispatch()?;
+                    continue;
+                }
+                let (pc0, t0) = (self.cpu.s.pc, std::time::Instant::now());
                 self.dispatch()?;
+                if let Some(p) = &mut self.prof {
+                    let e = p.entry(pc0).or_default();
+                    e.0 += t0.elapsed().as_nanos() as u64;
+                    e.1 += 1;
+                }
             }
             if self.cpu.now() >= dl {
                 self.cpu.dec_pending = true;
             }
         }
+    }
+
+    /// Boucle d'attente qui appelle des fonctions (attente de l'image suivante par lecture répétée d'un compteur) : le
+    /// traducteur ne la voit pas. Quand la tranche reprend souvent à la même adresse, un tour est fait par l'interpréteur,
+    /// ses accès notés. S'il revient à cette adresse avec les mêmes registres, sans lire ni matériel ni horloge, et en
+    /// laissant la mémoire telle qu'elle était, rien ne changera avant le prochain événement : le reste de la tranche est
+    /// passé d'un coup. Vrai : le tour a été fait ici (attente ou non).
+    fn waiting(&mut self) -> bool {
+        let pc = self.cpu.s.pc;
+        let w = &mut self.waits[(pc >> 2) as usize & 63];
+        if w.0 != pc {
+            *w = (pc, 0, 0);
+        }
+        w.1 += 1;
+        if w.1 < 8 {
+            return false;
+        }
+        let c = &mut *self.cpu;
+        let before = c.s.clone();
+        let (sprs, gqr, sr) = (c.sprs.clone(), c.gqr, c.sr);
+        let pending = c.ext || c.ici || c.dec_pending;
+        c.log = Some(std::mem::take(&mut self.wait_log));
+        let mut back = false;
+        for _ in 0..160 {
+            c.step();
+            c.left -= c.cfg.cpi as i32;
+            if c.event & EV_EXC != 0 || (pending && c.s.msr & super::MSR_EE != 0) {
+                break;
+            }
+            if c.s.pc == pc {
+                back = true;
+                break;
+            }
+        }
+        let mut log = c.log.take().unwrap();
+        // Mémoire : chaque octet écrit a retrouvé sa valeur du début du tour.
+        let mut same = back && c.sprs == sprs && c.gqr == gqr && c.sr == sr && super::diff(&before, &c.s, true).is_none();
+        if same {
+            let seen = &mut self.wait_seen;
+            seen.clear();
+            for l in &log {
+                let Log::Ram(p, n, old) = *l else {
+                    same = false;
+                    break;
+                };
+                for i in 0..n as usize {
+                    seen.entry(p as usize + i).or_insert((old >> (8 * (n as usize - 1 - i))) as u8);
+                }
+            }
+            // SAFETY : adresses de la mémoire vive, notées par les écritures elles-mêmes.
+            same = same && seen.iter().all(|(&p, &v)| unsafe { *(p as *const u8) } == v);
+        }
+        log.clear();
+        self.wait_log = log;
+        c.mode_changed();
+        if same {
+            c.left = c.left.min(0);
+            self.waits_skipped += 1;
+            // Prochaine tranche à cette adresse : preuve refaite aussitôt.
+            self.waits[(pc >> 2) as usize & 63].1 = 8;
+        } else {
+            // Pas une attente : essais espacés.
+            let w = &mut self.waits[(pc >> 2) as usize & 63];
+            w.2 = (w.2 + 1).min(10);
+            w.1 = -(64i32 << w.2);
+        }
+        true
     }
 
     fn dispatch(&mut self) -> Result<(), String> {
@@ -379,6 +471,13 @@ impl Engine {
         if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
             self.unsaved = 0;
         }
+    }
+    /// Profil : les entrées les plus coûteuses (adresse, cycles, passages).
+    pub fn profile(&self) -> Vec<(u32, u64, u64)> {
+        let mut v: Vec<_> = self.prof.iter().flatten().map(|(&pc, &(c, n))| (pc, c, n)).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        v.truncate(25);
+        v
     }
     pub fn blocks(&self) -> usize {
         self.by_hash.len()

@@ -281,7 +281,7 @@ impl Machine for GameCube {
         let s = &h.gx.stats;
         let mut o = format!(
             "{} : {} régions traduites ({} instructions, {:.1} s), {} du cache, {} blocs lents, {} attentes passées ; GX : {} dessins, {} sommets, {} triangles, {} copies, {} programmes TEV, {} textures ; sommets {:.2} s, dessin {:.2} s, copies {:.2} s",
-            self.title, e.compiled, e.translated, e.compile_time, e.loaded, e.cpu.slow_ops, e.cpu.yields_skipped, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
+            self.title, e.compiled, e.translated, e.compile_time, e.loaded, e.cpu.slow_ops, e.cpu.yields_skipped + e.waits_skipped, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
         );
         if let Some(r) = &h.gx.gpu {
             o += &format!("\nGX sur le processeur graphique : {}", r.report());
@@ -305,6 +305,12 @@ DSP recompilé : {} instructions, pc {:04x}, {:?}", h.dsp.lle.executed, h.dsp.ll
         }
         if std::env::var("GC_VI").is_ok() {
             o += &format!(" VI {:04x?} xfb {:x?}", &h.vi.r[..0x40], h.gx.xfb);
+        }
+        let prof = e.profile();
+        let total: u64 = e.prof.iter().flatten().map(|(_, v)| v.0).sum();
+        for (pc, c, n) in prof {
+            o += &format!("
+profil {pc:08x} {:5.1} % {n} passages", c as f64 * 100.0 / total.max(1) as f64);
         }
         if let Some(m) = &e.cpu.slow_map {
             let mut v: Vec<_> = m.iter().collect();
