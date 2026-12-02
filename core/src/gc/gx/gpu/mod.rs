@@ -731,8 +731,9 @@ struct Worker {
 impl Worker {
     fn run(&mut self, p: &mut Packet) {
         let (mut v, mut x) = (0, 0);
+        // Temps du paquet entier (une mesure par dessin coûtait autant que de petits dessins).
+        let t = std::time::Instant::now();
         for c in p.cmds.drain(..) {
-            let t = std::time::Instant::now();
             match c {
                 Cmd::Xf(n) => {
                     for &(a, w) in &p.xf[x..x + n as usize] {
@@ -746,7 +747,6 @@ impl Worker {
                     super::vertex::transform(&self.xf, &p.verts[v..v + n as usize], ngen as usize, &mut self.out);
                     v += n as usize;
                     self.core.draw(prim, &self.out, &self.xf);
-                    self.setup += t.elapsed().as_secs_f64();
                 }
                 Cmd::Copy(id, c, next) => {
                     self.core.copy(id, &c, next.as_ref());
@@ -784,10 +784,11 @@ impl Worker {
                 Cmd::Wait(tx) => drop(tx.send(self.core.pipes.wait_all())),
                 Cmd::Stats(tx) => {
                     let t = &self.core.t;
-                    drop(tx.send(format!("{} ; {} passes, {} suites, {} envois, {} relectures ; fil de dessin : sommets {:.2} s, passes {:.2} s", self.core.pipes.stats(), t.passes, t.runs, t.submits, t.reads, self.setup, t.encode)));
+                    drop(tx.send(format!("{} ; {} passes, {} suites, {} envois, {} relectures ; fil de dessin : travail {:.2} s, dont passes {:.2} s", self.core.pipes.stats(), t.passes, t.runs, t.submits, t.reads, self.setup, t.encode)));
                 }
             }
         }
+        self.setup += t.elapsed().as_secs_f64();
     }
 }
 

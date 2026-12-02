@@ -404,16 +404,15 @@ impl Gx {
         }
         self.stats.draws += 1;
         self.stats.vertices += n as u64;
-        let t = std::time::Instant::now();
         if let Some(g) = &mut self.gpu {
             if !self.gstate {
                 g.set_state(&self.bp, &self.tev_color, &self.tev_konst, &mut self.textures, &self.tmem, ram);
                 self.gstate = true;
             }
             g.draw(prim, l, &self.cp, data, n, ram, (self.bp[0] & 15) as usize);
-            self.stats.t_parse += t.elapsed().as_secs_f64();
             return;
         }
+        let t = std::time::Instant::now();
         let mut verts = std::mem::take(&mut self.verts);
         verts.clear();
         vertex::process(l, &self.cp, &mut self.xf, data, n, ram, (self.bp[0] & 15) as usize, &mut verts);

@@ -742,6 +742,7 @@ impl Cpu {
                 if self.sr[i] != self.s.r[d] {
                     self.sr[i] = self.s.r[d];
                     self.tlb.fill(Tlb::default());
+                self.gather_va = u32::MAX;
                     if self.sprs[SPR_SDR1] != 0 {
                         self.code.clear();
                         self.event |= EV_MODE;
@@ -756,6 +757,7 @@ impl Cpu {
             306 => {
                 self.privileged()?;
                 self.tlb.fill(Tlb::default());
+                self.gather_va = u32::MAX;
             }
             339 => {
                 let s = o.spr();

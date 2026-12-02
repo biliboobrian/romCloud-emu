@@ -314,6 +314,8 @@ pub struct Cpu {
     pub gqr: [u32; 8],
     /// Page physique de la file d'écriture (WPAR) si elle est permise ; u32::MAX sinon.
     pub gather_ea: u32,
+    /// Adresse virtuelle vue pour la file (remise à zéro à tout changement de traduction).
+    pub gather_va: u32,
     pub gather_n: u32,
     pub gather_buf: [u8; 64],
     pub sprs: Vec<u32>,
@@ -390,6 +392,7 @@ impl Cpu {
             sprs_ptr: sprs.as_mut_ptr(),
             gqr: [0; 8],
             gather_ea: u32::MAX,
+            gather_va: u32::MAX,
             gather_n: 0,
             gather_buf: [0; 64],
             sprs,
@@ -617,6 +620,7 @@ impl Cpu {
         self.dtab = self.dtabs[(self.s.msr & MSR_DR != 0) as usize].as_ptr();
         let m = recomp::mode_index(self);
         self.ctab = self.code.table(m);
+        self.gather_va = u32::MAX;
         self.gather_ea = if self.cfg.paired && self.sprs[SPR_HID2] & HID2_WPE != 0 { self.sprs[SPR_WPAR] & !31 } else { u32::MAX };
     }
 
@@ -708,6 +712,11 @@ impl Cpu {
         let p = match self.fast(ea) {
             Some(p) => p,
             None => {
+                // File d'écriture (commandes de dessin) : adresse déjà traduite.
+                if ea & !31 == self.gather_va && self.replay.is_none() && self.log.is_none() {
+                    self.gather(n, v);
+                    return Ok(());
+                }
                 let pa = match self.translate(ea, false, true) {
                     Ok(p) => p,
                     Err(b) => {
@@ -716,6 +725,7 @@ impl Cpu {
                     }
                 };
                 if pa & !31 == self.gather_ea {
+                    self.gather_va = ea & !31;
                     self.gather(n, v);
                     return Ok(());
                 }
