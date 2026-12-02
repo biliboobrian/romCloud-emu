@@ -1,4 +1,4 @@
-//! Codecs : ATRAC3 / ATRAC3+ (durées exactes, son muet), films (sautés).
+//! Codecs : ATRAC3 / ATRAC3+ (décodés par atrac.rs), films (image sautée, son ATRAC3+ décodé).
 use super::*;
 
 #[derive(Clone, Default)]
@@ -25,6 +25,11 @@ pub struct Atrac {
     pub write: u32,
     pub out_ch: u32,
     pub set: bool,
+    /// ATRAC3 : stéréo jointe.
+    pub joint: bool,
+    /// Copie du fichier au fur et à mesure que le programme le fournit, et décodeur.
+    pub host: Vec<u8>,
+    pub player: Option<atrac::Player>,
 }
 
 /// Film en cours : paquets lus, unités d'image et de son (date, paquet).
@@ -36,6 +41,9 @@ pub struct Mpeg {
     audio: std::collections::VecDeque<(u64, u32)>,
     last_v: Option<u64>,
     last_a: Option<u64>,
+    /// Son du film : octets du flux élémentaire (trames ATRAC3+ précédées de 8 octets) et décodeur.
+    es: std::collections::VecDeque<u8>,
+    dec: Option<(usize, atrac3p::Dec)>,
 }
 
 pub struct Media {
@@ -80,6 +88,7 @@ impl Atrac {
                     t.rate = p.mem.r32(b + 4);
                     t.bitrate = p.mem.r32(b + 8) * 8 / 1000;
                     t.align = p.mem.r16(b + 12) as u32;
+                    t.joint = tag == 0x270 && n >= 32 && p.mem.r16(b + 24) != 0;
                 }
                 b"fact" => {
                     fact = p.mem.r32(b);
@@ -111,6 +120,32 @@ impl Atrac {
         }
         Some(t)
     }
+    /// Retard du décodeur : l'échantillon `s` du programme est le `s + first + delay()` du flux décodé.
+    fn delay(&self) -> u32 {
+        if self.plus {
+            368
+        } else {
+            69
+        }
+    }
+    /// Échantillons rendus par le prochain décodage : fin de trame, fin du son ou fin de boucle.
+    fn next(&self) -> u32 {
+        let f = self.frame();
+        let mut k = (f - (self.pos + self.first) % f).min(self.end.saturating_sub(self.pos));
+        if self.loop_end != u32::MAX && self.loops != 0 && self.pos <= self.loop_end {
+            k = k.min(self.loop_end + 1 - self.pos);
+        }
+        k
+    }
+    /// Range `n` octets du programme (adresse `a`) à la position `off` du fichier.
+    fn store(&mut self, p: &Psp, a: u32, off: u32, n: u32) {
+        let src = p.mem.slice(a, n);
+        let o = off as usize;
+        if o < self.host.len() {
+            let n = src.len().min(self.host.len() - o);
+            self.host[o..o + n].copy_from_slice(&src[..n]);
+        }
+    }
     /// Position dans le fichier de la trame qui contient l'échantillon `s`.
     fn offset(&self, s: u32) -> u32 {
         self.data_off + (s + self.first) / self.frame() * self.align
@@ -126,6 +161,12 @@ fn set_data(p: &mut Psp, id: u32, buf: u32, read: u32, size: u32) -> u32 {
     t.buf_size = size;
     t.loaded = read.min(t.file_size);
     t.write = read % size.max(1);
+    // Fichiers démesurés (en-tête faux) : pas de copie, son muet.
+    if t.file_size <= 256 << 20 {
+        t.host = vec![0; t.file_size as usize];
+        t.store(p, buf, 0, t.loaded);
+        t.player = atrac::Player::new(t.plus, t.channels, t.align, t.joint);
+    }
     p.k.media.atrac[id as usize] = Some(t);
     0
 }
@@ -178,15 +219,23 @@ fn a_decode(p: &mut Psp) {
         p.mem.w32(fin, 1);
         return p.ret(0x8063_0024);
     }
-    let f = t.frame();
     // Première trame partielle : alignée sur les trames du fichier.
-    let skip = (t.pos + t.first) % f;
-    let k = (f - skip).min(t.end - t.pos);
+    let k = t.next();
     if t.loaded < t.file_size && t.loaded < t.offset(t.pos) + t.align {
         p.mem.w32(n, 0);
         return p.ret(0x8063_0023);
     }
     let looping = t.loop_end != u32::MAX && t.loops != 0;
+    let mut pcm = vec![0i16; k as usize * 2];
+    let at = (t.pos + t.first + t.delay()) as u64;
+    if let Some(pl) = t.player.as_mut() {
+        let (host, off, align, loaded) = (&t.host, t.data_off as u64, t.align as u64, t.loaded as u64);
+        let frame = |i: u64| {
+            let a = off + i * align;
+            (a + align <= loaded.min(host.len() as u64)).then(|| &host[a as usize..(a + align) as usize])
+        };
+        pl.read(at, frame, &mut pcm);
+    }
     t.pos += k;
     let mut done = 0;
     if looping && t.pos > t.loop_end {
@@ -198,9 +247,10 @@ fn a_decode(p: &mut Psp) {
         done = 1;
     }
     let r = remain(t);
-    let ch = 2;
     if out != 0 {
-        p.mem.slice(out, k * 2 * ch).fill(0);
+        for (o, v) in p.mem.slice(out, k * 4).chunks_exact_mut(2).zip(&pcm) {
+            o.copy_from_slice(&v.to_le_bytes());
+        }
     }
     p.mem.w32(n, k);
     p.mem.w32(fin, done);
@@ -235,9 +285,15 @@ fn a_stream_info(p: &mut Psp) {
 }
 fn a_add(p: &mut Psp) {
     let (id, n) = (p.a(0), p.a(1));
-    let Some(t) = at(p, id) else { return p.ret(BAD_ID) };
+    let Some(mut t) = at(p, id).map(std::mem::take) else { return p.ret(BAD_ID) };
+    // Octets ajoutés à la suite dans le tampon circulaire.
+    let w = t.write % t.buf_size.max(1);
+    let first = n.min(t.buf_size - w.min(t.buf_size));
+    t.store(p, t.buf + w, t.loaded, first);
+    t.store(p, t.buf, t.loaded.saturating_add(first), n - first);
     t.loaded = (t.loaded + n).min(t.file_size);
     t.write = (t.write + n) % t.buf_size.max(1);
+    p.k.media.atrac[id as usize] = Some(t);
     p.ret(0);
 }
 fn a_get(p: &mut Psp, f: impl Fn(&Atrac) -> u32) {
@@ -259,9 +315,11 @@ fn a_reset(p: &mut Psp) {
         t.loaded = t.offset(t.pos);
         t.write = 0;
         let n = p.a(2);
-        let t = at(p, id).unwrap();
+        let mut t = std::mem::take(at(p, id).unwrap());
+        t.store(p, t.buf, t.loaded, n.min(t.buf_size));
         t.loaded = (t.loaded + n).min(t.file_size);
         t.write = n % t.buf_size.max(1);
+        p.k.media.atrac[id as usize] = Some(t);
     }
     p.ret(0);
 }
@@ -330,6 +388,13 @@ impl Mpeg {
                 continue;
             }
             let n = (d[o + 4] as usize) << 8 | d[o + 5] as usize;
+            // Flux privé 1, canaux 0 à 15 : son ATRAC3+ après 4 octets d'en-tête.
+            if id == 0xBD && o + 9 <= d.len() {
+                let (a, b) = (o + 9 + d[o + 8] as usize, (o + 6 + n).min(d.len()));
+                if a + 4 <= b && d[a] < 0x10 && self.es.len() < 1 << 22 {
+                    self.es.extend(&d[a + 4..b]);
+                }
+            }
             if (id & 0xF0 == 0xE0 || id == 0xBD) && o + 14 <= d.len() && d[o + 7] & 0x80 != 0 {
                 let b = &d[o + 9..o + 14];
                 let pts = ((b[0] as u64 >> 1 & 7) << 30) | (b[1] as u64) << 22 | (b[2] as u64 >> 1) << 15 | (b[3] as u64) << 7 | b[4] as u64 >> 1;
@@ -351,6 +416,42 @@ impl Mpeg {
     fn used(&self) -> u32 {
         let first = |q: &std::collections::VecDeque<(u64, u32)>| q.front().map(|x| x.1).unwrap_or(self.written);
         self.written - first(&self.video).min(first(&self.audio))
+    }
+}
+impl Mpeg {
+    /// Trame de son suivante du film : 2048 échantillons stéréo. Rien de complet ou trame illisible : silence.
+    fn audio_frame(&mut self, pcm: &mut [i16; 4096]) {
+        // Chaque trame : 0F D0, taille sur 10 bits (en mots de 8 octets), puis les données.
+        while self.es.len() >= 2 && (self.es[0] != 0x0F || self.es[1] != 0xD0) {
+            self.es.pop_front();
+        }
+        if self.es.len() < 8 {
+            return;
+        }
+        let size = ((self.es[2] as usize & 3) << 8 | self.es[3] as usize) * 8 + 0x10;
+        if self.es.len() < size {
+            return;
+        }
+        let f: Vec<u8> = self.es.drain(..size).skip(8).collect();
+        // Bit de départ puis type d'unité : 0 mono, 1 stéréo.
+        let ch = match f[0] >> 5 {
+            0 => 1,
+            1 => 2,
+            _ => return,
+        };
+        if self.dec.as_ref().is_none_or(|d| d.0 != ch) {
+            self.dec = Some((ch, atrac3p::Dec::new(ch)));
+        }
+        let dec = &mut self.dec.as_mut().unwrap().1;
+        let mut out: atrac::Planes = [[0.0; atrac::MAX_FRAME]; 2];
+        if !dec.decode(&f, &mut out) {
+            dec.reset();
+            return;
+        }
+        for i in 0..2048 {
+            pcm[2 * i] = atrac::to_i16(out[0][i]);
+            pcm[2 * i + 1] = atrac::to_i16(out[ch - 1][i]);
+        }
     }
 }
 fn ring_update(p: &mut Psp) {
@@ -443,7 +544,7 @@ pub const TABLE: &[(&str, F)] = &[
     ("0x7DB31251 sceAtracAddStreamData", a_add),
     ("0x9AE849A7 sceAtracGetRemainFrame", |p| a_get(p, |t| remain(t) as u32)),
     ("0xE23E3A35 sceAtracGetNextDecodePosition", |p| a_get(p, |t| t.pos + t.first)),
-    ("0x36FAABFB sceAtracGetNextSample", |p| a_get(p, |t| (t.frame() - (t.pos + t.first) % t.frame()).min(t.end.saturating_sub(t.pos)))),
+    ("0x36FAABFB sceAtracGetNextSample", |p| a_get(p, |t| t.next())),
     ("0xD6A5F2F7 sceAtracGetMaxSample", |p| a_get(p, |t| t.frame())),
     ("0x31668BAA sceAtracGetChannel", |p| a_get(p, |t| t.channels)),
     ("0xB3B5D042 sceAtracGetOutputChannel", |p| a_get(p, |t| t.out_ch)),
@@ -557,7 +658,11 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceMpegFlushAllStream", mpeg_flush),
     ("sceMpegAtracDecode", |p| {
         let o = p.a(2);
-        p.mem.slice(o, 8192).fill(0);
+        let mut pcm = [0i16; 4096];
+        p.k.media.m.audio_frame(&mut pcm);
+        for (b, v) in p.mem.slice(o, 8192).chunks_exact_mut(2).zip(&pcm) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
         p.ret(0);
         p.eat_us(500)
     }),
