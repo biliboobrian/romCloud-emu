@@ -36,12 +36,14 @@ pub struct Opts {
     pub mode: u8,
     /// Sans deuxième sortie de mélange (essai du repli).
     pub no_dual: bool,
+    /// Sans mélange calculé par le programme (copies de l'image) : tout au mélange du matériel.
+    pub no_exact: bool,
     /// Essais : faute volontaire.
     pub fault: u32,
 }
 
 impl Opts {
-    /// PSP_GPU_API (vulkan, dx12), PSP_GPU_OPTS (spec, uber, nodual).
+    /// PSP_GPU_API (vulkan, dx12), PSP_GPU_OPTS (spec, uber, nodual, noexact).
     pub fn from_env() -> Opts {
         let mut o = Opts::default();
         match std::env::var("PSP_GPU_API").as_deref() {
@@ -54,6 +56,7 @@ impl Opts {
                 "spec" => o.mode = 1,
                 "uber" => o.mode = 2,
                 "nodual" => o.no_dual = true,
+                "noexact" => o.no_exact = true,
                 _ => {}
             }
         }
@@ -109,6 +112,8 @@ pub(crate) struct Surf {
     pub version: u64,
     /// Dernière image où l'on y a dessiné.
     pub drawn: u64,
+    /// Petites écritures du programme (décalage dans la surface, octets) à reporter ici depuis la mémoire.
+    pub patches: Vec<(u32, u32)>,
     /// Groupes de liaison comme texture : au plus proche, bilinéaire, puis de même pour la copie.
     pub bg: [Option<(wgpu::BindGroup, u32)>; 4],
 }
@@ -167,9 +172,18 @@ impl Surf {
 
 /// Trace des synchronisations (PSP_GPU_DEBUG).
 pub(crate) fn dbg(f: impl FnOnce() -> String) {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var("PSP_GPU_DEBUG").is_ok_and(|v| !v.is_empty())) {
+    if dbg_on() {
         eprintln!("GPU {}", f());
+    }
+}
+/// Image en cours (pour la trace d'une seule image : PSP_GPU_DEBUG=numéro, 0 pour toutes).
+pub(crate) static DBG_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn dbg_on() -> bool {
+    static ON: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    match *ON.get_or_init(|| std::env::var("PSP_GPU_DEBUG").ok().and_then(|v| v.parse().ok())) {
+        None => false,
+        Some(0) => true,
+        Some(n) => DBG_FRAME.load(std::sync::atomic::Ordering::Relaxed) >= n,
     }
 }
 
@@ -201,6 +215,7 @@ pub struct Stats {
     pub clears: u64,
     pub textures: u64,
     pub hooks: u64,
+    pub patches: u64,
     pub time: f64,
     pub t_wait: f64,
 }
@@ -236,6 +251,10 @@ pub struct Gpu {
     pub(crate) pipes: Pipes,
     pub(crate) samplers: Vec<wgpu::Sampler>,
     pub(crate) white: (wgpu::BindGroup, u32),
+    /// Copies encore permises dans l'image pour le mélange exact.
+    pub(crate) exact_left: u32,
+    /// Commande de tracé revenue au mélange du matériel.
+    pub(crate) hw_blend_cmd: u64,
     pub(crate) dummy: wgpu::TextureView,
     pub(crate) dummy_u: wgpu::TextureView,
     dummy_z: wgpu::TextureView,
@@ -277,17 +296,14 @@ fn texture(d: &wgpu::Device, w: u32, h: u32, mips: u32, format: wgpu::TextureFor
     d.create_texture(&wgpu::TextureDescriptor { label: Some("ge"), size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 }, mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
 }
 
-unsafe fn hook(data: *mut u8, off: u32, n: u32, write: bool) {
+unsafe fn hook(data: *mut u8, off: u32, n: u32, kind: u8) {
     // SAFETY : `data` est le `Gpu` de la machine, appelé depuis son fil.
     let g = unsafe { &mut *(data as *mut Gpu) };
     g.stats.hooks += 1;
     g.why = "programme";
+    dbg(|| format!("accès {off:06x} + {n}, genre {kind}"));
     g.soft_flush();
-    if write {
-        g.need_write(VRAM_BASE + off, n);
-    } else {
-        g.need_mem(VRAM_BASE + off, n);
-    }
+    g.need(VRAM_BASE + off, n, kind);
 }
 
 fn util_pipe(d: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, fs: &str, color: Option<(wgpu::ColorWrites, Option<wgpu::BlendState>)>, depth: wgpu::DepthStencilState) -> wgpu::RenderPipeline {
@@ -399,7 +415,7 @@ impl Gpu {
                 wgpu::BindGroupLayoutEntry { binding: 3, visibility: cs, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None }, count: None },
             ],
         });
-        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl0), Some(&bgl1)], ..Default::default() });
+        let pl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl0), Some(&bgl1), Some(&bgl1)], ..Default::default() });
         let upl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&ubgl)], ..Default::default() });
         let cpl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&cbgl)], ..Default::default() });
         let um = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ge copies"), source: wgpu::ShaderSource::Wgsl(shader::UTIL.into()) });
@@ -460,6 +476,8 @@ impl Gpu {
             pipes,
             samplers,
             white: (white, 0),
+            exact_left: 32,
+            hw_blend_cmd: u64::MAX,
             dummy,
             dummy_u,
             dummy_z,
@@ -548,7 +566,7 @@ impl Gpu {
         if let Some(i) = self.surfs.iter().position(|s| !s.depth && s.addr == addr && s.stride == stride && s.fmt == fmt) {
             return i;
         }
-        self.surfs.push(Surf { depth: false, addr, stride, fmt, w: stride, h: 0, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, bg: Default::default() });
+        self.surfs.push(Surf { depth: false, addr, stride, fmt, w: stride, h: 0, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, patches: Vec::new(), bg: Default::default() });
         self.surfs.len() - 1
     }
     /// Profondeur à cette adresse, de la taille de l'image qu'elle accompagne.
@@ -556,7 +574,7 @@ impl Gpu {
         if let Some(i) = self.surfs.iter().position(|s| s.depth && s.addr == addr && s.stride == stride && s.w == w && s.h == h) {
             return i;
         }
-        let mut s = Surf { depth: true, addr, stride, fmt: 4, w, h, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, bg: Default::default() };
+        let mut s = Surf { depth: true, addr, stride, fmt: 4, w, h, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, patches: Vec::new(), bg: Default::default() };
         self.alloc(&mut s);
         self.surfs.push(s);
         self.surfs.len() - 1
@@ -591,7 +609,7 @@ impl Gpu {
             self.why = "agrandissement";
             self.materialize(vec![i]);
         }
-        let mut s = std::mem::replace(&mut self.surfs[i], Surf { depth: false, addr: 0, stride: 1, fmt: 0, w: 0, h: 0, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, bg: Default::default() });
+        let mut s = std::mem::replace(&mut self.surfs[i], Surf { depth: false, addr: 0, stride: 1, fmt: 0, w: 0, h: 0, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, patches: Vec::new(), bg: Default::default() });
         s.h = s.h.max(h);
         s.stencil_in = None;
         self.alloc(&mut s);
@@ -639,16 +657,21 @@ impl Gpu {
 
     /// Octets de [addr, addr + n) à jour en mémoire : quelqu'un va les lire.
     pub fn need_mem(&mut self, addr: u32, n: u32) {
-        self.need(addr, n, false);
+        self.need(addr, n, 0);
     }
     /// De même avant une écriture : toute surface dont la zone est touchée revient en entier (la mémoire y fera
     /// foi, et la surface sera renvoyée ici avant de resservir).
     pub fn need_write(&mut self, addr: u32, n: u32) {
-        self.need(addr, n, true);
+        self.need(addr, n, 1);
     }
-    fn need(&mut self, addr: u32, n: u32, write: bool) {
+    /// `kind` : 0 lecture, 1 lecture ou écriture, 2 écriture d'exactement ces octets.
+    fn need(&mut self, addr: u32, n: u32, kind: u8) {
+        let write = kind != 0;
         let a = addr & 0x3FFF_FFFF;
         if a.wrapping_sub(VRAM_BASE) >= 0x80_0000 || n == 0 {
+            return;
+        }
+        if !write && self.fault(18) {
             return;
         }
         let o = a & (VRAM_SIZE - 1);
@@ -656,7 +679,24 @@ impl Gpu {
         if self.pass.as_ref().is_some_and(|p| p.zones(&self.surfs).iter().any(|z| hit(*z, r))) {
             self.end_pass();
         }
-        let list: Vec<usize> = (0..self.surfs.len()).filter(|&i| if write { self.surfs[i].dirty.is_some() && hit(self.surfs[i].range(), r) } else { self.surfs[i].dirty_hits(r) }).collect();
+        let mut list: Vec<usize> = (0..self.surfs.len()).filter(|&i| if write { self.surfs[i].dirty.is_some() && hit(self.surfs[i].range(), r) } else { self.surfs[i].dirty_hits(r) }).collect();
+        if kind == 2 {
+            // Écriture pure du programme, en pixels entiers, dans une image plus récente ici (Ridge Racer 2 marque
+            // le début de son image à chaque trame) : rien n'est relu ; les pixels écrits seront reportés ici
+            // avant que l'image ne resserve.
+            list.retain(|&i| {
+                let s = &mut self.surfs[i];
+                if s.depth || s.tex.is_none() || s.patches.len() >= 16 || r.0 < s.addr || r.1 > s.range().1 {
+                    return true;
+                }
+                let (a, bpp) = (r.0 - s.addr, s.bpp());
+                if a % bpp != 0 || n % bpp != 0 {
+                    return true;
+                }
+                s.patches.push((a, n));
+                false
+            });
+        }
         if !list.is_empty() {
             self.materialize(list);
         }
@@ -667,6 +707,9 @@ impl Gpu {
     pub fn mem_write(&mut self, addr: u32, pitch: u32, row: u32, rows: u32) {
         let a = addr & 0x3FFF_FFFF;
         if a.wrapping_sub(VRAM_BASE) >= 0x80_0000 || rows == 0 || row == 0 {
+            return;
+        }
+        if self.fault(19) {
             return;
         }
         let o = a & (VRAM_SIZE - 1);
@@ -685,12 +728,13 @@ impl Gpu {
                 let (dy, dx) = ((s.addr - o) / pitch, (s.addr - o) % pitch);
                 dy + y1.min(s.rows()) <= rows && dx + x1.min(s.cols()) * s.bpp() <= row && { let _ = (x0, y0); true }
             };
-            if covered && !self.fault(17) {
+            if covered || self.fault(17) {
                 let s = &mut self.surfs[i];
                 s.dirty = None;
                 s.valid = false;
                 s.alpha_ok = true;
                 s.stencil_in = None;
+                s.patches.clear();
             } else {
                 self.materialize(vec![i]);
             }
@@ -700,8 +744,22 @@ impl Gpu {
 
     /// Surfaces ramenées en mémoire, de la plus ancienne à la plus récente.
     pub(crate) fn materialize(&mut self, mut list: Vec<usize>) {
+        // Les surfaces compatibles plus anciennes qui recouvrent ce qui revient reviennent avec (et d'abord) :
+        // relues seules plus tard, elles écraseraient en mémoire un contenu plus récent qu'elles.
+        let mut k = 0;
+        while k < list.len() && !self.fault(27) {
+            let i = list[k];
+            k += 1;
+            let Some(r) = self.surfs[i].dirty_range() else { continue };
+            for y in 0..self.surfs.len() {
+                if !list.contains(&y) && self.surfs[y].age < self.surfs[i].age && self.surfs[y].compat(&self.surfs[i]) && self.surfs[y].dirty_range().is_some_and(|d| hit(d, r)) {
+                    list.push(y);
+                }
+            }
+        }
         list.sort_by_key(|&i| self.surfs[i].age);
         for &i in &list {
+            self.apply_patches(i);
             if !self.surfs[i].depth && !self.surfs[i].alpha_ok {
                 self.fix_alpha(i);
             }
@@ -731,6 +789,90 @@ impl Gpu {
         q.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
     }
 
+    /// Pixels (de la console) du rectangle (x, y, largeur, hauteur) d'une texture, relus : tout ce qui est encodé
+    /// est envoyé, puis attendu.
+    fn read(&mut self, cv: &wgpu::TextureView, zv: &wgpu::TextureView, depth: bool, r: [u32; 4]) -> Vec<u32> {
+        let (w, h) = (r[2], r[3]);
+        let bytes = (w * h) as u64 * 4;
+        if self.storage.as_ref().is_none_or(|b| b.1 < bytes) {
+            let n = bytes.next_power_of_two().max(1 << 20);
+            self.storage = Some((self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ge lecture"), size: n, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }), n));
+            self.readback = Some((self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ge lecture"), size: n, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), n));
+        }
+        let (st, rb) = (self.storage.as_ref().unwrap().0.clone(), self.readback.as_ref().unwrap().0.clone());
+        self.calc(self.read_pipe.clone(), [r[0], r[1], w, h, self.k, depth as u32, 0, 0], cv, zv, &st, w, h);
+        self.encoder().copy_buffer_to_buffer(&st, 0, &rb, 0, bytes);
+        self.submit();
+        let sl = rb.slice(..bytes);
+        sl.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let out = match sl.get_mapped_range() {
+            Ok(v) => bytemuck::cast_slice::<u8, u32>(&v).to_vec(),
+            Err(_) => vec![0; (w * h) as usize],
+        };
+        rb.unmap();
+        out
+    }
+
+    /// Contrôle (essais, mise au point) : le stencil qui reflète l'alpha de l'image `c` lui est-il égal ? Rend le
+    /// nombre de pixels différents et le premier (x, y, alpha, stencil).
+    pub fn mirror_errors(&mut self, c: usize) -> Option<(u32, [u32; 4])> {
+        let d = self.surfs[c].stencil_in?;
+        if !self.surfs[c].alpha_ok || self.surfs[c].tex.is_none() {
+            return None;
+        }
+        self.end_pass();
+        self.util.sync_pipes(&self.device);
+        let (w, h) = (self.surfs[c].w, self.surfs[c].h);
+        let t = texture(&self.device, w * self.k, h * self.k, 1, COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING);
+        let tv = t.create_view(&Default::default());
+        let dv = self.surfs[d].tex.as_ref().unwrap().1.clone();
+        let bg = self.util_group(&self.dummy.clone(), None);
+        let offs: Vec<u32> = (0..8).map(|b| self.util_params([1.0, 0.0, (1u32 << b) as f32 / 255.0, 0.0])).collect();
+        let pipes = self.util.s2a.clone();
+        {
+            let mut p = self.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &tv, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &dv, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }) }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            for b in 0..8usize {
+                p.set_pipeline(&pipes[b + 1]);
+                p.set_bind_group(0, &bg, &[offs[b]]);
+                p.set_stencil_reference(1 << b);
+                p.draw(0..3, 0..1);
+            }
+        }
+        let z = self.dummy_z.clone();
+        let sten = self.read(&tv, &z, false, [0, 0, w, h]);
+        let cv = self.surfs[c].tex.as_ref().unwrap().1.clone();
+        let col = self.read(&cv, &z, false, [0, 0, w, h]);
+        let mut n = 0;
+        let mut first = [0; 4];
+        for (i, (a, b)) in col.iter().zip(&sten).enumerate() {
+            if a >> 24 != b >> 24 {
+                if n == 0 {
+                    first = [i as u32 % w, i as u32 / w, a >> 24, b >> 24];
+                }
+                n += 1;
+            }
+        }
+        Some((n, first))
+    }
+
+    /// De même pour la surface `c` si elle existe et a un reflet.
+    pub fn mirror_check(&mut self, c: usize) -> Option<(u32, [u32; 4])> {
+        if c >= self.surfs.len() || self.surfs[c].depth {
+            return None;
+        }
+        self.soft_flush();
+        self.end_pass();
+        self.mirror_errors(c)
+    }
+
     /// Rectangle sale de la surface écrit en mémoire.
     fn download(&mut self, i: usize) {
         dbg(|| format!("download {i} dirty {:?} depth {} {:06x}/{} cause {} image {}", self.surfs[i].dirty, self.surfs[i].depth, self.surfs[i].addr, self.surfs[i].stride, self.why, self.frame_no));
@@ -742,27 +884,14 @@ impl Gpu {
             return;
         }
         let t0 = std::time::Instant::now();
-        let (w, h) = (x1 - x0, y1 - y0);
-        let bytes = (w * h) as u64 * 4;
-        if self.storage.as_ref().is_none_or(|b| b.1 < bytes) {
-            let n = bytes.next_power_of_two().max(1 << 20);
-            self.storage = Some((self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ge lecture"), size: n, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false }), n));
-            self.readback = Some((self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("ge lecture"), size: n, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), n));
-        }
-        let (st, rb) = (self.storage.as_ref().unwrap().0.clone(), self.readback.as_ref().unwrap().0.clone());
+        let (w, h) = (x1 - x0, y1 - y0 - (self.fault(21) && y1 - y0 > 1) as u32);
         let s = &self.surfs[i];
         let depth = s.depth;
         let (cv, zv) = if depth { (self.dummy.clone(), s.zview.clone().unwrap()) } else { (s.tex.as_ref().unwrap().1.clone(), self.dummy_z.clone()) };
-        self.calc(self.read_pipe.clone(), [x0, y0, w, h, self.k, depth as u32, 0, 0], &cv, &zv, &st, w, h);
-        self.encoder().copy_buffer_to_buffer(&st, 0, &rb, 0, bytes);
-        self.submit();
-        let sl = rb.slice(..bytes);
-        sl.map_async(wgpu::MapMode::Read, |_| {});
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        let px = self.read(&cv, &zv, depth, [x0, y0, w, h]);
         let s = &self.surfs[i];
         let (base, pitch, fmt) = (VRAM_BASE + s.addr, s.pitch(), s.fmt);
-        if let Ok(v) = sl.get_mapped_range() {
-            let px: &[u32] = bytemuck::cast_slice(&v);
+        {
             for y in 0..h {
                 let src = &px[(y * w) as usize..((y + 1) * w) as usize];
                 let bpp = if depth || fmt != 3 { 2 } else { 4 };
@@ -782,7 +911,6 @@ impl Gpu {
                 }
             }
         }
-        rb.unmap();
         self.surfs[i].dirty = None;
         self.stats.downloads += 1;
         self.stats.t_wait += t0.elapsed().as_secs_f64();
@@ -857,10 +985,77 @@ impl Gpu {
         false
     }
 
+    /// Écritures du programme en attente reportées dans l'image `i` : les pixels touchés sont renvoyés depuis la
+    /// mémoire (le reste de l'image, plus récent ici, ne bouge pas).
+    pub(crate) fn apply_patches(&mut self, i: usize) {
+        if self.surfs[i].patches.is_empty() {
+            return;
+        }
+        let patches = std::mem::take(&mut self.surfs[i].patches);
+        if self.surfs[i].tex.is_none() || self.surfs[i].depth || self.fault(29) {
+            return;
+        }
+        if !self.surfs[i].alpha_ok {
+            self.fix_alpha(i);
+        }
+        if self.pass_busy(i) {
+            self.reopen();
+        }
+        let s = &self.surfs[i];
+        let (pitch, bpp, cols, rows, k) = (s.pitch(), s.bpp(), s.cols(), s.rows(), self.k);
+        let st = self.stage(i);
+        let (w, h) = (self.surfs[i].w, self.surfs[i].h);
+        let z = self.scratch_view(w, h);
+        let view = self.surfs[i].tex.as_ref().unwrap().1.clone();
+        let bg = self.util_group(&st, None);
+        let off = self.util_params([k as f32, 0.0, 0.0, 0.0]);
+        let pipe = self.util.up_color.clone();
+        let mut p = self.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &z, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }), stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }) }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        p.set_pipeline(&pipe);
+        p.set_bind_group(0, &bg, &[off]);
+        for (a, n) in patches {
+            if n == 0 {
+                continue;
+            }
+            // Première ligne (depuis le premier pixel touché), lignes entières, dernière ligne (jusqu'au dernier).
+            let (y0, y1) = (a / pitch, (a + n - 1) / pitch);
+            let (xa, xb) = (a % pitch / bpp, (a + n - 1) % pitch / bpp + 1);
+            let rects = if y0 == y1 { [(xa, xb, y0, y0 + 1), (0, 0, 0, 0), (0, 0, 0, 0)] } else { [(xa, cols, y0, y0 + 1), (0, cols, y0 + 1, y1), (0, xb, y1, y1 + 1)] };
+            for (x0, x1, y0, y1) in rects {
+                let (x1, y1) = (x1.min(cols), y1.min(rows));
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
+                p.set_scissor_rect(x0 * k, y0 * k, (x1 - x0) * k, (y1 - y0) * k);
+                p.draw(0..3, 0..1);
+            }
+        }
+        drop(p);
+        let s = &mut self.surfs[i];
+        s.version += 1;
+        s.stencil_in = None;
+        self.stats.patches += 1;
+    }
+
     /// Image prête à servir hors de sa passe (texture, affichage) : renvoyée depuis la mémoire au besoin.
     pub(crate) fn ready(&mut self, c: usize) {
         if self.surfs[c].tex.is_none() {
             return;
+        }
+        self.apply_patches(c);
+        // La passe en cours dessine dans la même mémoire, vue sous un autre format : elle passe d'abord (son image
+        // devient la plus récente, et celle-ci sera refaite d'après elle).
+        if let Some(pc) = self.pass.as_ref().map(|p| p.c) {
+            if pc != c && self.pass_busy(c) && self.surfs[pc].compat(&self.surfs[c]) && hit(self.surfs[pc].range(), self.surfs[c].range()) && !self.fault(26) {
+                self.reopen();
+            }
         }
         if !self.surfs[c].alpha_ok {
             self.fix_alpha(c);
@@ -899,7 +1094,7 @@ impl Gpu {
         s.valid = true;
         s.age = self.seq;
         s.version += 1;
-        if !s.depth {
+        if !s.depth && !(cfg!(test) && self.o.fault == 22) {
             s.alpha_ok = true;
             s.stencil_in = None;
         }
@@ -1108,6 +1303,8 @@ impl Gpu {
         let t0 = std::time::Instant::now();
         self.soft_flush();
         self.frame_no += 1;
+        DBG_FRAME.store(self.frame_no, std::sync::atomic::Ordering::Relaxed);
+        self.exact_left = 32;
         let o = addr & (VRAM_SIZE - 1);
         let surf = self.surfs.iter().position(|s| !s.depth && s.addr == o && s.stride == stride && s.fmt == fmt && s.tex.is_some());
         if let (Some(c), Some(p)) = (surf, &self.pass) {
@@ -1127,7 +1324,7 @@ impl Gpu {
                 let out = v.target(w, h);
                 let cv = self.surfs[c].tex.as_ref().unwrap().1.clone();
                 let z = self.dummy_z.clone();
-                self.calc(self.show_pipe.clone(), [w, h, 0, 0, 0, 0, 0, 0], &cv, &z, &out, w, h);
+                self.calc(self.show_pipe.clone(), [w, h, 0, 0, if self.k == 1 { self.surfs[c].fmt } else { 3 }, 0, 0, 0], &cv, &z, &out, w, h);
                 self.shown = Some((c, self.surfs[c].version));
             }
             done = true;
@@ -1170,7 +1367,7 @@ impl Gpu {
         }
         for i in 0..self.surfs.len() {
             if self.surfs[i].h > 0 {
-                let mut s = std::mem::replace(&mut self.surfs[i], Surf { depth: false, addr: 0, stride: 1, fmt: 0, w: 0, h: 0, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, bg: Default::default() });
+                let mut s = std::mem::replace(&mut self.surfs[i], Surf { depth: false, addr: 0, stride: 1, fmt: 0, w: 0, h: 0, tex: None, zview: None, copy: None, copy_tex: None, valid: false, dirty: None, age: 0, mem_hash: 0, alpha_ok: true, stencil_in: None, version: 0, drawn: 0, patches: Vec::new(), bg: Default::default() });
                 self.alloc(&mut s);
                 self.surfs[i] = s;
             }
@@ -1186,6 +1383,7 @@ impl Gpu {
         self.submit();
         self.surfs.clear();
         self.fb_images.clear();
+        self.exact_left = if cfg!(test) { u32::MAX } else { 32 };
         self.shown = None;
         self.rewatch();
     }
@@ -1222,8 +1420,8 @@ impl Gpu {
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} ×{} : {} passes, {} tracés ({} primitives), {} envois, {} relectures ({:.2} s d'attente), {} envois de mémoire, {} primitives en logiciel, {} effacements entiers, alpha→stencil {}, stencil→alpha {}, {} copies, {} textures, {} accès surveillés, {:.2} s ; {}",
-            self.name, self.k, s.passes, s.draws, s.prims, s.submits, s.downloads, s.t_wait, s.uploads, s.soft, s.clears, s.a2s, s.s2a, s.copies, s.textures, s.hooks, s.time, self.pipes.stats()
+            "{} ×{} : {} passes, {} tracés ({} primitives), {} envois, {} relectures ({:.2} s d'attente), {} envois de mémoire, {} primitives en logiciel, {} effacements entiers, alpha→stencil {}, stencil→alpha {}, {} copies, {} textures, {} accès surveillés, {} reports d'écritures, {:.2} s ; {}",
+            self.name, self.k, s.passes, s.draws, s.prims, s.submits, s.downloads, s.t_wait, s.uploads, s.soft, s.clears, s.a2s, s.s2a, s.copies, s.textures, s.hooks, s.patches, s.time, self.pipes.stats()
         )
     }
 }

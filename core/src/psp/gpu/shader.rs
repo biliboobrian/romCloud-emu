@@ -43,6 +43,13 @@ pub const DF_ALPHA: u32 = 1 << 10;
 pub const AOUT: u32 = 1 << 11;
 /// Couleur ramenée aux bits du format de l'image.
 pub const QUANT: u32 = 1 << 12;
+/// Second tracé d'un mélange tramé : part négative du tramage, retranchée de l'image.
+pub const DNEG: u32 = 1 << 13;
+/// Premier tracé du même : part positive seule.
+pub const DPOS: u32 = 1 << 14;
+/// Mélange calculé ici d'après une copie de l'image (groupe 2) : bits 16-19 et 20-23 facteurs de la source et de
+/// l'image, 24-26 équation, tels que la console les donne.
+pub const EXACT: u32 = 1 << 15;
 
 // --- f0 ---
 /// Mélange : 0 aucun, 1 addition, 2 source - image, 3 image - source, 4 minimum, 5 maximum.
@@ -78,6 +85,7 @@ struct U {
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var smp: sampler;
+@group(2) @binding(0) var dstt: texture_2d<f32>;
 
 struct VI {
     @location(0) pos: vec3<f32>,
@@ -123,14 +131,40 @@ fn wrapc(x: i32, m: i32, cl: bool) -> i32 {
 fn fetch(uv: vec2<f32>, level: i32) -> vec4<u32> {
     let d0 = vec2<f32>(textureDimensions(tex, 0));
     let lv = clamp(level, 0, i32(textureNumLevels(tex)) - 1);
-    if (M0 & 4u) != 0u {
-        return to8(textureSampleLevel(tex, smp, uv / d0, f32(lv)));
-    }
     let d = vec2<i32>(textureDimensions(tex, lv));
     let s = uv * (vec2<f32>(d) / d0);
+    if (M0 & 4u) != 0u {
+        if u.size.z != 1.0 {
+            return to8(textureSampleLevel(tex, smp, uv / d0, f32(lv)));
+        }
+        // À la résolution de la console : mêmes quatre texels et mêmes poids (sur 4 bits) que le dessin logiciel.
+        let iu = vec2<i32>(floor(s * 16.0)) - 8;
+        let b = iu >> vec2<u32>(4u);
+        let f = vec2<u32>(iu & vec2<i32>(15));
+        let cu = (M0 & 0x200000u) != 0u;
+        let cv = (M0 & 0x400000u) != 0u;
+        let x0 = wrapc(b.x, d.x - 1, cu);
+        let x1 = wrapc(b.x + 1, d.x - 1, cu);
+        let y0 = wrapc(b.y, d.y - 1, cv);
+        let y1 = wrapc(b.y + 1, d.y - 1, cv);
+        let t = to8(textureLoad(tex, vec2<i32>(x0, y0), lv)) * (16u - f.x) + to8(textureLoad(tex, vec2<i32>(x1, y0), lv)) * f.x;
+        let w = to8(textureLoad(tex, vec2<i32>(x0, y1), lv)) * (16u - f.x) + to8(textureLoad(tex, vec2<i32>(x1, y1), lv)) * f.x;
+        return (t * (16u - f.y) + w * f.y) >> vec4<u32>(8u);
+    }
     let x = wrapc(i32(floor(s.x)), d.x - 1, (M0 & 0x200000u) != 0u);
     let y = wrapc(i32(floor(s.y)), d.y - 1, (M0 & 0x400000u) != 0u);
     return to8(textureLoad(tex, vec2<i32>(x, y), lv));
+}
+// Texel d'une image ramené aux bits de son format : un mélange y laisse plus de bits que la mémoire n'en garde.
+fn fbq(c: vec4<u32>, fmt: u32) -> vec4<u32> {
+    if fmt == 3u { return c; }
+    var a = 255u;
+    if fmt == 1u { a = (c.a >> 7u) * 255u; }
+    if fmt == 2u { a = (c.a >> 4u) * 17u; }
+    var rgb = (c.rgb >> vec3<u32>(4u)) * 17u;
+    if fmt == 0u { rgb = vec3<u32>((c.r & 0xF8u) | (c.r >> 5u), (c.g & 0xFCu) | (c.g >> 6u), (c.b & 0xF8u) | (c.b >> 5u)); }
+    if fmt == 1u { rgb = (c.rgb & vec3<u32>(0xF8u)) | (c.rgb >> vec3<u32>(5u)); }
+    return vec4<u32>(rgb, a);
 }
 // Texel d'une image dessinée (restée ici) : coordonnées en pixels de la console, image k fois plus fine.
 fn fetch_fb(uv: vec2<f32>) -> vec4<u32> {
@@ -141,10 +175,31 @@ fn fetch_fb(uv: vec2<f32>) -> vec4<u32> {
     if (M0 & 0x400000u) != 0u { p.y = clamp(p.y, 0.0, ts.y - e); } else { p.y = p.y - floor(p.y / ts.y) * ts.y; }
     let q = (p + u.ftex.xy) * u.size.z;
     let dims = vec2<f32>(textureDimensions(tex, 0));
+    let sf = u32(u.size.w);
+    let top = vec2<i32>(dims) - 1;
     if (M0 & 4u) != 0u {
-        return to8(textureSampleLevel(tex, smp, q / dims, 0.0));
+        if u.size.z != 1.0 {
+            return to8(textureSampleLevel(tex, smp, q / dims, 0.0));
+        }
+        // À la résolution de la console : mêmes quatre texels et mêmes poids que le dessin logiciel.
+        let iu = vec2<i32>(floor(uv * 16.0)) - 8;
+        let b = iu >> vec2<u32>(4u);
+        let f = vec2<u32>(iu & vec2<i32>(15));
+        let m = vec2<i32>(ts) - 1;
+        let o = vec2<i32>(u.ftex.xy);
+        let x0 = wrapc(b.x, m.x, (M0 & 0x200000u) != 0u) + o.x;
+        let x1 = wrapc(b.x + 1, m.x, (M0 & 0x200000u) != 0u) + o.x;
+        let y0 = wrapc(b.y, m.y, (M0 & 0x400000u) != 0u) + o.y;
+        let y1 = wrapc(b.y + 1, m.y, (M0 & 0x400000u) != 0u) + o.y;
+        let ta = fbq(to8(textureLoad(tex, clamp(vec2<i32>(x0, y0), vec2<i32>(0), top), 0)), sf);
+        let tb = fbq(to8(textureLoad(tex, clamp(vec2<i32>(x1, y0), vec2<i32>(0), top), 0)), sf);
+        let tc = fbq(to8(textureLoad(tex, clamp(vec2<i32>(x0, y1), vec2<i32>(0), top), 0)), sf);
+        let td = fbq(to8(textureLoad(tex, clamp(vec2<i32>(x1, y1), vec2<i32>(0), top), 0)), sf);
+        let t = ta * (16u - f.x) + tb * f.x;
+        let w = tc * (16u - f.x) + td * f.x;
+        return (t * (16u - f.y) + w * f.y) >> vec4<u32>(8u);
     }
-    return to8(textureLoad(tex, clamp(vec2<i32>(floor(q)), vec2<i32>(0), vec2<i32>(dims) - 1), 0));
+    return fbq(to8(textureLoad(tex, clamp(vec2<i32>(floor(q)), vec2<i32>(0), top), 0)), sf);
 }
 fn dmin(v: vec3<u32>, d: u32) -> vec3<u32> {
     return min(v << vec3<u32>(d), vec3<u32>(255u));
@@ -203,6 +258,22 @@ fn quanta(a: u32, fmt: u32) -> u32 {
     if fmt == 2u { return (a >> 4u) * 17u; }
     return a;
 }
+// Facteur de mélange de la console.
+fn bfac(f: u32, other: vec3<u32>, sa: u32, da: u32, fix: vec3<u32>) -> vec3<u32> {
+    switch f {
+        case 0u { return other; }
+        case 1u { return 255u - other; }
+        case 2u { return vec3<u32>(sa); }
+        case 3u { return vec3<u32>(255u - sa); }
+        case 4u { return vec3<u32>(da); }
+        case 5u { return vec3<u32>(255u - da); }
+        case 6u { return vec3<u32>(min(2u * sa, 255u)); }
+        case 7u { return vec3<u32>(255u - min(2u * sa, 255u)); }
+        case 8u { return vec3<u32>(min(2u * da, 255u)); }
+        case 9u { return vec3<u32>(255u - min(2u * da, 255u)); }
+        default { return fix; }
+    }
+}
 // Produit du mélange : ((2c + 1)(2f + 1)) / 1024.
 fn mulb(c: vec3<u32>, f: vec3<u32>) -> vec3<u32> {
     return ((c * 2u + 1u) * (f * 2u + 1u)) >> vec3<u32>(10u);
@@ -255,10 +326,44 @@ fn fs(i: VO) -> FO {
         if !cmp((M0 >> 11u) & 7u, c.a & u.test.y, u.test.x) { discard; }
     }
     var s = c.rgb;
+    if (M1 & 0x8000u) != 0u {
+        // Mélange entier comme le dessin logiciel : image relue dans sa copie, tramage après, bits du format.
+        let dq = fbq(to8(textureLoad(dstt, vec2<i32>(i.p.xy), 0)), fmt);
+        let ms = mulb(s, bfac((M1 >> 16u) & 15u, dq.rgb, c.a, dq.a, ch3(u.cols.z)));
+        let md = mulb(dq.rgb, bfac((M1 >> 20u) & 15u, s, c.a, dq.a, ch3(u.cols.w)));
+        var r: vec3<u32>;
+        switch (M1 >> 24u) & 7u {
+            case 0u { r = min(ms + md, vec3<u32>(255u)); }
+            case 1u { r = ms - min(ms, md); }
+            case 2u { r = md - min(md, ms); }
+            case 3u { r = min(s, dq.rgb); }
+            case 4u { r = max(s, dq.rgb); }
+            default { r = max(s, dq.rgb) - min(s, dq.rgb); }
+        }
+        if (M0 & 0x80000u) != 0u {
+            let p = vec2<i32>(i.p.xy / u.size.z);
+            r = vec3<u32>(clamp(vec3<i32>(r) + u.dith[p.y & 3][p.x & 3], vec3<i32>(0), vec3<i32>(255)));
+        }
+        var ea = f32(c.a) / 255.0;
+        if (M1 & 0x800u) != 0u { ea = u.zr.z; }
+        o.c = vec4<f32>(vec3<f32>(quant3(r, fmt)) / 255.0, ea);
+        SECOND0
+        return o;
+    }
+    let bs = M1 & 3u;
+    var dd = vec3<i32>(0);
     if (M0 & 0x80000u) != 0u {
         let p = vec2<i32>(i.p.xy / u.size.z);
-        let d = u.dith[p.y & 3][p.x & 3];
-        s = vec3<u32>(clamp(vec3<i32>(s) + d, vec3<i32>(0), vec3<i32>(255)));
+        dd = vec3<i32>(u.dith[p.y & 3][p.x & 3]);
+        if (M1 & 0x4000u) != 0u { dd = max(dd, vec3<i32>(0)); }
+        // Avec un facteur de source calculé ici, le tramage s'ajoute au produit (plus bas), comme en logiciel.
+        if bs != 1u { s = vec3<u32>(clamp(vec3<i32>(s) + dd, vec3<i32>(0), vec3<i32>(255))); }
+    }
+    if (M1 & 0x2000u) != 0u {
+        if all(dd >= vec3<i32>(0)) { discard; }
+        o.c = vec4<f32>(vec3<f32>(max(-dd, vec3<i32>(0))) / 255.0, 0.0);
+        SECOND0
+        return o;
     }
     let om = (M0 >> 23u) & 3u;
     if om == 1u { s = vec3<u32>(0u); }
@@ -279,7 +384,6 @@ fn fs(i: VO) -> FO {
         case 7u { fd = ch3(u.cols.w); }
         default {}
     }
-    let bs = M1 & 3u;
     var rgb: vec3<f32>;
     if bs == 1u {
         var fa: vec3<u32>;
@@ -290,7 +394,7 @@ fn fs(i: VO) -> FO {
             case 3u { fa = vec3<u32>(255u - a2); }
             default { fa = ch3(u.cols.z); }
         }
-        var p = vec3<f32>(mulb(s, fa));
+        var p = vec3<f32>(clamp(vec3<i32>(mulb(s, fa)) + dd, vec3<i32>(0), vec3<i32>(255)));
         // Arrondi du matériel (au plus proche) ramené à celui du dessin logiciel (deux troncatures).
         let offk = (M1 >> 8u) & 3u;
         let h = (vec3<f32>(fd) * 2.0 + 1.0) / 1024.0;
@@ -404,7 +508,14 @@ fn show(@builtin(global_invocation_id) g: vec3<u32>) {
     if g.x >= p.a.x || g.y >= p.a.y { return; }
     let d = textureDimensions(ta);
     var v = 0u;
-    if g.x < d.x && g.y < d.y { v = pack4x8unorm(textureLoad(ta, g.xy, 0)); }
+    if g.x < d.x && g.y < d.y {
+        var c = vec4<u32>(textureLoad(ta, g.xy, 0) * 255.0 + 0.5);
+        // b.x : format de l'image à la résolution de la console (bits que la mémoire garderait), 3 sinon.
+        if p.b.x == 0u { c = vec4<u32>((c.r & 0xF8u) | (c.r >> 5u), (c.g & 0xFCu) | (c.g >> 6u), (c.b & 0xF8u) | (c.b >> 5u), 255u); }
+        if p.b.x == 1u { c = (c & vec4<u32>(0xF8u)) | (c >> vec4<u32>(5u)); }
+        if p.b.x == 2u { c = (c >> vec4<u32>(4u)) * 17u; }
+        v = c.r | (c.g << 8u) | (c.b << 16u);
+    }
     out[g.y * p.a.x + g.x] = v | 0xFF000000u;
 }
 "#;

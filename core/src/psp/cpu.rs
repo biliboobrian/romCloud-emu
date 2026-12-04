@@ -31,8 +31,8 @@ pub struct Mem {
 pub struct Watch {
     /// Une marque par page de 4 Ko.
     pub pages: [u8; (VRAM_SIZE >> 12) as usize],
-    /// (données, décalage, longueur, écriture ?)
-    pub hook: unsafe fn(*mut u8, u32, u32, bool),
+    /// (données, décalage, longueur, genre : 0 lecture, 1 lecture ou écriture, 2 écriture d'exactement ces octets)
+    pub hook: unsafe fn(*mut u8, u32, u32, u8),
     pub data: *mut u8,
 }
 
@@ -40,13 +40,13 @@ impl Mem {
     /// Accès du programme à [o, o + n) de la mémoire vidéo.
     #[cold]
     #[inline(never)]
-    fn touch(&self, o: u32, n: u32, write: bool) {
+    fn touch(&self, o: u32, n: u32, kind: u8) {
         // SAFETY : `watch` vit autant que la machine ; le rappel tourne sur le fil de l'émulation.
         unsafe {
             let w = &*self.watch;
             let last = (o + n.max(1) - 1).min(VRAM_SIZE - 1) >> 12;
             if (o >> 12..=last).any(|p| *w.pages.as_ptr().add(p as usize) != 0) {
-                (w.hook)(w.data, o, n, write);
+                (w.hook)(w.data, o, n, kind);
             }
         }
     }
@@ -54,6 +54,18 @@ impl Mem {
     /// Adresse en mémoire de l'appareil ; nul hors de la mémoire.
     #[inline]
     pub fn ptr(&self, addr: u32) -> *mut u8 {
+        self.ptr_for(addr, true)
+    }
+    /// Adresse pour écrire exactement `n` octets (rien à ramener du processeur graphique pour une image qui les
+    /// reprendra de la mémoire).
+    #[inline]
+    fn ptr_store(&self, addr: u32, n: u32) -> *mut u8 {
+        let a = addr & 0x3FFF_FFFF;
+        if !self.watch.is_null() && a.wrapping_sub(VRAM_BASE) < 0x80_0000 {
+            self.touch(a & (VRAM_SIZE - 1), n, 2);
+            // SAFETY : décalage borné par la taille de la mémoire vidéo.
+            return unsafe { self.vram.add((a & (VRAM_SIZE - 1)) as usize) };
+        }
         self.ptr_for(addr, true)
     }
     /// De même ; `write` : l'appelant peut écrire (sinon lecture seule : moins à ramener du processeur graphique).
@@ -67,7 +79,7 @@ impl Mem {
                 self.ram.add(r as usize)
             } else if a.wrapping_sub(VRAM_BASE) < 0x80_0000 {
                 if !self.watch.is_null() {
-                    self.touch(a & (VRAM_SIZE - 1), 16, write);
+                    self.touch(a & (VRAM_SIZE - 1), 16, write as u8);
                 }
                 self.vram.add((a & (VRAM_SIZE - 1)) as usize)
             } else if a.wrapping_sub(SCRATCH_BASE) < SCRATCH_SIZE {
@@ -78,7 +90,8 @@ impl Mem {
         }
     }
     pub fn valid(&self, addr: u32) -> bool {
-        !self.ptr(addr).is_null()
+        // Sans toucher à la mémoire : `ptr` ramènerait du processeur graphique une image dont rien n'est lu.
+        self.room(addr) != 0
     }
     /// Plage [addr, addr + len) entièrement en mémoire.
     pub fn valid_range(&self, addr: u32, len: u32) -> bool {
@@ -106,7 +119,7 @@ impl Mem {
             return &mut [];
         }
         if !self.watch.is_null() && (addr & 0x3FFF_FFFF).wrapping_sub(VRAM_BASE) < 0x80_0000 {
-            self.touch(addr & (VRAM_SIZE - 1), n, true);
+            self.touch(addr & (VRAM_SIZE - 1), n, 1);
         }
         // SAFETY : plage vérifiée par `room`.
         unsafe { std::slice::from_raw_parts_mut(self.ptr(addr), n as usize) }
@@ -140,21 +153,21 @@ impl Mem {
     }
     #[inline]
     pub fn w8(&self, a: u32, v: u8) {
-        let p = self.ptr_for(a, false);
+        let p = self.ptr_store(a, 1);
         if !p.is_null() {
             unsafe { *p = v }
         }
     }
     #[inline]
     pub fn w16(&self, a: u32, v: u16) {
-        let p = self.ptr(a);
+        let p = self.ptr_store(a, 2);
         if !p.is_null() {
             unsafe { (p as *mut u16).write_unaligned(v) }
         }
     }
     #[inline]
     pub fn w32(&self, a: u32, v: u32) {
-        let p = self.ptr(a);
+        let p = self.ptr_store(a, 4);
         if !p.is_null() {
             unsafe { (p as *mut u32).write_unaligned(v) }
         }

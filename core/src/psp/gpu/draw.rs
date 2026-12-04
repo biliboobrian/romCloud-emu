@@ -46,6 +46,10 @@ pub(crate) struct Plan {
     test: [u32; 4],
     clear: bool,
     clear_alpha: bool,
+    /// Mélange tramé : les rectangles sont tracés deux fois (tramage positif avec le mélange, négatif ensuite).
+    two: bool,
+    /// Mélange (facteurs, équation) qu'un rectangle peut calculer lui-même d'après une copie de l'image.
+    exact: Option<(u32, u32, u32)>,
 }
 
 fn quanta(a: u32, fmt: u32) -> u32 {
@@ -159,6 +163,7 @@ pub(crate) fn plan(st: &State, dual: bool, k: u32, max_dim: u32) -> Option<Plan>
     }
     p.m0 |= out << OUT_SHIFT;
     p.fix = st.fix;
+    p.exact = blend;
     let mut df_alpha = false;
     match blend {
         None => {
@@ -169,6 +174,15 @@ pub(crate) fn plan(st: &State, dual: bool, k: u32, max_dim: u32) -> Option<Plan>
                 p.m0 |= DITHER;
             }
         }
+        // Mélange tramé : tramage ajouté à la source (exact là où l'image ne compte pas, approché ailleurs).
+        Some((_, _, eq)) if eq < 3 && st.dither.is_some() && k == 1 => {
+            p.m0 |= DITHER;
+            p.two = !(st.ztest && st.zwrite && matches!(st.zfunc, 3 | 4 | 6));
+        }
+        _ => {}
+    }
+    match blend {
+        None => {}
         Some((_, _, eq)) if eq == 3 || eq == 4 => p.f0 |= (eq + 1) << F_OP_SHIFT,
         Some((_, _, 5)) => return None,
         Some((sf, df, eq)) => {
@@ -330,6 +344,10 @@ pub(crate) fn plan(st: &State, dual: bool, k: u32, max_dim: u32) -> Option<Plan>
     if alpha_mode != 0 {
         p.m1 |= AOUT;
     }
+    // Le second tracé refait le test de stencil : celui-ci ne doit pas avoir changé là où le premier a réussi.
+    if p.sten.is_some_and(|s| s.need_test && s.ops[2] != 0) {
+        p.two = false;
+    }
     if st.ztest {
         p.f0 |= st.zfunc << F_ZFUNC_SHIFT | if st.zwrite { F_ZWRITE } else { 0 };
         p.uses_depth = true;
@@ -356,6 +374,7 @@ struct Draw {
     sc: [u32; 4],
     sref: u32,
     bc: u32,
+    dst: Option<wgpu::BindGroup>,
     v0: u32,
     n: u32,
 }
@@ -367,6 +386,13 @@ struct Cur {
     plan: Plan,
     key: Key,
     uni: u32,
+    /// Bloc du second tracé (mélange tramé, rectangles).
+    uni2: Option<u32>,
+    rect: bool,
+    bc: u32,
+    /// Copie de l'image lue par le mélange exact, et pixels déjà tracés depuis qu'elle est faite.
+    dst: Option<wgpu::BindGroup>,
+    ebox: [u32; 4],
     /// Groupes de liaison : au plus proche, bilinéaire (None : pas encore demandé).
     bgs: [Option<(wgpu::BindGroup, u32)>; 2],
     surf: Option<(usize, bool)>,
@@ -438,7 +464,11 @@ impl Gpu {
 
     /// Primitive à dessiner avec le réglage `st` ; `cmd` : numéro de la commande de tracé.
     pub fn push(&mut self, st: &Arc<State>, p: Prim, cmd: u64) {
-        let same = self.pass.as_ref().and_then(|x| x.cur.as_ref()).is_some_and(|c| Arc::ptr_eq(&c.st, st) && (c.cmd == cmd || !c.feedback));
+        let rect = p.kind == Kind::Rect;
+        // Mélange exact : un rectangle qui en recouvre un autre de la même commande demande une copie neuve.
+        let pb = if rect { [(p.v[0].x.min(p.v[1].x) + 7) >> 4, (p.v[0].y.min(p.v[1].y) + 7) >> 4, (p.v[0].x.max(p.v[1].x) + 7) >> 4, (p.v[0].y.max(p.v[1].y) + 7) >> 4].map(|v| v.max(0) as u32) } else { [0; 4] };
+        let is_same = |g: &Gpu| g.pass.as_ref().and_then(|x| x.cur.as_ref()).is_some_and(|c| Arc::ptr_eq(&c.st, st) && (c.cmd == cmd || !c.feedback && c.dst.is_none()) && (c.rect == rect || !c.plan.two && c.dst.is_none()) && !(c.dst.is_some() && c.ebox[0] < pb[2] && pb[0] < c.ebox[2] && c.ebox[1] < pb[3] && pb[1] < c.ebox[3]));
+        let same = is_same(self);
         if !same || self.pass.as_ref().is_some_and(|x| x.collecting) {
             let Some(plan) = self.plan_of(st) else { return self.push_soft(st, p) };
             self.soft_flush();
@@ -456,9 +486,25 @@ impl Gpu {
             if plan.skip {
                 return;
             }
-            let same = self.pass.as_ref().and_then(|x| x.cur.as_ref()).is_some_and(|c| Arc::ptr_eq(&c.st, st) && (c.cmd == cmd || !c.feedback));
+            let same = is_same(self);
             if !same {
-                self.derive(st, plan, cmd);
+                // Copie neuve pour le rectangle qui en recouvre un autre ; sauf si la texture est l'image elle-même
+                // (elle doit rester celle du début de la commande) : la suite de la commande revient au mélange
+                // du matériel.
+                let mut hw = false;
+                if let Some(x) = self.pass.as_mut() {
+                    if let Some(c) = x.cur.as_ref().filter(|c| c.dst.is_some() && c.cmd == cmd) {
+                        if c.feedback {
+                            hw = true;
+                        } else {
+                            x.fb_cmd = u64::MAX;
+                        }
+                    }
+                }
+                if hw {
+                    self.hw_blend_cmd = cmd;
+                }
+                self.derive(st, plan, cmd, rect);
             }
         }
         self.record(&p);
@@ -466,7 +512,7 @@ impl Gpu {
 
     /// Réglage rare : dessin logiciel, la mémoire d'abord mise à jour.
     fn push_soft(&mut self, st: &Arc<State>, p: Prim) {
-        super::dbg(|| format!("soft {:?}", p.kind));
+        super::dbg(|| format!("soft {:?} fb {:08x}/{} fmt{} sc {:?} blend {:?} sten {:?} tramage {:?} logique {:?} masque {:08x} effacement {}", p.kind, st.fb, st.fb_stride, st.fmt, st.sc, st.blend, st.stencil, st.dither.is_some(), st.logic, st.mask, st.clear));
         self.end_pass();
         if !self.soft_target.as_ref().is_some_and(|s| Arc::ptr_eq(s, st)) {
             // Lignes que le dessin peut toucher (toute zone plus récente ici qui les recoupe revient en entier).
@@ -554,7 +600,7 @@ impl Gpu {
         let pass = self.pass.as_mut().unwrap();
         let s = &self.surfs[pass.c];
         let full = plan.f0 >> F_MASK_SHIFT & 15 == if st.fmt == 0 { 7 } else { 15 };
-        if !plan.clear || !full || p.kind != Kind::Rect || self.o.fault == 3 && cfg!(test) {
+        if !plan.clear || !full || p.kind != Kind::Rect {
             return false;
         }
         let (a, b) = (p.v[0], p.v[1]);
@@ -586,6 +632,7 @@ impl Gpu {
             self.stats.clears += 1;
             self.surfs[c].alpha_ok = true;
             self.surfs[c].stencil_in = None;
+            self.surfs[c].patches.clear();
             if zc.is_some() {
                 let d = self.pass_depth();
                 let pass = self.pass.as_mut().unwrap();
@@ -618,13 +665,13 @@ impl Gpu {
         self.ready(c);
         for (st, p) in head {
             let plan = self.plan_of(&st).unwrap();
-            self.derive(&st, plan, 0);
+            self.derive(&st, plan, 0, true);
             self.record(&p);
         }
     }
 
     /// Réglage courant de la passe refait pour `st`.
-    fn derive(&mut self, st: &Arc<State>, plan: Plan, cmd: u64) {
+    fn derive(&mut self, st: &Arc<State>, plan: Plan, cmd: u64, rect: bool) {
         let fmt = st.fmt;
         let mut c = self.pass.as_ref().unwrap().c;
         if height_of(st) > self.surfs[c].h {
@@ -638,6 +685,8 @@ impl Gpu {
         }
         // Stencil : reflet de l'alpha tenu par le processeur graphique, refait s'il le faut.
         let (mut f0, mut f1, mut sref) = (plan.f0, 0, 0);
+        // L'alpha de l'image ne suivra plus après ce tracé (noté à la fin : d'ici là il peut être refait).
+        let mut stale = false;
         let mut sten = |s: &Sten| {
             f0 |= F_STENCIL | s.func << F_SFUNC_SHIFT | s.ops[0] << F_SFAIL_SHIFT | s.ops[1] << F_ZFAIL_SHIFT;
             f1 = s.ops[2] | s.rmask << 8 | s.wmask << 16;
@@ -653,17 +702,25 @@ impl Gpu {
                     self.mirror(c, d);
                 }
                 sten(s);
-                if !s.direct && !self.fault(5) {
-                    self.surfs[c].alpha_ok = false;
-                }
+                stale = !s.direct && !self.fault(5);
             } else if valid {
                 if s.exact {
                     sten(s);
                 } else {
+                    // Le reflet est abandonné : l'alpha doit d'abord être juste partout.
+                    if !self.surfs[c].alpha_ok {
+                        self.break_pass(st);
+                        self.fix_alpha(c);
+                    }
                     self.surfs[c].stencil_in = None;
                 }
             }
         } else if plan.clear && plan.clear_alpha && fmt != 0 {
+            // L'effacement écrit l'alpha lui-même et peut abandonner le reflet (alpha qui varie) : alpha d'abord juste.
+            if !self.surfs[c].alpha_ok && !self.fault(28) {
+                self.break_pass(st);
+                self.fix_alpha(c);
+            }
             if let Some(d) = self.surfs[c].stencil_in {
                 if self.pass_depth() == d && !self.fault(6) {
                     sten(&Sten { func: 1, ops: [0, 0, 2], rmask: 0xFF, wmask: 0xFF, ..Default::default() });
@@ -712,6 +769,10 @@ impl Gpu {
                             let h = self.surfs[s].h.max(1);
                             self.grow(s, h);
                         }
+                        // Même mémoire que l'image où l'on dessine, vue sous un autre format : refaite d'après
+                        // elle à chaque commande de tracé (voir `ready`).
+                        let (rs, rc) = (self.surfs[s].range(), self.surfs[c].range());
+                        feedback = self.surfs[s].compat(&self.surfs[c]) && rs.0 < rc.1 && rc.0 < rs.1;
                         self.ready(s);
                         surf = Some((s, false));
                     }
@@ -731,9 +792,42 @@ impl Gpu {
             bgs[0] = Some(self.white.clone());
             bgs[1] = bgs[0].clone();
         }
+        // Mélange exact : rectangle d'un traitement d'image (texture dessinée ou aucune) ; le mélange est calculé
+        // par le programme d'après une copie de l'image, faite une fois par commande de tracé et comptée par image
+        // affichée. Le mélange du matériel, à une unité près, suffit ailleurs.
+        let (mut m1, mut two, mut fix, mut bc, mut dst) = (plan.m1, plan.two && rect, plan.fix, plan.bc, None);
+        if let (Some((sf, df, eq)), true) = (plan.exact, rect && (surf.is_some() || st.tex.is_none()) && self.hw_blend_cmd != cmd && !self.o.no_exact) {
+            if self.pass.as_ref().unwrap().fb_cmd != cmd && self.exact_left > 0 {
+                self.exact_left -= 1;
+                self.break_pass(st);
+                if !self.surfs[c].alpha_ok {
+                    self.fix_alpha(c);
+                }
+                self.snapshot(c);
+                self.pass.as_mut().unwrap().fb_cmd = cmd;
+            }
+            if self.pass.as_ref().unwrap().fb_cmd == cmd {
+                m1 = EXACT | sf << 16 | df << 20 | eq << 24 | plan.m1 & AOUT;
+                if st.dither.is_some() && self.k == 1 {
+                    m0 |= DITHER;
+                }
+                f0 &= !(7 << F_OP_SHIFT | 7 << F_SRC_SHIFT | 7 << F_DST_SHIFT);
+                (two, fix, bc) = (false, st.fix, u32::MAX);
+                dst = Some(self.surf_group(c, false, true).0);
+            }
+        }
         // Profondeur attachée (après les ruptures de passe ci-dessus, qui la détachent).
         if plan.uses_depth || f0 & F_STENCIL != 0 {
             self.pass_depth();
+        }
+        if stale {
+            self.surfs[c].alpha_ok = false;
+        }
+        if self.fault(14) {
+            f0 &= !F_ZWRITE;
+        }
+        if self.fault(16) {
+            m0 &= !(CLAMP_U | CLAMP_V);
         }
         // Bloc d'uniformes.
         let s = &self.surfs[c];
@@ -742,40 +836,52 @@ impl Gpu {
         u[0] = f(2.0 / s.w as f32);
         u[1] = f(2.0 / s.h as f32);
         u[2] = f(self.k as f32);
+        u[3] = f(surf.map_or(3, |(x, _)| self.surfs[x].fmt) as f32);
         u[4] = f(st.zmin as f32);
         u[5] = f(st.zmax as f32);
         u[6] = f(plan.alpha_out);
         u[8] = m0;
-        u[9] = plan.m1;
+        let m1 = m1 | if two { DPOS } else { 0 };
+        u[9] = m1;
         u[12..16].copy_from_slice(&plan.test);
         u[16] = st.fog_col & 0xFF_FFFF;
         u[17] = st.env & 0xFF_FFFF;
-        u[18] = plan.fix.0 & 0xFF_FFFF;
-        u[19] = plan.fix.1 & 0xFF_FFFF;
+        u[18] = fix.0 & 0xFF_FFFF;
+        u[19] = fix.1 & 0xFF_FFFF;
+        if self.fault(15) {
+            u[12] = u[12].wrapping_add(1) & 255;
+        }
+        if self.fault(20) {
+            u[16] = u[16].swap_bytes() >> 8;
+        }
         for i in 0..4 {
             u[20 + i] = f(ftex[i]);
         }
         if let Some(m) = &st.dither {
             for i in 0..16 {
-                u[24 + i] = m[i] as i32 as u32;
+                u[24 + i] = m[if self.fault(11) { i % 4 * 4 + i / 4 } else { i }] as i32 as u32;
             }
         }
-        if std::env::var("PSP_GPU_DEBUG").is_ok_and(|v| !v.is_empty()) {
-            use std::sync::Mutex;
-            static SEEN: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
-            let line = format!("fb {:08x}/{} fmt{} z {:08x}/{} sc {:?} key {:08x} {:08x} {:08x} {:08x} fix {:06x} {:06x} test {:x?} ftex {:?} surf {:?} tex {:?} blend {:?} sten {:?} at {:?} ct {:?} thr {} clear {} mask {:08x}", st.fb, st.fb_stride, st.fmt, st.zb, st.zb_stride, st.sc, m0, plan.m1, f0, f1, plan.fix.0, plan.fix.1, plan.test, ftex, surf, st.tex.as_ref().map(|i| (i.levels[0].w, i.levels[0].h, i.levels.len())), st.blend, st.stencil, st.atest, st.ctest, st.through, st.clear, st.mask);
-            let mut g = SEEN.lock().unwrap();
-            if g.get_or_insert_with(Default::default).insert(line.clone()) {
-                eprintln!("DERIVE f{} {}", self.frame_no, line);
-            }
-        }
+        super::dbg(|| {
+            format!("fb {:08x}/{} fmt{} z {:08x}/{} sc {:?} key {:08x} {:08x} {:08x} {:08x} fix {:06x} {:06x} test {:x?} ftex {:?} surf {:?} tex {:?} blend {:?} sten {:?} at {:?} ct {:?} thr {} clear {} mask {:08x}", st.fb, st.fb_stride, st.fmt, st.zb, st.zb_stride, st.sc, m0, plan.m1, f0, f1, plan.fix.0, plan.fix.1, plan.test, ftex, surf, st.tex.as_ref().map(|i| (i.levels[0].w, i.levels[0].h, i.levels.len())), st.blend, st.stencil, st.atest, st.ctest, st.through, st.clear, st.mask)
+        });
+        let fault12 = self.fault(12) as u32;
         let pass = self.pass.as_mut().unwrap();
         let uni = (pass.unis.len() / UNI) as u32;
-        pass.unis.extend_from_slice(bytemuck::cast_slice(&u));
-        let x1 = (st.sc.2 as u32 + 1).min(s.w);
+        // Un bloc par filtre (le programme général y lit son réglage), puis ceux du second tracé.
+        let nlin = if m0 & 3 != 0 { 2 } else { 1 };
+        for m in if two { vec![m1, DNEG] } else { vec![m1] } {
+            for l in 0..nlin {
+                u[8] = m0 | l * LINEAR;
+                u[9] = m;
+                pass.unis.extend_from_slice(bytemuck::cast_slice(&u));
+            }
+        }
+        let uni2 = two.then_some(uni + nlin);
+        let x1 = (st.sc.2 as u32 + (fault12 == 0) as u32).min(s.w);
         let y1 = (st.sc.3 as u32 + 1).min(s.h);
         let sc = [(st.sc.0 as u32).min(x1), (st.sc.1 as u32).min(y1), x1, y1];
-        pass.cur = Some(Cur { st: st.clone(), cmd, plan, key: [m0, plan.m1, f0, f1], uni, bgs, surf, levels, sc, sref, feedback });
+        pass.cur = Some(Cur { st: st.clone(), cmd, plan, key: [m0, m1, f0, f1], uni, uni2, rect, dst, ebox: [0; 4], bc, bgs, surf, levels, sc, sref, feedback });
     }
 
     /// Primitive ajoutée à la passe avec le réglage courant.
@@ -787,21 +893,24 @@ impl Gpu {
         let v0 = (pass.verts.len() as u64 / VSIZE) as u32;
         let o = &mut pass.verts;
         // Niveau de la texture et filtre, constants sur la primitive comme en logiciel.
-        let lin = if p.lod > 0.0 { st.min_linear } else { st.mag_linear };
+        // Lignes et points : toujours le niveau 0 et le filtre d'agrandissement, comme en logiciel.
+        let plod = if matches!(p.kind, Kind::Line | Kind::Point) { 0.0 } else { p.lod };
+        let lin = if plod > 0.0 { st.min_linear } else { st.mag_linear };
         let mut lod = 0.0;
-        if p.lod > 0.0 && st.mip != 0 && st.tex.as_ref().is_some_and(|i| i.levels.len() > 1) {
+        if plod > 0.0 && st.mip != 0 && st.tex.as_ref().is_some_and(|i| i.levels.len() > 1) {
             let n = st.tex.as_ref().unwrap().levels.len();
             if st.mip == 2 {
-                let l = p.lod.min((n - 1) as f32);
+                let l = plod.min((n - 1) as f32);
                 let (a, f) = (l as usize, ((l - l.floor()) * 16.0) as u32);
                 let f = if a + 1 >= n.min(cur.levels as usize) { 0 } else { f };
                 lod = a.min(cur.levels as usize - 1) as f32 + f as f32 / 16.0;
             } else {
-                lod = ((p.lod + 0.5) as usize).min(n - 1).min(cur.levels as usize - 1) as f32;
+                lod = ((plod + 0.5) as usize).min(n - 1).min(cur.levels as usize - 1) as f32;
             }
         }
         let zq = |z: f32| z.clamp(0.0, 65535.0) as u32 as f32;
         let mut sref = cur.sref;
+        let mut unsync = false;
         // Rectangle de pixels touchés (pixels de la console).
         let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
         let quad = |o: &mut Vec<u8>, xa: f32, ya: f32, xb: f32, yb: f32, z: f32, uv: [[f32; 2]; 4], c: u32, s: u32, f: f32| {
@@ -815,7 +924,7 @@ impl Gpu {
                 let v = &p.v;
                 let flat = v[0].z == v[1].z && v[0].z == v[2].z;
                 for (i, a) in v.iter().enumerate() {
-                    let z = if flat && fault != 10 { zq(a.z) } else { a.z };
+                    let z = if flat { zq(a.z) } else { a.z };
                     let _ = i;
                     vtx(o, a.x as f32 / 16.0, a.y as f32 / 16.0, z, a.u, a.v, a.q, a.c, a.s, a.f, lod);
                     x0 = x0.min((a.x + 7) >> 4);
@@ -825,6 +934,8 @@ impl Gpu {
                 }
                 if cur.plan.clear {
                     sref = quanta(v[2].c >> 24, st.fmt);
+                    // Alpha qui varie dans le triangle : une seule référence de stencil ne peut pas le suivre.
+                    unsync = v.iter().any(|a| quanta(a.c >> 24, st.fmt) != sref);
                 }
             }
             Kind::Rect => {
@@ -842,18 +953,19 @@ impl Gpu {
                 } else {
                     [[ua, va], [ub, va], [ua, vb], [ub, vb]]
                 };
-                quad(o, xa as f32 / 16.0, ya as f32 / 16.0, xb as f32 / 16.0, yb as f32 / 16.0, zq(b.z), uv, b.c, b.s, b.f);
+                quad(o, xa as f32 / 16.0, ya as f32 / 16.0, xb as f32 / 16.0, yb as f32 / 16.0, zq(b.z), uv, if fault == 10 { a.c } else { b.c }, b.s, b.f);
                 (x0, y0, x1, y1) = ((xa + 7) >> 4, (ya + 7) >> 4, (xb + 7) >> 4, (yb + 7) >> 4);
                 if cur.plan.clear {
-                    sref = quanta(b.c >> 24, st.fmt);
+                    sref = if fault == 13 { b.c >> 24 } else { quanta(b.c >> 24, st.fmt) };
                 }
             }
             Kind::Line => {
                 // Mêmes pixels que le dessin logiciel, un carré par pixel.
                 let (a, b) = (p.v[0], p.v[1]);
+                unsync = cur.plan.clear && !p.flat && quanta(a.c >> 24, st.fmt) != quanta(b.c >> 24, st.fmt);
                 let (dx, dy) = (b.x - a.x, b.y - a.y);
                 let n = (dx.abs().max(dy.abs()) >> 4).max(1);
-                for i in 0..n {
+                for i in (fault == 23) as i32..n {
                     let t = i as f32 / n as f32;
                     let (x, y) = ((a.x as f32 + dx as f32 * t) as i32 >> 4, (a.y as f32 + dy as f32 * t) as i32 >> 4);
                     if y < st.sc.1 || y > st.sc.3 || x < st.sc.0 || x > st.sc.2 {
@@ -879,7 +991,7 @@ impl Gpu {
             }
             Kind::Point => {
                 let a = p.v[0];
-                let (x, y) = (a.x >> 4, a.y >> 4);
+                let (x, y) = (if fault == 24 { (a.x + 8) >> 4 } else { a.x >> 4 }, a.y >> 4);
                 if y < st.sc.1 || y > st.sc.3 || x < st.sc.0 || x > st.sc.2 {
                     return;
                 }
@@ -901,6 +1013,12 @@ impl Gpu {
             return;
         }
         join(&mut pass.bbox, r);
+        if unsync && cur.plan.clear_alpha {
+            self.surfs[pass.c].stencil_in = None;
+        }
+        if cur.dst.is_some() {
+            join(&mut cur.ebox, r);
+        }
         if cur.plan.writes_depth {
             join(&mut pass.zbox, r);
             pass.depth_written = true;
@@ -928,13 +1046,24 @@ impl Gpu {
         let pass = self.pass.as_mut().unwrap();
         let cur = pass.cur.as_ref().unwrap();
         let (bg, bg_id) = cur.bgs[slot].clone().unwrap();
+        let lu = (key[0] & LINEAR != 0) as u32;
+        let uni = cur.uni + lu;
+        if let Some(u2) = cur.uni2 {
+            // Chaque rectangle : mélange, puis part négative du tramage retranchée (image − source).
+            let f = key[2];
+            let f0 = 3 << F_OP_SHIFT | 6 << F_DST_SHIFT | (f >> F_MASK_SHIFT & 7) << F_MASK_SHIFT | f & 7 << F_ZFUNC_SHIFT | if f & F_STENCIL != 0 { F_STENCIL | f & 7 << F_SFUNC_SHIFT } else { 0 };
+            let key2 = [key[0], DNEG, f0, key[3] & 0xFF00];
+            pass.draws.push(Draw { key, uni, bg: bg.clone(), bg_id, sc, sref, bc: cur.bc, dst: None, v0, n });
+            pass.draws.push(Draw { key: key2, uni: u2 + lu, bg, bg_id, sc, sref, bc: u32::MAX, dst: None, v0, n });
+            return;
+        }
         if let Some(d) = pass.draws.last_mut() {
-            if d.key == key && d.uni == cur.uni && d.bg_id == bg_id && d.sc == sc && d.sref == sref && d.v0 + d.n == v0 {
+            if d.key == key && d.uni == uni && d.bg_id == bg_id && d.sc == sc && d.sref == sref && d.v0 + d.n == v0 {
                 d.n += n;
                 return;
             }
         }
-        pass.draws.push(Draw { key, uni: cur.uni, bg, bg_id, sc, sref, bc: cur.plan.bc, v0, n });
+        pass.draws.push(Draw { key, uni, bg, bg_id, sc, sref, bc: cur.bc, dst: cur.dst.clone(), v0, n });
     }
 
     /// Passe en cours encodée.
@@ -949,7 +1078,7 @@ impl Gpu {
         }
         let t0 = std::time::Instant::now();
         let c = pass.c;
-        super::dbg(|| format!("pass c {c} d {:?} draws {} fc {} bbox {:?} zbox {:?}", pass.d, pass.draws.len(), pass.fc.is_some(), pass.bbox, pass.zbox));
+        super::dbg(|| format!("pass c {c} d {:?} draws {} fc {} bbox {:?} zbox {:?} ; surfaces {:?}", pass.d, pass.draws.len(), pass.fc.is_some(), pass.bbox, pass.zbox, self.surfs.iter().map(|s| format!("{:06x}/{} f{} {}x{} v{} d{:?}", s.addr, s.stride, s.fmt, s.w, s.h, s.valid as u8, s.dirty)).collect::<Vec<_>>()));
         // Profondeur : remise à jour depuis la mémoire, sauf si la passe commence par l'effacer.
         let mut up_depth = None;
         if let Some(d) = pass.d {
@@ -985,10 +1114,10 @@ impl Gpu {
         };
         let (zl, sl, store) = match (real, pass.fc) {
             (false, _) => (wgpu::LoadOp::Clear(0.0), wgpu::LoadOp::Clear(0), wgpu::StoreOp::Discard),
-            (true, Some(Fc { depth: Some(z), color })) => (wgpu::LoadOp::Clear(z as f32 / 65535.0), wgpu::LoadOp::Clear(color >> 24), wgpu::StoreOp::Store),
+            (true, Some(Fc { depth: Some(z), color })) => (wgpu::LoadOp::Clear(if self.fault(3) { 0.0 } else { z as f32 / 65535.0 }), wgpu::LoadOp::Clear(if self.fault(25) { 0 } else { color >> 24 }), wgpu::StoreOp::Store),
             (true, _) => (wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store),
         };
-        let (vbuf, ubg) = (self.vbuf.clone(), self.ubg.clone());
+        let (vbuf, ubg, white) = (self.vbuf.clone(), self.ubg.clone(), self.white.0.clone());
         {
             let mut rp = self.encoder().begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -1004,6 +1133,7 @@ impl Gpu {
                 rp.draw(0..3, 0..1);
             }
             rp.set_vertex_buffer(0, vbuf.slice(vbase..));
+            rp.set_bind_group(2, &white, &[]);
             let (mut last_key, mut last_bg, mut last_uni, mut last_bc) = (None, u32::MAX, u32::MAX, u32::MAX);
             for (d, pipe) in pass.draws.iter().zip(&pipes) {
                 let (w, h) = ((d.sc[2] - d.sc[0]) * k, (d.sc[3] - d.sc[1]) * k);
@@ -1027,6 +1157,9 @@ impl Gpu {
                     let f = |x: u32| ((x & 255) as f64 * 2.0 + 1.0) / 512.0;
                     rp.set_blend_constant(wgpu::Color { r: f(d.bc), g: f(d.bc >> 8), b: f(d.bc >> 16), a: 0.0 });
                     last_bc = d.bc;
+                }
+                if let Some(g) = &d.dst {
+                    rp.set_bind_group(2, g, &[]);
                 }
                 rp.set_scissor_rect(d.sc[0] * k, d.sc[1] * k, w, h);
                 rp.set_stencil_reference(d.sref);

@@ -394,15 +394,6 @@ impl Machine for Psp {
         }
         self.run_to_vblank();
         self.frames += 1;
-        if let Ok(v) = std::env::var("PSP_DUMP_VRAM") {
-            let mut it = v.split(':');
-            if it.next().and_then(|x| x.parse::<u64>().ok()) == Some(self.frames) {
-                if let Some(g) = self.ge.gpu.as_mut() {
-                    g.sync_all();
-                }
-                let _ = std::fs::write(it.next().unwrap_or("vram.bin"), self.ge.mem.slice(0x0400_0000, 0x20_0000));
-            }
-        }
         self.present();
     }
     fn frame(&self) -> &[u32] {

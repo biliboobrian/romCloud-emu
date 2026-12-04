@@ -90,6 +90,8 @@ pub(super) enum Step {
     List(Vec<u32>),
     /// Écriture du programme en mémoire vidéo.
     Poke(u32, Vec<u8>),
+    /// De même par mots de 1, 2 ou 4 octets (écritures pures : `w8`, `w16`, `w32`).
+    Store(u32, u32, Vec<u8>),
     /// Lecture du programme : les octets lus sont comparés.
     Peek(u32, u32),
 }
@@ -127,6 +129,8 @@ pub(super) struct Fam {
     /// Triangles (sinon rectangles seulement).
     pub tris: bool,
     pub flat_z: bool,
+    /// Réglages choisis parmi ceux que le processeur graphique fait lui-même (peu de repli logiciel).
+    pub hw: bool,
 }
 
 pub(super) struct Make<'a> {
@@ -312,18 +316,27 @@ impl<'a> Make<'a> {
         if k.stencil && r.p(60) {
             c(0x24, r.p(75) as u32);
             let (x, y) = (r.u() & 255, r.u() & 255);
-            c(0xDC, r.n(8) | r.of(&[0, 1, 0x80, 0xFF, 0x7F, 0x88, x]) << 8 | r.of(&[0xFF, 0xFF, 0xFF, 0xF0, 0x80, y]) << 16);
-            let op = |r: &mut Rng| r.of(&[0, 0, 1, 2, 2, 3, 4, 5]);
-            c(0xDD, op(r) | op(r) << 8 | op(r) << 16);
+            if k.hw {
+                // Références que tous les formats gardent, opérations surtout à la réussite.
+                c(0xDC, r.of(&[1, 1, 1, 2, 3, 4, 5, 6, 7, 0]) | r.of(&[0, 0xFF, 0xFF]) << 8 | r.of(&[0xFF, 0xFF, 0xFF, 0x80, y]) << 16);
+                let op = |r: &mut Rng| r.of(&[0, 1, 2, 2, 3]);
+                let keep = |r: &mut Rng| if r.p(85) { 0 } else { r.of(&[1, 2, 3]) };
+                c(0xDD, keep(r) | keep(r) << 8 | op(r) << 16);
+            } else {
+                c(0xDC, r.n(8) | r.of(&[0, 1, 0x80, 0xFF, 0x7F, 0x88, x]) << 8 | r.of(&[0xFF, 0xFF, 0xFF, 0xF0, 0x80, y]) << 16);
+                let op = |r: &mut Rng| r.of(&[0, 0, 1, 2, 2, 3, 4, 5]);
+                c(0xDD, op(r) | op(r) << 8 | op(r) << 16);
+            }
         }
         if k.masks && r.p(40) {
-            let m = |r: &mut Rng| r.of(&[0, 0, 0, 0xFF, 0xFF, 0x0F, 0x80]);
+            let hw = k.hw;
+            let m = |r: &mut Rng| if hw { r.of(&[0, 0, 0, 0xFF]) } else { r.of(&[0, 0, 0, 0xFF, 0xFF, 0x0F, 0x80]) };
             c(0xE8, m(r) | m(r) << 8 | m(r) << 16);
             c(0xE9, if fmt == 0 { 0 } else { m(r) });
         }
         if k.logic && r.p(50) {
             c(0x28, r.p(70) as u32);
-            c(0xE6, r.n(16));
+            c(0xE6, if k.hw { r.of(&[0, 3, 3, 5, 10, 12, 15]) } else { r.n(16) });
         }
         if k.dither && r.p(50) {
             c(0x20, r.p(70) as u32);
@@ -380,6 +393,25 @@ impl<'a> Make<'a> {
         self.c(0x12, 3 | 7 << 2 | 3 << 7 | (self.through as u32) << 23);
         self.c(0x10, (at >> 24) << 16);
         self.c(0x01, at & 0xFF_FFFF);
+    }
+    /// Effacement de toute l'image (un rectangle, ou deux côte à côte), drapeaux au hasard.
+    pub fn full_clear(&mut self) {
+        let (tw, th) = (self.target.3 as f32, self.target.4 as f32);
+        let flags = self.r.of(&[7, 7, 7, 3, 1, 5, 6]);
+        self.c(0xD3, 1 | flags << 8);
+        self.c(0xD4, 0);
+        self.c(0xD5, (self.target.3 - 1) | (self.target.4 - 1) << 10);
+        let (col, z) = (self.r.u(), self.r.f(0.0, 65535.0).floor());
+        let cut = if self.r.p(40) { (self.r.n(self.target.3 - 2) + 1) as f32 } else { tw };
+        let mut v = vec![(0.0, 0.0, z, 0.0, 0.0, col), (cut, th, z, 0.0, 0.0, col)];
+        if cut < tw {
+            v.extend_from_slice(&[(cut, 0.0, z, 0.0, 0.0, col), (tw, th, z, 0.0, 0.0, col)]);
+        }
+        let was = std::mem::replace(&mut self.through, true);
+        self.verts(&v);
+        self.c(0x04, v.len() as u32 | 6 << 16);
+        self.through = was;
+        self.c(0xD3, 0);
     }
     /// Primitives au hasard de la famille.
     pub fn prims(&mut self, k: &Fam) {
@@ -473,6 +505,9 @@ pub(super) fn scene(r: &mut Rng, k: &Fam) -> (Vec<Step>, Vec<(u32, Vec<u8>)>, u3
                 in_rt = false;
             }
         }
+        if k.clear && m.r.p(15) {
+            m.full_clear();
+        }
         m.state(k);
         if k.rtt && m.r.p(35) {
             // Texture tirée d'une image dessinée : l'autre, ou celle où l'on dessine.
@@ -539,7 +574,8 @@ pub(super) fn scene(r: &mut Rng, k: &Fam) -> (Vec<Step>, Vec<(u32, Vec<u8>)>, u3
                 m.steps.push(Step::Peek(at, n));
             } else {
                 let seed = m.r.u();
-                m.steps.push(Step::Poke(at, (0..n).map(|i| (i.wrapping_mul(seed | 1) >> 5) as u8).collect()));
+                let data = (0..n).map(|i| (i.wrapping_mul(seed | 1) >> 5) as u8).collect();
+                m.steps.push(if n <= 64 { Step::Store(at, [4, 4, 2, 1][(seed >> 9 & 3) as usize], data) } else { Step::Poke(at, data) });
             }
         }
     }
@@ -561,6 +597,8 @@ pub(super) struct Diff {
     pub peek_diff: u64,
     pub soft: u64,
     pub prims: u64,
+    /// Pixels dont le stencil du processeur graphique ne reflète pas l'alpha.
+    pub mirror: u64,
 }
 
 impl Diff {
@@ -578,14 +616,15 @@ impl Diff {
         self.peeks += o.peeks;
         self.peek_diff += o.peek_diff;
         self.soft += o.soft;
+        self.mirror += o.mirror;
         self.prims += o.prims;
     }
     pub fn say(&self, name: &str) -> String {
         let p = |n: u64, d: u64| n as f64 * 100.0 / d.max(1) as f64;
         format!(
-            "{name} : {} pixels, écart > 0 : {:.4} %, > 1 : {:.4} %, > 2 : {:.4} %, > 4 : {:.4} %, > 8 : {:.4} %, > 16 : {:.4} %, > 64 : {:.4} %, max {} ; profondeur > 0 : {:.4} %, > 1 : {:.4} %, max {} ; lectures différentes {} / {} ; primitives {} dont {} en logiciel",
+            "{name} : {} pixels, écart > 0 : {:.4} %, > 1 : {:.4} %, > 2 : {:.4} %, > 4 : {:.4} %, > 8 : {:.4} %, > 16 : {:.4} %, > 64 : {:.4} %, max {} ; profondeur > 0 : {:.4} %, > 1 : {:.4} %, max {} ; lectures différentes {} / {} ; primitives {} dont {} en logiciel ; reflets faux {}",
             self.pixels, p(self.over[0], self.pixels), p(self.over[1], self.pixels), p(self.over[2], self.pixels), p(self.over[3], self.pixels), p(self.over[4], self.pixels), p(self.over[5], self.pixels), p(self.over[7], self.pixels), self.max,
-            p(self.zover[0], self.zpixels), p(self.zover[1], self.zpixels), self.zmax, self.peek_diff, self.peeks, self.prims, self.soft
+            p(self.zover[0], self.zpixels), p(self.zover[1], self.zpixels), self.zmax, self.peek_diff, self.peeks, self.prims, self.soft, self.mirror
         )
     }
 }
@@ -636,6 +675,18 @@ pub(super) fn play(a: &mut Rig, b: &mut Rig, steps: &[Step], blobs: &[(u32, Vec<
                     rig.cpu.slice(*at, data.len() as u32).copy_from_slice(data);
                 }
             }
+            Step::Store(at, size, data) => {
+                for rig in [&mut *a, &mut *b] {
+                    for (i, c) in data.chunks(*size as usize).enumerate() {
+                        let at = *at + i as u32 * *size;
+                        match c.len() {
+                            1 => rig.cpu.w8(at, c[0]),
+                            2 => rig.cpu.w16(at, u16::from_le_bytes([c[0], c[1]])),
+                            _ => rig.cpu.w32(at, u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+                        }
+                    }
+                }
+            }
             Step::Peek(at, n) => {
                 let (x, y) = (a.cpu.slice(*at, *n).to_vec(), b.cpu.slice(*at, *n).to_vec());
                 d.peeks += 1;
@@ -644,6 +695,17 @@ pub(super) fn play(a: &mut Rig, b: &mut Rig, steps: &[Step], blobs: &[(u32, Vec<
         }
     }
     a.sync();
+    // Le stencil tenu par le processeur graphique doit refléter l'alpha de son image.
+    if let Some(g) = b.ge.gpu.as_mut() {
+        for c in 0..8 {
+            if let Some((n, f)) = g.mirror_check(c) {
+                if n != 0 && d.mirror == 0 && std::env::var("PSP_TEST_EACH").is_ok() {
+                    eprintln!("  stencil différent de l'alpha : {n} pixels, premier {f:?}");
+                }
+                d.mirror += n as u64;
+            }
+        }
+    }
     b.sync();
     if let Some(g) = b.ge.gpu.as_ref() {
         d.soft = g.stats.soft - p0.0;
@@ -734,12 +796,13 @@ pub(super) fn campaign(name: &str, o: &Opts, k: u32, seed: u64, count: usize, fa
         if d.over[0] + d.zover[0] > worst.0 {
             worst = (d.over[0] + d.zover[0], i);
         }
-        if std::env::var("PSP_TEST_EACH").is_ok() && d.over[0] + d.zover[0] + d.peek_diff > 0 {
+        if std::env::var("PSP_TEST_EACH").is_ok() && d.over[0] + d.zover[0] + d.peek_diff + d.mirror > 0 {
             eprintln!("  scène {i} (format {fmt}) : {}", d.say(""));
         }
         total.add(&d);
     }
     eprintln!("{} (pire scène : {})", total.say(name), worst.1);
+    assert!(total.mirror == 0 || o.fault != 0, "{name} : le stencil ne reflète plus l'alpha ({} pixels)", total.mirror);
     Some(total)
 }
 
@@ -755,7 +818,7 @@ fn zpart(d: &Diff, i: usize) -> f64 {
     d.zover[i] as f64 * 100.0 / d.zpixels.max(1) as f64
 }
 
-const UNI_8888: Fam = Fam { fmt: Some(3), tex: 0, linear: false, mips: false, blend: 0, tests: false, stencil: false, masks: false, logic: false, dither: false, fog: false, depth: true, persp: false, gouraud: false, clear: true, lines: false, rtt: false, xfer: false, cpu: false, tris: true, flat_z: true };
+const UNI_8888: Fam = Fam { fmt: Some(3), tex: 0, linear: false, mips: false, blend: 0, tests: false, stencil: false, masks: false, logic: false, dither: false, fog: false, depth: true, persp: false, gouraud: false, clear: true, lines: false, rtt: false, xfer: false, cpu: false, tris: true, flat_z: true, hw: false };
 
 #[test]
 fn uni() {
@@ -782,24 +845,55 @@ fn tests_stencil_masques() {
 }
 
 #[test]
+fn stencil_materiel() {
+    // Les mêmes, parmi les réglages que le processeur graphique fait lui-même : stencil tenu dans la profondeur,
+    // alpha écrit avec la couleur, effacements entiers ; exact, et le stencil reste le reflet de l'alpha.
+    let k = Fam { fmt: None, tex: 1, tris: true, tests: true, stencil: true, masks: true, logic: true, lines: true, dither: true, hw: true, ..UNI_8888 };
+    let Some(d) = campaign("stencil (matériel)", &opts(), 1, 12, 400, &k) else { return };
+    assert!(d.over[0] == 0 && d.zover[0] == 0, "{}", d.say("stencil (matériel)"));
+    assert!(d.soft * 5 < d.prims, "trop de repli logiciel : {}", d.say("stencil (matériel)"));
+}
+
+#[test]
+fn stencil_et_melange() {
+    // Stencil et mélange ensemble (dont les facteurs tirés de l'image), 8888 : écarts du mélange du matériel
+    // seulement — une unité par couche (arrondi à 1/1024 près que le matériel ne tient pas), qui s'ajoutent
+    // d'une couche à l'autre.
+    let k = Fam { fmt: Some(3), tex: 1, tris: true, tests: true, stencil: true, blend: 2, hw: true, ..UNI_8888 };
+    let Some(d) = campaign("stencil et mélange", &opts(), 1, 13, 300, &k) else { return };
+    assert!(d.max <= 8 && part(&d, 2) < 0.05 && d.zover[0] == 0, "{}", d.say("stencil et mélange"));
+}
+
+#[test]
 fn melange_8888() {
-    // Tous les facteurs et équations, couleurs unies, image en 8888 : écart de 1 au plus (terme de source nul
-    // ou facteur tiré de l'image).
+    // Tous les facteurs et équations, triangles et rectangles unis, image en 8888. Mélange du matériel : une
+    // unité par couche, sommée sur les couches superposées (au plus 8 ici, moins de 0,2 % des pixels au-delà de 1).
     let k = Fam { blend: 2, stencil: true, tests: true, ..UNI_8888 };
     let Some(d) = campaign("mélange 8888", &opts(), 1, 4, 300, &k) else { return };
-    assert!(d.max <= 1 && d.zover[0] == 0, "{}", d.say("mélange 8888"));
-    assert!(part(&d, 0) < 1.0, "{}", d.say("mélange 8888"));
+    assert!(d.max <= 8 && part(&d, 1) < 0.2 && part(&d, 0) < 5.0 && d.zover[0] == 0, "{}", d.say("mélange 8888"));
+}
+
+#[test]
+fn melange_exact() {
+    // Rectangles sans texture (traitements d'image) : le mélange est calculé par le programme d'après une copie
+    // de l'image — exact, tous formats, tous facteurs et équations, tramage et stencil compris. (Les essais
+    // n'ont pas la limite de copies par image affichée.)
+    let k = Fam { fmt: None, blend: 2, dither: true, stencil: true, tests: true, tris: false, hw: true, ..UNI_8888 };
+    let Some(d) = campaign("mélange exact", &opts(), 1, 14, 300, &k) else { return };
+    assert!(d.over[0] == 0 && d.zover[0] == 0, "{}", d.say("mélange exact"));
 }
 
 #[test]
 fn melange_16_bits() {
-    // Images en 16 bits : la couleur mélangée garde 8 bits ici ; écart d'un pas du format (8, ou 16 en 4444)
-    // plus le tramage (7) et ce qui s'accumule de mélange en mélange.
+    // Images en 16 bits, triangles mélangés et tramés : le matériel mélange sur 8 bits et l'image n'est ramenée
+    // aux bits du format qu'à la lecture ; le tramage est ajouté à la source. Exact pour une couche opaque ; pour
+    // des couches translucides superposées, un ou deux pas du format (8, ou 17 en 4444), et bien plus quand le
+    // facteur de source est la couleur de l'image (l'écart est multiplié à chaque couche).
     let k = Fam { blend: 1, dither: true, ..UNI_8888 };
     for (fmt, step) in [(0, 8), (1, 8), (2, 16)] {
         let Some(d) = campaign(&format!("mélange format {fmt}"), &opts(), 1, 5 + fmt as u64, 150, &Fam { fmt: Some(fmt), ..k }) else { return };
         assert!(d.zover[0] == 0, "{}", d.say("mélange 16 bits"));
-        assert!(part(&d, if step == 8 { 5 } else { 6 }) < 0.5, "{}", d.say("mélange 16 bits"));
+        assert!(part(&d, if step == 8 { 5 } else { 6 }) < 1.5 && part(&d, 0) < 12.0, "{}", d.say("mélange 16 bits"));
     }
 }
 
@@ -814,10 +908,20 @@ fn degrades_perspective() {
 
 #[test]
 fn textures_quelconques() {
-    // Triangles texturés, perspective, bilinéaire, niveaux : part bornée de pixels au-delà de 8.
+    // Triangles texturés, perspective, bilinéaire, niveaux, tests : à la résolution de la console les texels et
+    // les poids sont ceux du dessin logiciel ; reste l'interpolation des coordonnées (un texel voisin, un test
+    // alpha qui bascule sur un bord).
     let k = Fam { tex: 2, linear: true, mips: true, gouraud: true, persp: true, flat_z: false, tests: true, ..UNI_8888 };
     let Some(d) = campaign("textures quelconques", &opts(), 1, 9, 300, &k) else { return };
-    assert!(part(&d, 4) < 1.5 && part(&d, 6) < 0.5, "{}", d.say("textures quelconques"));
+    assert!(part(&d, 0) < 0.1 && part(&d, 5) < 0.005 && zpart(&d, 1) < 0.005, "{}", d.say("textures quelconques"));
+}
+
+#[test]
+fn bilineaire() {
+    // Rectangles en bilinéaire, tous formats : mêmes quatre texels, mêmes poids sur 4 bits.
+    let k = Fam { fmt: None, tex: 2, linear: true, mips: true, tris: false, tests: true, ..UNI_8888 };
+    let Some(d) = campaign("bilinéaire", &opts(), 1, 15, 300, &k) else { return };
+    assert!(part(&d, 0) < 0.1 && part(&d, 5) < 0.005, "{}", d.say("bilinéaire"));
 }
 
 #[test]
@@ -829,10 +933,101 @@ fn images_et_memoire() {
     assert!(d.over[0] == 0 && d.zover[0] == 0 && d.peek_diff == 0, "{}", d.say("images et mémoire"));
 }
 
+const TOUT: Fam = Fam { fmt: None, tex: 2, linear: true, mips: true, blend: 2, tests: true, stencil: true, masks: true, logic: true, dither: true, fog: true, depth: true, persp: true, gouraud: true, clear: true, lines: true, rtt: true, xfer: true, cpu: true, tris: true, flat_z: false, hw: true };
+const STENCIL_HW: Fam = Fam { fmt: None, tex: 1, tris: true, tests: true, stencil: true, masks: true, logic: true, lines: true, dither: true, hw: true, ..UNI_8888 };
+const MEMOIRE: Fam = Fam { fmt: None, tex: 1, tris: false, rtt: true, xfer: true, cpu: true, ..UNI_8888 };
+
 #[test]
 fn tout() {
-    // Tout à la fois : rien de grave (part bornée au-delà de 16).
-    let k = Fam { fmt: None, tex: 2, linear: true, mips: true, blend: 2, tests: true, stencil: true, masks: true, logic: true, dither: true, fog: true, depth: true, persp: true, gouraud: true, clear: true, lines: true, rtt: true, xfer: true, cpu: true, tris: true, flat_z: false };
-    let Some(d) = campaign("tout", &opts(), 1, 11, 300, &k) else { return };
-    assert!(part(&d, 5) < 3.0, "{}", d.say("tout"));
+    // Tout à la fois : rien de grave (part bornée au-delà de 16, mélanges en 16 bits compris).
+    let Some(d) = campaign("tout", &opts(), 1, 11, 300, &TOUT) else { return };
+    assert!(part(&d, 5) < 1.0, "{}", d.say("tout"));
+}
+
+#[test]
+fn stencil_et_memoire() {
+    // Stencil du matériel avec images dessinées, copies de blocs et accès du programme : exact, reflet tenu.
+    let k = Fam { rtt: true, xfer: true, cpu: true, lines: false, ..STENCIL_HW };
+    let Some(d) = campaign("stencil et mémoire", &opts(), 1, 16, 300, &k) else { return };
+    assert!(d.over[0] == 0 && d.zover[0] == 0 && d.peek_diff == 0, "{}", d.say("stencil et mémoire"));
+}
+
+#[test]
+fn programmes_et_replis() {
+    // Programme général seul, programmes par réglage seuls, sans deuxième sortie de mélange : mêmes résultats.
+    let melanges = Fam { fmt: None, tex: 2, linear: true, mips: true, tris: false, tests: true, blend: 2, dither: true, ..UNI_8888 };
+    let Some(base) = campaign("mélanges et filtres", &opts(), 1, 17, 150, &melanges) else { return };
+    for (name, o) in [("général", Opts { mode: 2, ..opts() }), ("par réglage", Opts { mode: 1, ..opts() }), ("sans deuxième sortie", Opts { no_dual: true, ..opts() })] {
+        let Some(d) = campaign(&format!("stencil (matériel), {name}"), &o, 1, 12, 150, &STENCIL_HW) else { return };
+        assert!(d.over[0] == 0 && d.zover[0] == 0, "{}", d.say(name));
+        let d = campaign(&format!("images et mémoire, {name}"), &o, 1, 10, 150, &MEMOIRE).unwrap();
+        assert!(d.over[0] == 0 && d.zover[0] == 0 && d.peek_diff == 0, "{}", d.say(name));
+        // Mélanges : les deux sortes de programmes donnent les mêmes images, au pixel près ; sans deuxième
+        // sortie, d'autres réglages passent par le dessin logiciel et l'écart reste borné.
+        let d = campaign(&format!("mélanges et filtres, {name}"), &o, 1, 17, 150, &melanges).unwrap();
+        if o.no_dual {
+            assert!(part(&d, 5) < 2.0, "{}", d.say(name));
+        } else {
+            assert!(d.over == base.over && d.max == base.max, "{} / {}", d.say(name), base.say("ordinaire"));
+        }
+    }
+}
+
+#[test]
+fn resolutions() {
+    // Résolution interne ×3 : le pixel relu est celui du centre, rectangles unis exacts. ×2 et ×4 : pas de pixel
+    // au centre (bords décalés d'un quart de pixel) ; tout doit rester borné et le reflet du stencil tenu.
+    let Some(d) = campaign("uni ×3", &opts(), 3, 1, 150, &Fam { fmt: None, tris: false, ..UNI_8888 }) else { return };
+    assert!(d.over[0] == 0 && d.zover[0] == 0, "{}", d.say("uni ×3"));
+    for k in [2, 4] {
+        let d = campaign(&format!("tout ×{k}"), &opts(), k, 11, 100, &TOUT).unwrap();
+        assert!(part(&d, 5) < 8.0, "{}", d.say("tout"));
+    }
+}
+
+#[test]
+fn fautes() {
+    // Fautes volontaires, une à la fois : chacune doit être vue par une famille au moins (écart, lecture du
+    // programme différente ou reflet du stencil faux pour les familles exactes ; nette hausse des pixels au-delà
+    // de 16 pour les deux familles à tolérance).
+    let fams: [(&str, Fam, u64, u64); 8] = [
+        ("uni", Fam { fmt: None, ..UNI_8888 }, 1, 0),
+        ("textures exactes", Fam { fmt: None, tex: 1, tris: false, tests: true, ..UNI_8888 }, 2, 0),
+        ("stencil (matériel)", STENCIL_HW, 12, 0),
+        ("tests, stencil, masques", Fam { hw: false, ..STENCIL_HW }, 3, 0),
+        ("images et mémoire", MEMOIRE, 10, 0),
+        ("stencil et mémoire", Fam { rtt: true, xfer: true, cpu: true, lines: false, ..STENCIL_HW }, 16, 0),
+        ("dégradés", Fam { gouraud: true, fog: true, persp: true, flat_z: false, ..UNI_8888 }, 8, 2000),
+        ("textures quelconques", Fam { tex: 2, linear: true, mips: true, gouraud: true, persp: true, flat_z: false, tests: true, ..UNI_8888 }, 9, 2000),
+    ];
+    let mut missed = Vec::new();
+    // PSP_FAUTES=6,28 : seulement celles-là (mise au point).
+    let only: Vec<u32> = std::env::var("PSP_FAUTES").map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    for fault in (1..=29).filter(|f| only.is_empty() || only.contains(f)) {
+        let o = Opts { fault, ..opts() };
+        let mut seen = None;
+        for (name, fam, seed, floor) in &fams {
+            let Some(d) = campaign(&format!("faute {fault}, {name}"), &o, 1, *seed, 80, fam) else { return };
+            let bad = if *floor == 0 { d.over[0] + d.zover[0] + d.peek_diff + d.mirror } else { d.over[5].saturating_sub(*floor) };
+            if bad > 0 {
+                seen = Some(*name);
+                break;
+            }
+        }
+        if seen.is_none() {
+            // Fautes des chemins rares de la mémoire : davantage de scènes.
+            for (name, fam, seed, _) in &fams[4..6] {
+                let d = campaign(&format!("faute {fault}, {name}, 3000 scènes"), &o, 1, *seed, 3000, fam).unwrap();
+                if d.over[0] + d.zover[0] + d.peek_diff + d.mirror > 0 {
+                    seen = Some(*name);
+                    break;
+                }
+            }
+        }
+        eprintln!("faute {fault} : {}", seen.map_or("PAS VUE".to_string(), |n| format!("vue par « {n} »")));
+        if seen.is_none() {
+            missed.push(fault);
+        }
+    }
+    assert!(missed.is_empty(), "fautes non vues : {missed:?}");
 }
