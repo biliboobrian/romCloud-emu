@@ -8,6 +8,7 @@ pub mod hd;
 pub mod ppu;
 pub mod recomp;
 pub mod spc;
+pub mod sdd1;
 pub mod spc_recomp;
 
 use std::path::{Path, PathBuf};
@@ -480,7 +481,7 @@ impl Machine for Snes {
 
     fn stats(&self) -> String {
         format!(
-            "{} ({}) : {} blocs du 65816 et {} du SPC700 exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; horloge {} cycles, SPC700 {} cycles",
+            "{} ({}) : {} blocs du 65816 et {} du SPC700 exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; horloge {} cycles, SPC700 {} cycles ; PC {:02X}{:04X}",
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
             self.blocks_run,
@@ -490,7 +491,9 @@ impl Machine for Snes {
             self.jit.compiled,
             if self.verify { format!(", {} différences avec l'interpréteur", self.mismatches) } else { String::new() },
             self.bus.clock,
-            self.bus.apu.total
+            self.bus.apu.total,
+            self.cpu.pb,
+            self.cpu.pc
         )
     }
 }

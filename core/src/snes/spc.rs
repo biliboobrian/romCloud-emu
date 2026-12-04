@@ -66,6 +66,8 @@ pub(crate) enum Boot {
     Off,
     /// Attente de 0xCC sur le port 0.
     Wait,
+    /// Bloc annoncé : attente de 0 sur le port 0 avant le premier octet.
+    Zero,
     /// Envoi d'un bloc : prochain index attendu.
     Transfer(u8),
 }
@@ -246,6 +248,12 @@ impl Apu {
                     self.boot_command(p0);
                 }
             }
+            Boot::Zero => {
+                if p0 == 0 {
+                    self.boot = Boot::Transfer(0);
+                    self.boot_step();
+                }
+            }
             Boot::Transfer(i) => {
                 if p0 == i {
                     let addr = self.boot_addr;
@@ -253,7 +261,9 @@ impl Apu {
                     self.boot_addr = addr.wrapping_add(1);
                     self.port_out[0] = i;
                     self.boot = Boot::Transfer(i.wrapping_add(1));
-                } else if p0 != self.boot_last && p0 != i.wrapping_sub(1) {
+                } else if (i.wrapping_sub(p0) as i8) < 0 {
+                    // Comme le programme de démarrage : une valeur « plus grande » que l'index attendu annonce un bloc.
+
                     self.boot_command(p0);
                 }
             }
@@ -274,7 +284,7 @@ impl Apu {
             self.sp = 0xEF;
             self.psw = 0x02;
         } else {
-            self.boot = Boot::Transfer(0);
+            self.boot = Boot::Zero;
         }
     }
 

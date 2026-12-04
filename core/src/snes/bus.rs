@@ -38,6 +38,8 @@ pub struct Dma {
 pub struct Bus {
     pub rom: Arc<Vec<u8>>,
     pub mapping: Mapping,
+    /// Puce S-DD1 de la cartouche.
+    pub sdd1: Option<crate::snes::sdd1::Sdd1>,
     pub sram: Vec<u8>,
     pub sram_dirty: bool,
     pub wram: Vec<u8>,
@@ -100,6 +102,8 @@ impl Bus {
             return Err("fichier trop court pour une cartouche de Super Nintendo".into());
         }
         let (mapping, header) = detect(&rom);
+        // Puce S-DD1 : disposition 32, type 43 à 45.
+        let sdd1 = (rom.get(header + 0x15) == Some(&0x32) && matches!(rom.get(header + 0x16), Some(0x43..=0x45))).then(crate::snes::sdd1::Sdd1::new);
         let sram_kb = rom.get(header + 0x18).copied().unwrap_or(0);
         let sram = if (1..=8).contains(&sram_kb) { vec![0; 1024 << sram_kb] } else { Vec::new() };
         let country = rom.get(header + 0x19).copied().unwrap_or(0);
@@ -107,6 +111,7 @@ impl Bus {
         Ok(Bus {
             rom: Arc::new(rom),
             mapping,
+            sdd1,
             sram,
             sram_dirty: false,
             wram: vec![0; 0x20000],
@@ -161,6 +166,16 @@ impl Bus {
     #[inline]
     fn rom_offset(&self, bank: u8, a: u16) -> Option<usize> {
         let len = self.rom.len();
+        if let Some(s) = &self.sdd1 {
+            if bank >= 0xC0 {
+                return Some(((s.mmc[(bank as usize >> 4) & 3] as usize) << 20 | (bank as usize & 15) << 16 | a as usize) % len);
+            }
+            if (0x60..0x7E).contains(&bank) {
+                // Première moitié de la cartouche, vue aussi d'un bloc.
+                return Some(((bank as usize & 0x1F) << 16 | a as usize) % len);
+            }
+            return (bank & 0x7F < 0x40 && a >= 0x8000).then(|| (((bank as usize & 0x7F) << 15) | (a as usize & 0x7FFF)) % len);
+        }
         match self.mapping {
             Mapping::LoRom => {
                 if a >= 0x8000 || (bank & 0x7F >= 0x40 && bank & 0x7F < 0x70 && bank < 0x7E) || bank >= 0xC0 {
@@ -284,6 +299,15 @@ impl Bus {
                 0x0000..=0x1FFF => return self.wram[a as usize],
                 0x2100..=0x21FF => return self.read_b(a as u8),
                 0x4000..=0x43FF => return self.read_cpu_reg(a),
+                0x4800..=0x4807 if self.sdd1.is_some() => {
+                    let s = self.sdd1.as_ref().unwrap();
+                    return match a & 7 {
+                        0 => s.enable,
+                        1 => s.pending,
+                        4..=7 => s.mmc[a as usize & 3],
+                        _ => 0,
+                    };
+                }
                 _ => {}
             }
         }
@@ -315,6 +339,16 @@ impl Bus {
                 }
                 0x4000..=0x43FF => {
                     self.write_cpu_reg(a, v);
+                    return;
+                }
+                0x4800..=0x4807 if self.sdd1.is_some() => {
+                    let s = self.sdd1.as_mut().unwrap();
+                    match a & 7 {
+                        0 => s.enable = v,
+                        1 => s.pending = v,
+                        4..=7 => s.mmc[a as usize & 3] = v & 0x7F,
+                        _ => {}
+                    }
                     return;
                 }
                 _ => {}
@@ -509,11 +543,25 @@ impl Bus {
             }
             self.tick(8);
             let mut i: u32 = 0;
+            // S-DD1 : la source est une image compressée, décompressée pour ce transfert seulement.
+            let mut packed = Vec::new();
+            if self.sdd1.as_ref().is_some_and(|s| s.pending & s.enable & (1 << c) != 0) {
+                self.sdd1.as_mut().unwrap().pending &= !(1 << c);
+                let d = &self.dma[c];
+                if d.ctrl & 0x80 == 0 {
+                    if let Some(o) = self.rom_offset(d.src_bank, d.src) {
+                        let n = if d.size == 0 { 0x10000 } else { d.size as usize };
+                        packed = crate::snes::sdd1::decompress(&self.rom, o, n);
+                    }
+                }
+            }
             loop {
                 let d = self.dma[c].clone();
                 let b = 0x2100 | d.dest.wrapping_add(Self::b_offset(d.ctrl, i)) as u32;
                 let a = ((d.src_bank as u32) << 16) | d.src as u32;
-                if d.ctrl & 0x80 == 0 {
+                if let Some(&v) = packed.get(i as usize) {
+                    self.poke(b, v);
+                } else if d.ctrl & 0x80 == 0 {
                     let v = self.peek(a);
                     self.poke(b, v);
                 } else {
