@@ -1,4 +1,4 @@
-//! Codecs : ATRAC3 / ATRAC3+ (durées exactes, son muet), films (sautés).
+//! Codecs : ATRAC3 / ATRAC3+ (décodés par atrac.rs), films (image sautée, son ATRAC3+ décodé).
 use super::*;
 
 #[derive(Clone, Default)]
@@ -25,6 +25,11 @@ pub struct Atrac {
     pub write: u32,
     pub out_ch: u32,
     pub set: bool,
+    /// ATRAC3 : stéréo jointe.
+    pub joint: bool,
+    /// Copie du fichier au fur et à mesure que le programme le fournit, et décodeur.
+    pub host: Vec<u8>,
+    pub player: Option<atrac::Player>,
 }
 
 /// Film en cours : paquets lus, unités d'image et de son (date, paquet).
@@ -36,6 +41,9 @@ pub struct Mpeg {
     audio: std::collections::VecDeque<(u64, u32)>,
     last_v: Option<u64>,
     last_a: Option<u64>,
+    /// Son du film : octets du flux élémentaire (trames ATRAC3+ précédées de 8 octets) et décodeur.
+    es: std::collections::VecDeque<u8>,
+    dec: Option<(usize, atrac3p::Dec)>,
 }
 
 pub struct Media {
@@ -80,6 +88,7 @@ impl Atrac {
                     t.rate = p.mem.r32(b + 4);
                     t.bitrate = p.mem.r32(b + 8) * 8 / 1000;
                     t.align = p.mem.r16(b + 12) as u32;
+                    t.joint = tag == 0x270 && n >= 32 && p.mem.r16(b + 24) != 0;
                 }
                 b"fact" => {
                     fact = p.mem.r32(b);
@@ -111,6 +120,32 @@ impl Atrac {
         }
         Some(t)
     }
+    /// Retard du décodeur : l'échantillon `s` du programme est le `s + first + delay()` du flux décodé.
+    fn delay(&self) -> u32 {
+        if self.plus {
+            368
+        } else {
+            69
+        }
+    }
+    /// Échantillons rendus par le prochain décodage : fin de trame, fin du son ou fin de boucle.
+    fn next(&self) -> u32 {
+        let f = self.frame();
+        let mut k = (f - (self.pos + self.first) % f).min(self.end.saturating_sub(self.pos));
+        if self.loop_end != u32::MAX && self.loops != 0 && self.pos <= self.loop_end {
+            k = k.min(self.loop_end + 1 - self.pos);
+        }
+        k
+    }
+    /// Range `n` octets du programme (adresse `a`) à la position `off` du fichier.
+    fn store(&mut self, p: &Psp, a: u32, off: u32, n: u32) {
+        let src = p.mem.slice(a, n);
+        let o = off as usize;
+        if o < self.host.len() {
+            let n = src.len().min(self.host.len() - o);
+            self.host[o..o + n].copy_from_slice(&src[..n]);
+        }
+    }
     /// Position dans le fichier de la trame qui contient l'échantillon `s`.
     fn offset(&self, s: u32) -> u32 {
         self.data_off + (s + self.first) / self.frame() * self.align
@@ -126,6 +161,12 @@ fn set_data(p: &mut Psp, id: u32, buf: u32, read: u32, size: u32) -> u32 {
     t.buf_size = size;
     t.loaded = read.min(t.file_size);
     t.write = read % size.max(1);
+    // Fichiers démesurés (en-tête faux) : pas de copie, son muet.
+    if t.file_size <= 256 << 20 {
+        t.host = vec![0; t.file_size as usize];
+        t.store(p, buf, 0, t.loaded);
+        t.player = atrac::Player::new(t.plus, t.channels, t.align, t.joint);
+    }
     p.k.media.atrac[id as usize] = Some(t);
     0
 }
@@ -178,15 +219,23 @@ fn a_decode(p: &mut Psp) {
         p.mem.w32(fin, 1);
         return p.ret(0x8063_0024);
     }
-    let f = t.frame();
     // Première trame partielle : alignée sur les trames du fichier.
-    let skip = (t.pos + t.first) % f;
-    let k = (f - skip).min(t.end - t.pos);
+    let k = t.next();
     if t.loaded < t.file_size && t.loaded < t.offset(t.pos) + t.align {
         p.mem.w32(n, 0);
         return p.ret(0x8063_0023);
     }
     let looping = t.loop_end != u32::MAX && t.loops != 0;
+    let mut pcm = vec![0i16; k as usize * 2];
+    let at = (t.pos + t.first + t.delay()) as u64;
+    if let Some(pl) = t.player.as_mut() {
+        let (host, off, align, loaded) = (&t.host, t.data_off as u64, t.align as u64, t.loaded as u64);
+        let frame = |i: u64| {
+            let a = off + i * align;
+            (a + align <= loaded.min(host.len() as u64)).then(|| &host[a as usize..(a + align) as usize])
+        };
+        pl.read(at, frame, &mut pcm);
+    }
     t.pos += k;
     let mut done = 0;
     if looping && t.pos > t.loop_end {
@@ -198,9 +247,10 @@ fn a_decode(p: &mut Psp) {
         done = 1;
     }
     let r = remain(t);
-    let ch = 2;
     if out != 0 {
-        p.mem.slice(out, k * 2 * ch).fill(0);
+        for (o, v) in p.mem.slice(out, k * 4).chunks_exact_mut(2).zip(&pcm) {
+            o.copy_from_slice(&v.to_le_bytes());
+        }
     }
     p.mem.w32(n, k);
     p.mem.w32(fin, done);
@@ -219,8 +269,9 @@ fn stream(t: &Atrac) -> (u32, u32, u32) {
     let used = t.loaded - off;
     let free = t.buf_size.saturating_sub(used);
     let w = t.write % t.buf_size.max(1);
+    // Pas d'arrondi à la trame : sinon la fin du tampon (ou du fichier) n'est jamais remplie et le flux s'arrête.
     let n = free.min(t.buf_size - w).min(t.file_size - t.loaded);
-    (t.buf + w, n / t.align.max(1) * t.align.max(1), t.loaded)
+    (t.buf + w, n, t.loaded)
 }
 fn a_stream_info(p: &mut Psp) {
     let (id, w, n, o) = (p.a(0), p.a(1), p.a(2), p.a(3));
@@ -235,9 +286,15 @@ fn a_stream_info(p: &mut Psp) {
 }
 fn a_add(p: &mut Psp) {
     let (id, n) = (p.a(0), p.a(1));
-    let Some(t) = at(p, id) else { return p.ret(BAD_ID) };
+    let Some(mut t) = at(p, id).map(std::mem::take) else { return p.ret(BAD_ID) };
+    // Octets ajoutés à la suite dans le tampon circulaire.
+    let w = t.write % t.buf_size.max(1);
+    let first = n.min(t.buf_size - w.min(t.buf_size));
+    t.store(p, t.buf + w, t.loaded, first);
+    t.store(p, t.buf, t.loaded.saturating_add(first), n - first);
     t.loaded = (t.loaded + n).min(t.file_size);
     t.write = (t.write + n) % t.buf_size.max(1);
+    p.k.media.atrac[id as usize] = Some(t);
     p.ret(0);
 }
 fn a_get(p: &mut Psp, f: impl Fn(&Atrac) -> u32) {
@@ -259,9 +316,11 @@ fn a_reset(p: &mut Psp) {
         t.loaded = t.offset(t.pos);
         t.write = 0;
         let n = p.a(2);
-        let t = at(p, id).unwrap();
+        let mut t = std::mem::take(at(p, id).unwrap());
+        t.store(p, t.buf, t.loaded, n.min(t.buf_size));
         t.loaded = (t.loaded + n).min(t.file_size);
         t.write = n % t.buf_size.max(1);
+        p.k.media.atrac[id as usize] = Some(t);
     }
     p.ret(0);
 }
@@ -295,6 +354,9 @@ fn mpeg_create(p: &mut Psp) {
     if size < 0x10000 {
         return p.ret(0x8061_0022);
     }
+    // Nouveau film : le reste du son du précédent (trame incomplète) ne doit pas se coller au suivant.
+    p.k.media.m.es.clear();
+    p.k.media.m.dec = None;
     let h = data + 0x30;
     p.mem.w32(m, h);
     p.mem.write(h, b"LIBMPEG\x00001\0");
@@ -330,6 +392,13 @@ impl Mpeg {
                 continue;
             }
             let n = (d[o + 4] as usize) << 8 | d[o + 5] as usize;
+            // Flux privé 1, canaux 0 à 15 : son ATRAC3+ après 4 octets d'en-tête.
+            if id == 0xBD && o + 9 <= d.len() {
+                let (a, b) = (o + 9 + d[o + 8] as usize, (o + 6 + n).min(d.len()));
+                if a + 4 <= b && d[a] < 0x10 && self.es.len() < 1 << 22 {
+                    self.es.extend(&d[a + 4..b]);
+                }
+            }
             if (id & 0xF0 == 0xE0 || id == 0xBD) && o + 14 <= d.len() && d[o + 7] & 0x80 != 0 {
                 let b = &d[o + 9..o + 14];
                 let pts = ((b[0] as u64 >> 1 & 7) << 30) | (b[1] as u64) << 22 | (b[2] as u64 >> 1) << 15 | (b[3] as u64) << 7 | b[4] as u64 >> 1;
@@ -351,6 +420,42 @@ impl Mpeg {
     fn used(&self) -> u32 {
         let first = |q: &std::collections::VecDeque<(u64, u32)>| q.front().map(|x| x.1).unwrap_or(self.written);
         self.written - first(&self.video).min(first(&self.audio))
+    }
+}
+impl Mpeg {
+    /// Trame de son suivante du film : 2048 échantillons stéréo. Rien de complet ou trame illisible : silence.
+    fn audio_frame(&mut self, pcm: &mut [i16; 4096]) {
+        // Chaque trame : 0F D0, taille sur 10 bits (en mots de 8 octets), puis les données.
+        while self.es.len() >= 2 && (self.es[0] != 0x0F || self.es[1] != 0xD0) {
+            self.es.pop_front();
+        }
+        if self.es.len() < 8 {
+            return;
+        }
+        let size = ((self.es[2] as usize & 3) << 8 | self.es[3] as usize) * 8 + 0x10;
+        if self.es.len() < size {
+            return;
+        }
+        let f: Vec<u8> = self.es.drain(..size).skip(8).collect();
+        // Bit de départ puis type d'unité : 0 mono, 1 stéréo.
+        let ch = match f[0] >> 5 {
+            0 => 1,
+            1 => 2,
+            _ => return,
+        };
+        if self.dec.as_ref().is_none_or(|d| d.0 != ch) {
+            self.dec = Some((ch, atrac3p::Dec::new(ch)));
+        }
+        let dec = &mut self.dec.as_mut().unwrap().1;
+        let mut out: atrac::Planes = [[0.0; atrac::MAX_FRAME]; 2];
+        if !dec.decode(&f, &mut out) {
+            dec.reset();
+            return;
+        }
+        for i in 0..2048 {
+            pcm[2 * i] = atrac::to_i16(out[0][i]);
+            pcm[2 * i + 1] = atrac::to_i16(out[ch - 1][i]);
+        }
     }
 }
 fn ring_update(p: &mut Psp) {
@@ -443,7 +548,7 @@ pub const TABLE: &[(&str, F)] = &[
     ("0x7DB31251 sceAtracAddStreamData", a_add),
     ("0x9AE849A7 sceAtracGetRemainFrame", |p| a_get(p, |t| remain(t) as u32)),
     ("0xE23E3A35 sceAtracGetNextDecodePosition", |p| a_get(p, |t| t.pos + t.first)),
-    ("0x36FAABFB sceAtracGetNextSample", |p| a_get(p, |t| (t.frame() - (t.pos + t.first) % t.frame()).min(t.end.saturating_sub(t.pos)))),
+    ("0x36FAABFB sceAtracGetNextSample", |p| a_get(p, |t| t.next())),
     ("0xD6A5F2F7 sceAtracGetMaxSample", |p| a_get(p, |t| t.frame())),
     ("0x31668BAA sceAtracGetChannel", |p| a_get(p, |t| t.channels)),
     ("0xB3B5D042 sceAtracGetOutputChannel", |p| a_get(p, |t| t.out_ch)),
@@ -557,9 +662,223 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceMpegFlushAllStream", mpeg_flush),
     ("sceMpegAtracDecode", |p| {
         let o = p.a(2);
-        p.mem.slice(o, 8192).fill(0);
+        let mut pcm = [0i16; 4096];
+        p.k.media.m.audio_frame(&mut pcm);
+        for (b, v) in p.mem.slice(o, 8192).chunks_exact_mut(2).zip(&pcm) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
         p.ret(0);
         p.eat_us(500)
     }),
     ("scePsmfPlayerCreate", |p| p.ret(0x8061_6001)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u32 = 0x0890_0000;
+    const OUT: u32 = 0x08A0_0000;
+    const VARS: u32 = 0x08A1_0000;
+    const FRAMES: usize = 40;
+    const ALIGN: usize = 152;
+    const FIRST: u32 = 1024;
+    const END: u32 = 36 * 1024 + 500;
+    const LOOP: (u32, u32) = (5 * 1024 + 300, 20 * 1024 + 777);
+
+    /// Fichier d'essai : ATRAC3 mono, une raie différente par trame, avec ou sans boucle.
+    fn file(looped: bool) -> Vec<u8> {
+        let mut d = Vec::new();
+        let chunk = |d: &mut Vec<u8>, id: &[u8; 4], body: &[u8]| {
+            d.extend_from_slice(id);
+            d.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            d.extend_from_slice(body);
+        };
+        let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        d.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+        let mut fmt = Vec::new();
+        for v in [0x270u16, 1, 44100, 0, (ALIGN * 43) as u16, 0, ALIGN as u16, 0, 14, 1, 0x1000, 0, 0, 0, 1, 0] {
+            fmt.extend_from_slice(&v.to_le_bytes());
+        }
+        chunk(&mut d, b"fmt ", &fmt);
+        chunk(&mut d, b"fact", &words(&[END, FIRST]));
+        if looped {
+            chunk(&mut d, b"smpl", &words(&[0, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, LOOP.0 + FIRST, LOOP.1 + FIRST, 0, 0]));
+        }
+        let data: Vec<u8> = (0..FRAMES).flat_map(|i| super::super::atrac3::tests::one_line(8 + i % 9, i % 8, 12 + (i as u32 * 7) % 19)).collect();
+        chunk(&mut d, b"data", &data);
+        let n = d.len() as u32 - 8;
+        d[4..8].copy_from_slice(&n.to_le_bytes());
+        d
+    }
+
+    /// Flux décodé de référence, depuis la trame 0.
+    fn reference(f: &[u8]) -> Vec<i16> {
+        let data = &f[f.len() - FRAMES * ALIGN..];
+        let mut pl = atrac::Player::new(false, 1, ALIGN as u32, false).unwrap();
+        let mut out = vec![0i16; FRAMES * 1024 * 2];
+        pl.read(0, |i| data.get(i as usize * ALIGN..(i as usize + 1) * ALIGN), &mut out);
+        assert_eq!(pl.errors, 0);
+        out
+    }
+
+    fn sys(p: &mut Psp, name: &str, args: &[u32]) -> u32 {
+        let f = TABLE.iter().find(|(n, _)| n.split(' ').last() == Some(name)).unwrap_or_else(|| panic!("{name}")).1;
+        for (i, a) in args.iter().enumerate() {
+            p.e.cpu.s.r[4 + i] = *a;
+        }
+        f(p);
+        p.e.cpu.s.r[2]
+    }
+
+    /// Un décodage : (code, échantillons, fin, trames restantes, son stéréo).
+    fn decode(p: &mut Psp, id: u32) -> (u32, u32, u32, i32, Vec<i16>) {
+        p.mem.slice(OUT, 8192).fill(0x55);
+        let r = sys(p, "sceAtracDecodeData", &[id, OUT, VARS, VARS + 4, VARS + 8]);
+        let n = p.mem.r32(VARS);
+        let pcm = p.mem.slice(OUT, n * 4).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        (r, n, p.mem.r32(VARS + 4), p.mem.r32(VARS + 8) as i32, pcm)
+    }
+
+    fn expect(got: &[i16], rf: &[i16], pos: u32, what: &str) {
+        let a = (pos + FIRST + 69) as usize * 2;
+        let worst = got.iter().zip(&rf[a..]).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
+        assert!(a + got.len() <= rf.len() && worst == 0, "{what} : position {pos}, écart {worst}");
+        assert!(got.iter().any(|v| *v != 0), "{what} : muet à {pos}");
+    }
+
+    /// Fichier entier dans le tampon : son exact du début à la fin, tailles des appels inchangées.
+    #[test]
+    fn whole_file_exact() {
+        let (f, mut p) = (file(false), Psp::empty(None).unwrap());
+        let rf = reference(&f);
+        p.mem.write(BASE, &f);
+        let id = sys(&mut p, "sceAtracSetDataAndGetID", &[BASE, f.len() as u32]);
+        assert_eq!(id, 0);
+        let (mut pos, mut calls) = (0u32, 0);
+        loop {
+            let (r, n, fin, rem, pcm) = decode(&mut p, id);
+            if r != 0 {
+                assert_eq!(r, 0x8063_0024);
+                break;
+            }
+            assert_eq!(n, 1024.min(END - pos));
+            assert_eq!(rem, -1);
+            expect(&pcm, &rf, pos, "fichier entier");
+            pos += n;
+            calls += 1;
+            assert_eq!(fin, (pos >= END) as u32);
+        }
+        assert_eq!((pos, calls), (END, 37));
+        // Retour à une position quelconque : même son qu'à la lecture suivie.
+        for s in [0u32, 7 * 1024 + 123, 30 * 1024 + 1000, 3] {
+            assert_eq!(sys(&mut p, "sceAtracResetPlayPosition", &[id, s, 0, 0]), 0);
+            let mut pos = s;
+            for _ in 0..3 {
+                let (r, n, _, _, pcm) = decode(&mut p, id);
+                assert_eq!((r, n), (0, 1024 - (pos + FIRST) % 1024));
+                expect(&pcm, &rf, pos, "après retour");
+                pos += n;
+            }
+        }
+        let t = p.k.media.atrac[0].as_ref().unwrap();
+        assert_eq!(t.player.as_ref().unwrap().missing, 0);
+    }
+
+    /// Boucle : coupe exacte à la fin de boucle, reprise au début de boucle, puis fin du son.
+    #[test]
+    fn loop_is_sample_exact() {
+        let (f, mut p) = (file(true), Psp::empty(None).unwrap());
+        let rf = reference(&f);
+        p.mem.write(BASE, &f);
+        let id = sys(&mut p, "sceAtracSetDataAndGetID", &[BASE, f.len() as u32]);
+        assert_eq!(sys(&mut p, "sceAtracSetLoopNum", &[id, 2]), 0);
+        let mut heard: Vec<i16> = Vec::new();
+        let (mut pos, mut jumps) = (0u32, 0);
+        loop {
+            sys(&mut p, "sceAtracGetNextSample", &[id, VARS + 12]);
+            let (r, n, fin, _, pcm) = decode(&mut p, id);
+            if r != 0 {
+                break;
+            }
+            assert_eq!(n, p.mem.r32(VARS + 12), "taille annoncée");
+            expect(&pcm, &rf, pos, "boucle");
+            heard.extend_from_slice(&pcm);
+            pos += n;
+            if jumps < 2 && pos == LOOP.1 + 1 {
+                pos = LOOP.0;
+                jumps += 1;
+            }
+            assert!(pos <= LOOP.1 + 1 || jumps == 2, "fin de boucle dépassée : {pos}");
+            assert_eq!(fin, (pos >= END) as u32);
+        }
+        assert_eq!(jumps, 2);
+        // Tout le son, sans manque ni doublon : début..fin de boucle, deux reprises, puis la suite.
+        let part = |a: u32, b: u32| &rf[(a + FIRST + 69) as usize * 2..(b + FIRST + 69) as usize * 2];
+        let want = [part(0, LOOP.1 + 1), part(LOOP.0, LOOP.1 + 1), part(LOOP.0, END)].concat();
+        assert!(heard == want, "suite des échantillons : {} / {}", heard.len(), want.len());
+        // Boucle sans fin : le son ne s'arrête pas.
+        sys(&mut p, "sceAtracResetPlayPosition", &[id, 0, 0, 0]);
+        assert_eq!(sys(&mut p, "sceAtracSetLoopNum", &[id, u32::MAX]), 0);
+        let mut pos = 0;
+        for _ in 0..200 {
+            let (r, n, fin, _, pcm) = decode(&mut p, id);
+            assert_eq!((r, fin), (0, 0));
+            expect(&pcm, &rf, pos, "boucle sans fin");
+            pos += n;
+            if pos == LOOP.1 + 1 {
+                pos = LOOP.0;
+            }
+        }
+    }
+
+    /// Lecture en flux : tampon plus petit que le fichier, rempli par morceaux dans un tampon circulaire.
+    #[test]
+    fn streaming_half_buffer() {
+        for looped in [false, true] {
+            let (f, mut p) = (file(looped), Psp::empty(None).unwrap());
+            let rf = reference(&f);
+            let (size, first) = ((ALIGN * 6 + 50) as u32, (f.len() - FRAMES * ALIGN + ALIGN * 2 + 77) as u32);
+            p.mem.slice(BASE, size).fill(0xEE);
+            p.mem.write(BASE, &f[..first as usize]);
+            let id = sys(&mut p, "sceAtracSetHalfwayBufferAndGetID", &[BASE, first, size]);
+            assert_eq!(id, 0);
+            if looped {
+                assert_eq!(sys(&mut p, "sceAtracSetLoopNum", &[id, 1]), 0);
+            }
+            let (mut pos, mut total, mut jumped, mut starved) = (0u32, 0u32, false, 0);
+            for _ in 0..400 {
+                // Le programme remplit la place libre annoncée.
+                assert_eq!(sys(&mut p, "sceAtracGetStreamDataInfo", &[id, VARS + 16, VARS + 20, VARS + 24]), 0);
+                let (w, n, off) = (p.mem.r32(VARS + 16), p.mem.r32(VARS + 20), p.mem.r32(VARS + 24));
+                if n > 0 {
+                    assert!(w >= BASE && w + n <= BASE + size, "écriture hors du tampon");
+                    p.mem.write(w, &f[off as usize..(off + n) as usize]);
+                    assert_eq!(sys(&mut p, "sceAtracAddStreamData", &[id, n]), 0);
+                }
+                let (r, n, fin, _, pcm) = decode(&mut p, id);
+                if r == 0x8063_0023 {
+                    starved += 1;
+                    continue;
+                }
+                if r != 0 {
+                    break;
+                }
+                expect(&pcm, &rf, pos, "flux");
+                pos += n;
+                total += n;
+                if looped && !jumped && pos == LOOP.1 + 1 {
+                    pos = LOOP.0;
+                    jumped = true;
+                }
+                if fin != 0 {
+                    break;
+                }
+            }
+            assert_eq!(pos, END);
+            assert_eq!(total, if looped { END + LOOP.1 + 1 - LOOP.0 } else { END });
+            let t = p.k.media.atrac[0].as_ref().unwrap();
+            assert_eq!((t.player.as_ref().unwrap().missing, starved), (0, 0), "trames manquantes");
+        }
+    }
+}

@@ -8,6 +8,10 @@ use super::cpu::Regs;
 use super::disc::Disc;
 use super::*;
 
+pub mod atrac;
+pub mod atrac3;
+pub mod atrac3p;
+pub mod atrac3p_tab;
 pub mod audio;
 pub mod io;
 pub mod media;
