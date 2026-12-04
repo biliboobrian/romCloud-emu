@@ -208,6 +208,7 @@ impl Voice {
                 if self.height == 0 {
                     self.phase = 4;
                     self.playing = false;
+                    self.on = false;
                     self.ended = true;
                 }
             }
@@ -217,6 +218,7 @@ impl Voice {
                     self.height = 0;
                     self.phase = 4;
                     self.playing = false;
+                    self.on = false;
                     self.ended = true;
                 }
             }
@@ -295,6 +297,8 @@ fn mix(p: &mut Psp, with: bool) {
                 let s = v.next_sample(&mem);
                 let Some(s) = s else {
                     v.playing = false;
+                    // Voix finie : elle peut être relancée sans passer par l'arrêt.
+                    v.on = false;
                     v.ended = true;
                     v.phase = 4;
                     v.height = 0;
