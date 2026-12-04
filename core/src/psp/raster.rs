@@ -122,19 +122,23 @@ pub struct Raster {
     pub flushes: u64,
     pub drawn: u64,
     pub threads: usize,
+    /// Dessin fait ailleurs (processeur graphique) : seuls les comptes sont tenus, pour que la durée simulée
+    /// et les vidages soient ceux du dessin logiciel.
+    pub virt: bool,
+    vcount: usize,
 }
 
 impl Raster {
     pub fn new(mem: Mem) -> Raster {
         let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         let threads = std::env::var("PSP_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(n.saturating_sub(2).clamp(1, 8));
-        Raster { mem, prims: Vec::new(), states: Vec::new(), bins: (0..BANDS).map(|_| Vec::new()).collect(), target: None, pixels: 0, total: 0, shared: None, workers: Vec::new(), seq: 0, time: 0.0, flushes: 0, drawn: 0, threads }
+        Raster { mem, prims: Vec::new(), states: Vec::new(), bins: (0..BANDS).map(|_| Vec::new()).collect(), target: None, pixels: 0, total: 0, shared: None, workers: Vec::new(), seq: 0, time: 0.0, flushes: 0, drawn: 0, threads, virt: false, vcount: 0 }
     }
     pub fn take_pixels(&mut self) -> u64 {
         std::mem::take(&mut self.total)
     }
     pub fn pending(&self) -> bool {
-        !self.prims.is_empty()
+        !self.prims.is_empty() || self.vcount > 0
     }
     /// La zone [addr, addr + n) touche-t-elle l'image ou la profondeur en cours de dessin ?
     pub fn overlaps(&self, addr: u32, n: u32) -> bool {
@@ -157,10 +161,12 @@ impl Raster {
             self.flush();
             self.target = Some(t);
         }
-        if !self.states.last().is_some_and(|s| Arc::ptr_eq(s, st)) {
-            self.states.push(st.clone());
+        if !self.virt {
+            if !self.states.last().is_some_and(|s| Arc::ptr_eq(s, st)) {
+                self.states.push(st.clone());
+            }
+            p.state = self.states.len() as u32 - 1;
         }
-        p.state = self.states.len() as u32 - 1;
         let n = match p.kind {
             Kind::Tri => 3,
             Kind::Point => 1,
@@ -176,8 +182,10 @@ impl Raster {
             return;
         }
         let i = self.prims.len() as u32;
-        for k in a / BAND..=(b / BAND).min(BANDS as i32 - 1) {
-            self.bins[k as usize].push(i);
+        if !self.virt {
+            for k in a / BAND..=(b / BAND).min(BANDS as i32 - 1) {
+                self.bins[k as usize].push(i);
+            }
         }
         let (mut x0, mut x1) = (i32::MAX, i32::MIN);
         for v in &p.v[..n] {
@@ -187,6 +195,13 @@ impl Raster {
         let n = ((x1.min(16 * 480) - x0.max(0)).max(0) as u64 / 16 + 1) * (b - a + 1) as u64;
         self.pixels += n;
         self.total += n;
+        if self.virt {
+            self.vcount += 1;
+            if self.vcount >= 16384 {
+                self.flush();
+            }
+            return;
+        }
         self.prims.push(p);
         if self.prims.len() >= 16384 {
             self.flush();
@@ -194,6 +209,12 @@ impl Raster {
     }
 
     pub fn flush(&mut self) {
+        if self.virt {
+            self.vcount = 0;
+            self.pixels = 0;
+            self.target = None;
+            return;
+        }
         if self.prims.is_empty() {
             self.states.clear();
             self.target = None;

@@ -543,7 +543,7 @@ mod tests {
         let mut ram = vec![0u8; 0x20_0000 + 64];
         let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
         let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
-        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0 };
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0, watch: std::ptr::null() };
         let mut e = Engine::new(mem, None).unwrap();
         set_fp_mode(FP_JIT);
         let mut r = Rng(seed);
@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn valeurs_limites() {
         let mut ram = vec![0u8; 0x20_0000 + 64];
-        let mem = Mem { ram: ram.as_mut_ptr(), vram: std::ptr::null_mut(), scratch: std::ptr::null_mut(), ram_size: 0x20_0000, pad: 0 };
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: std::ptr::null_mut(), scratch: std::ptr::null_mut(), ram_size: 0x20_0000, pad: 0, watch: std::ptr::null() };
         let mut e = Engine::new(mem, None).unwrap();
         set_fp_mode(FP_JIT);
         let mut vals: Vec<u32> = Vec::new();
@@ -794,7 +794,7 @@ mod tests {
         f.set("preserve_frame_pointers", "true").unwrap();
         let isa = cranelift_codegen::isa::lookup_by_name("aarch64-unknown-linux-gnu").unwrap().finish(settings::Flags::new(f)).unwrap();
         let mut ram = vec![0u8; 0x20_0000 + 64];
-        let mem = Mem { ram: ram.as_mut_ptr(), vram: std::ptr::null_mut(), scratch: std::ptr::null_mut(), ram_size: 0x20_0000, pad: 0 };
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: std::ptr::null_mut(), scratch: std::ptr::null_mut(), ram_size: 0x20_0000, pad: 0, watch: std::ptr::null() };
         let mut r = Rng(99);
         for i in 0..6000 {
             let at = RAM_BASE + 0x1000;
@@ -839,7 +839,7 @@ mod tests {
         let mut ram = vec![0u8; 0x20_0000 + 64];
         let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
         let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
-        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0 };
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0, watch: std::ptr::null() };
         let mut e = Engine::new(mem, None).unwrap();
         set_fp_mode(FP_JIT);
         let f = RAM_BASE + 0x1000;
@@ -891,7 +891,7 @@ mod tests {
         let mut ram = vec![0u8; 0x20_0000 + 64];
         let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
         let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
-        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0 };
+        let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: 0x20_0000, pad: 0, watch: std::ptr::null() };
         let mut e = Engine::new(mem, None).unwrap();
         set_fp_mode(FP_JIT);
         let f = RAM_BASE + 0x1000;

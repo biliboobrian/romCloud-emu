@@ -87,6 +87,10 @@ pub struct Ge {
     pub vbuf: Vec<draw::Vertex>,
     pub draw_seq: u64,
     pub paused: bool,
+    /// Dessin sur le processeur graphique (None : dessin logiciel).
+    pub gpu: Option<Box<super::gpu::Gpu>>,
+    /// Le réglage courant est dessiné en logiciel (réglage rare).
+    pub soft_state: bool,
 }
 
 impl Ge {
@@ -122,6 +126,8 @@ impl Ge {
             vbuf: Vec::new(),
             draw_seq: 0,
             paused: false,
+            gpu: None,
+            soft_state: false,
         };
         for (i, c) in g.cmd.iter_mut().enumerate() {
             *c = (i as u32) << 24;
@@ -283,6 +289,10 @@ impl Ge {
         let addr = self.c(0xB0) | (self.c(0xB1) << 8 & 0x0F00_0000);
         let n = ((d & 0x3F) * 32).min(1024);
         self.flush_if_overlap(addr, n);
+        if let Some(g) = self.gpu.as_mut() {
+            g.why = "palette";
+            g.need_mem(addr, n);
+        }
         let s = self.mem.slice(addr, n);
         self.clut[..s.len()].copy_from_slice(s);
         let l = s.len();
@@ -304,6 +314,13 @@ impl Ge {
         self.flush();
         self.tex.epoch += 1;
         let (src, dst) = (src & !15, dst & !15);
+        if let Some(g) = self.gpu.as_mut() {
+            // La source revient en mémoire ; la destination y est récrite (les images couvertes sont oubliées).
+            g.soft_flush();
+            g.why = "copie de blocs";
+            g.need_mem(src.wrapping_add((sy * sw + sx) * bpp), (h - 1) * sw * bpp + w * bpp);
+            g.mem_write(dst.wrapping_add((dy * dw + dx) * bpp), dw * bpp, w * bpp, h);
+        }
         for y in 0..h {
             let a = src.wrapping_add(((sy + y) * sw + sx) * bpp);
             let b = dst.wrapping_add(((dy + y) * dw + dx) * bpp);
@@ -320,6 +337,9 @@ impl Ge {
     /// Tracés en attente exécutés.
     pub fn flush(&mut self) {
         self.r.flush();
+        if let Some(g) = self.gpu.as_mut() {
+            g.soft_flush();
+        }
     }
     /// Tracés exécutés si la zone lue peut être en cours de dessin.
     pub fn flush_if_overlap(&mut self, addr: u32, n: u32) {
