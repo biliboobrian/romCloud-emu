@@ -34,7 +34,7 @@ pub struct System {
 impl System {
     /// Image en 3D dessinée par le processeur graphique (résolution interne réglable).
     pub fn three_d(&self) -> bool {
-        matches!(self.id, "n64" | "dc" | "gc")
+        matches!(self.id, "n64" | "dc" | "gc" | "psp")
     }
 
     /// Retouches des textures (images 2D, relief) : propres à la Nintendo 64.
