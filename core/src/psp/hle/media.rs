@@ -269,8 +269,9 @@ fn stream(t: &Atrac) -> (u32, u32, u32) {
     let used = t.loaded - off;
     let free = t.buf_size.saturating_sub(used);
     let w = t.write % t.buf_size.max(1);
+    // Pas d'arrondi à la trame : sinon la fin du tampon (ou du fichier) n'est jamais remplie et le flux s'arrête.
     let n = free.min(t.buf_size - w).min(t.file_size - t.loaded);
-    (t.buf + w, n / t.align.max(1) * t.align.max(1), t.loaded)
+    (t.buf + w, n, t.loaded)
 }
 fn a_stream_info(p: &mut Psp) {
     let (id, w, n, o) = (p.a(0), p.a(1), p.a(2), p.a(3));
@@ -353,6 +354,9 @@ fn mpeg_create(p: &mut Psp) {
     if size < 0x10000 {
         return p.ret(0x8061_0022);
     }
+    // Nouveau film : le reste du son du précédent (trame incomplète) ne doit pas se coller au suivant.
+    p.k.media.m.es.clear();
+    p.k.media.m.dec = None;
     let h = data + 0x30;
     p.mem.w32(m, h);
     p.mem.write(h, b"LIBMPEG\x00001\0");
@@ -668,3 +672,213 @@ pub const TABLE: &[(&str, F)] = &[
     }),
     ("scePsmfPlayerCreate", |p| p.ret(0x8061_6001)),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: u32 = 0x0890_0000;
+    const OUT: u32 = 0x08A0_0000;
+    const VARS: u32 = 0x08A1_0000;
+    const FRAMES: usize = 40;
+    const ALIGN: usize = 152;
+    const FIRST: u32 = 1024;
+    const END: u32 = 36 * 1024 + 500;
+    const LOOP: (u32, u32) = (5 * 1024 + 300, 20 * 1024 + 777);
+
+    /// Fichier d'essai : ATRAC3 mono, une raie différente par trame, avec ou sans boucle.
+    fn file(looped: bool) -> Vec<u8> {
+        let mut d = Vec::new();
+        let chunk = |d: &mut Vec<u8>, id: &[u8; 4], body: &[u8]| {
+            d.extend_from_slice(id);
+            d.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            d.extend_from_slice(body);
+        };
+        let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        d.extend_from_slice(b"RIFF\0\0\0\0WAVE");
+        let mut fmt = Vec::new();
+        for v in [0x270u16, 1, 44100, 0, (ALIGN * 43) as u16, 0, ALIGN as u16, 0, 14, 1, 0x1000, 0, 0, 0, 1, 0] {
+            fmt.extend_from_slice(&v.to_le_bytes());
+        }
+        chunk(&mut d, b"fmt ", &fmt);
+        chunk(&mut d, b"fact", &words(&[END, FIRST]));
+        if looped {
+            chunk(&mut d, b"smpl", &words(&[0, 0, 0, 60, 0, 0, 0, 1, 0, 0, 0, LOOP.0 + FIRST, LOOP.1 + FIRST, 0, 0]));
+        }
+        let data: Vec<u8> = (0..FRAMES).flat_map(|i| super::super::atrac3::tests::one_line(8 + i % 9, i % 8, 12 + (i as u32 * 7) % 19)).collect();
+        chunk(&mut d, b"data", &data);
+        let n = d.len() as u32 - 8;
+        d[4..8].copy_from_slice(&n.to_le_bytes());
+        d
+    }
+
+    /// Flux décodé de référence, depuis la trame 0.
+    fn reference(f: &[u8]) -> Vec<i16> {
+        let data = &f[f.len() - FRAMES * ALIGN..];
+        let mut pl = atrac::Player::new(false, 1, ALIGN as u32, false).unwrap();
+        let mut out = vec![0i16; FRAMES * 1024 * 2];
+        pl.read(0, |i| data.get(i as usize * ALIGN..(i as usize + 1) * ALIGN), &mut out);
+        assert_eq!(pl.errors, 0);
+        out
+    }
+
+    fn sys(p: &mut Psp, name: &str, args: &[u32]) -> u32 {
+        let f = TABLE.iter().find(|(n, _)| n.split(' ').last() == Some(name)).unwrap_or_else(|| panic!("{name}")).1;
+        for (i, a) in args.iter().enumerate() {
+            p.e.cpu.s.r[4 + i] = *a;
+        }
+        f(p);
+        p.e.cpu.s.r[2]
+    }
+
+    /// Un décodage : (code, échantillons, fin, trames restantes, son stéréo).
+    fn decode(p: &mut Psp, id: u32) -> (u32, u32, u32, i32, Vec<i16>) {
+        p.mem.slice(OUT, 8192).fill(0x55);
+        let r = sys(p, "sceAtracDecodeData", &[id, OUT, VARS, VARS + 4, VARS + 8]);
+        let n = p.mem.r32(VARS);
+        let pcm = p.mem.slice(OUT, n * 4).chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        (r, n, p.mem.r32(VARS + 4), p.mem.r32(VARS + 8) as i32, pcm)
+    }
+
+    fn expect(got: &[i16], rf: &[i16], pos: u32, what: &str) {
+        let a = (pos + FIRST + 69) as usize * 2;
+        let worst = got.iter().zip(&rf[a..]).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0);
+        assert!(a + got.len() <= rf.len() && worst == 0, "{what} : position {pos}, écart {worst}");
+        assert!(got.iter().any(|v| *v != 0), "{what} : muet à {pos}");
+    }
+
+    /// Fichier entier dans le tampon : son exact du début à la fin, tailles des appels inchangées.
+    #[test]
+    fn whole_file_exact() {
+        let (f, mut p) = (file(false), Psp::empty(None).unwrap());
+        let rf = reference(&f);
+        p.mem.write(BASE, &f);
+        let id = sys(&mut p, "sceAtracSetDataAndGetID", &[BASE, f.len() as u32]);
+        assert_eq!(id, 0);
+        let (mut pos, mut calls) = (0u32, 0);
+        loop {
+            let (r, n, fin, rem, pcm) = decode(&mut p, id);
+            if r != 0 {
+                assert_eq!(r, 0x8063_0024);
+                break;
+            }
+            assert_eq!(n, 1024.min(END - pos));
+            assert_eq!(rem, -1);
+            expect(&pcm, &rf, pos, "fichier entier");
+            pos += n;
+            calls += 1;
+            assert_eq!(fin, (pos >= END) as u32);
+        }
+        assert_eq!((pos, calls), (END, 37));
+        // Retour à une position quelconque : même son qu'à la lecture suivie.
+        for s in [0u32, 7 * 1024 + 123, 30 * 1024 + 1000, 3] {
+            assert_eq!(sys(&mut p, "sceAtracResetPlayPosition", &[id, s, 0, 0]), 0);
+            let mut pos = s;
+            for _ in 0..3 {
+                let (r, n, _, _, pcm) = decode(&mut p, id);
+                assert_eq!((r, n), (0, 1024 - (pos + FIRST) % 1024));
+                expect(&pcm, &rf, pos, "après retour");
+                pos += n;
+            }
+        }
+        let t = p.k.media.atrac[0].as_ref().unwrap();
+        assert_eq!(t.player.as_ref().unwrap().missing, 0);
+    }
+
+    /// Boucle : coupe exacte à la fin de boucle, reprise au début de boucle, puis fin du son.
+    #[test]
+    fn loop_is_sample_exact() {
+        let (f, mut p) = (file(true), Psp::empty(None).unwrap());
+        let rf = reference(&f);
+        p.mem.write(BASE, &f);
+        let id = sys(&mut p, "sceAtracSetDataAndGetID", &[BASE, f.len() as u32]);
+        assert_eq!(sys(&mut p, "sceAtracSetLoopNum", &[id, 2]), 0);
+        let mut heard: Vec<i16> = Vec::new();
+        let (mut pos, mut jumps) = (0u32, 0);
+        loop {
+            sys(&mut p, "sceAtracGetNextSample", &[id, VARS + 12]);
+            let (r, n, fin, _, pcm) = decode(&mut p, id);
+            if r != 0 {
+                break;
+            }
+            assert_eq!(n, p.mem.r32(VARS + 12), "taille annoncée");
+            expect(&pcm, &rf, pos, "boucle");
+            heard.extend_from_slice(&pcm);
+            pos += n;
+            if jumps < 2 && pos == LOOP.1 + 1 {
+                pos = LOOP.0;
+                jumps += 1;
+            }
+            assert!(pos <= LOOP.1 + 1 || jumps == 2, "fin de boucle dépassée : {pos}");
+            assert_eq!(fin, (pos >= END) as u32);
+        }
+        assert_eq!(jumps, 2);
+        // Tout le son, sans manque ni doublon : début..fin de boucle, deux reprises, puis la suite.
+        let part = |a: u32, b: u32| &rf[(a + FIRST + 69) as usize * 2..(b + FIRST + 69) as usize * 2];
+        let want = [part(0, LOOP.1 + 1), part(LOOP.0, LOOP.1 + 1), part(LOOP.0, END)].concat();
+        assert!(heard == want, "suite des échantillons : {} / {}", heard.len(), want.len());
+        // Boucle sans fin : le son ne s'arrête pas.
+        sys(&mut p, "sceAtracResetPlayPosition", &[id, 0, 0, 0]);
+        assert_eq!(sys(&mut p, "sceAtracSetLoopNum", &[id, u32::MAX]), 0);
+        let mut pos = 0;
+        for _ in 0..200 {
+            let (r, n, fin, _, pcm) = decode(&mut p, id);
+            assert_eq!((r, fin), (0, 0));
+            expect(&pcm, &rf, pos, "boucle sans fin");
+            pos += n;
+            if pos == LOOP.1 + 1 {
+                pos = LOOP.0;
+            }
+        }
+    }
+
+    /// Lecture en flux : tampon plus petit que le fichier, rempli par morceaux dans un tampon circulaire.
+    #[test]
+    fn streaming_half_buffer() {
+        for looped in [false, true] {
+            let (f, mut p) = (file(looped), Psp::empty(None).unwrap());
+            let rf = reference(&f);
+            let (size, first) = ((ALIGN * 6 + 50) as u32, (f.len() - FRAMES * ALIGN + ALIGN * 2 + 77) as u32);
+            p.mem.slice(BASE, size).fill(0xEE);
+            p.mem.write(BASE, &f[..first as usize]);
+            let id = sys(&mut p, "sceAtracSetHalfwayBufferAndGetID", &[BASE, first, size]);
+            assert_eq!(id, 0);
+            if looped {
+                assert_eq!(sys(&mut p, "sceAtracSetLoopNum", &[id, 1]), 0);
+            }
+            let (mut pos, mut total, mut jumped, mut starved) = (0u32, 0u32, false, 0);
+            for _ in 0..400 {
+                // Le programme remplit la place libre annoncée.
+                assert_eq!(sys(&mut p, "sceAtracGetStreamDataInfo", &[id, VARS + 16, VARS + 20, VARS + 24]), 0);
+                let (w, n, off) = (p.mem.r32(VARS + 16), p.mem.r32(VARS + 20), p.mem.r32(VARS + 24));
+                if n > 0 {
+                    assert!(w >= BASE && w + n <= BASE + size, "écriture hors du tampon");
+                    p.mem.write(w, &f[off as usize..(off + n) as usize]);
+                    assert_eq!(sys(&mut p, "sceAtracAddStreamData", &[id, n]), 0);
+                }
+                let (r, n, fin, _, pcm) = decode(&mut p, id);
+                if r == 0x8063_0023 {
+                    starved += 1;
+                    continue;
+                }
+                if r != 0 {
+                    break;
+                }
+                expect(&pcm, &rf, pos, "flux");
+                pos += n;
+                total += n;
+                if looped && !jumped && pos == LOOP.1 + 1 {
+                    pos = LOOP.0;
+                    jumped = true;
+                }
+                if fin != 0 {
+                    break;
+                }
+            }
+            assert_eq!(pos, END);
+            assert_eq!(total, if looped { END + LOOP.1 + 1 - LOOP.0 } else { END });
+            let t = p.k.media.atrac[0].as_ref().unwrap();
+            assert_eq!((t.player.as_ref().unwrap().missing, starved), (0, 0), "trames manquantes");
+        }
+    }
+}

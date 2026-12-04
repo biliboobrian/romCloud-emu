@@ -414,7 +414,7 @@ fn weighting(a: &mut [f32], b: &mut [f32], w: &[(bool, u8); 3]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     #[test]
@@ -494,7 +494,7 @@ mod tests {
 
     /// Trame mono fabriquée : une seule raie non nulle (sous-bande `sb`, rang `k` dans la sous-bande),
     /// codée en longueur fixe sur 6 bits.
-    fn one_line(sb: usize, k: usize, value: u32) -> Vec<u8> {
+    pub fn one_line(sb: usize, k: usize, value: u32) -> Vec<u8> {
         use crate::psp::hle::atrac::tests::Wr;
         let mut w = Wr::default();
         w.put(0x28, 6);
@@ -532,7 +532,15 @@ mod tests {
             // Trames identiques : signal périodique, mesuré sur 3 périodes (sur 4, toutes les projections s'annulent).
             let (got, share) = dominant(&all[2048..5120], 1024);
             assert!((got as i32 - p as i32).abs() <= 1, "raie {p} entendue en {got}");
-            assert!(share > 0.9, "raie {p} : part {share}");
+            // Une raie seule près d'une frontière de bande (256, 512, 768) laisse son image de l'autre côté :
+            // le banc de filtres ne l'annule que si la bande voisine porte la raie jumelle. Ailleurs, rien.
+            let e = crate::psp::hle::atrac::tests::energies(&all[2048..5120], 1024);
+            let edge = (p + 128) / 256 * 256;
+            let image = (2 * edge).wrapping_sub(p + 1);
+            let around = |c: usize| if c < 1024 { e[c.saturating_sub(3)..(c + 4).min(1024)].iter().sum::<f64>() } else { 0.0 };
+            let total: f64 = e.iter().sum();
+            assert!((around(p) + around(image)) / total > 0.93, "raie {p} : énergie ailleurs que dans la raie et son image");
+            assert!(share > 0.55 && (share > 0.93 || p.abs_diff(edge) < 40), "raie {p} : part {share}");
             // Facteur d'échelle 40 (2^(25/3)), valeur pleine : amplitude loin de la saturation et non nulle.
             let peak = all[2048..].iter().fold(0f32, |m, v| m.max(v.abs()));
             assert!(peak > 0.001 && peak < 0.5, "crête {peak}");

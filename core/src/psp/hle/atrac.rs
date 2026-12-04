@@ -302,6 +302,8 @@ pub struct Player {
     pub decoded: u32,
     /// Bits lus dans la dernière trame.
     pub bits: usize,
+    /// Plus grande amplitude décodée (1 = pleine échelle).
+    pub peak: f32,
 }
 
 /// Trames décodées pour rien avant la trame voulue, après un saut : recouvrement et filtres amorcés.
@@ -314,7 +316,7 @@ impl Player {
         }
         let codec = if plus { Codec::A3p(Box::new(atrac3p::Dec::new(channels as usize))) } else { Codec::A3(Box::new(atrac3::Dec::new(channels as usize, joint))) };
         let frame = if plus { 2048 } else { 1024 };
-        Some(Player { codec, frame, channels: channels as usize, have: -1, pcm: vec![0; frame * 2], errors: 0, missing: 0, decoded: 0, bits: 0 })
+        Some(Player { codec, frame, channels: channels as usize, have: -1, pcm: vec![0; frame * 2], errors: 0, missing: 0, decoded: 0, bits: 0, peak: 0.0 })
     }
     fn reset(&mut self) {
         match &mut self.codec {
@@ -345,6 +347,7 @@ impl Player {
         }
         let r = if self.channels == 2 { 1 } else { 0 };
         for i in 0..self.frame {
+            self.peak = self.peak.max(out[0][i].abs()).max(out[r][i].abs());
             self.pcm[2 * i] = to_i16(out[0][i]);
             self.pcm[2 * i + 1] = to_i16(out[r][i]);
         }
@@ -420,11 +423,10 @@ pub mod tests {
         }
     }
 
-    /// Raie dominante d'un signal parmi `lines` raies couvrant 0 à la demi-fréquence d'échantillonnage
-    /// (raie k : fréquence (k + ½) / lines), et part de l'énergie dans les raies k-3 à k+3.
-    pub fn dominant(x: &[f32], lines: usize) -> (usize, f64) {
+    /// Énergie par raie (fréquence (k + ½) / lines de la demi-fréquence d'échantillonnage).
+    pub fn energies(x: &[f32], lines: usize) -> Vec<f64> {
         let pi = std::f64::consts::PI;
-        let e: Vec<f64> = (0..lines)
+        (0..lines)
             .map(|k| {
                 let w = pi * (k as f64 + 0.5) / lines as f64;
                 let (mut c, mut s) = (0f64, 0f64);
@@ -434,7 +436,13 @@ pub mod tests {
                 }
                 c * c + s * s
             })
-            .collect();
+            .collect()
+    }
+
+    /// Raie dominante d'un signal parmi `lines` raies couvrant 0 à la demi-fréquence d'échantillonnage
+    /// (raie k : fréquence (k + ½) / lines), et part de l'énergie dans les raies k-3 à k+3.
+    pub fn dominant(x: &[f32], lines: usize) -> (usize, f64) {
+        let e = energies(x, lines);
         let k = (0..lines).max_by(|a, b| e[*a].total_cmp(&e[*b])).unwrap();
         let near: f64 = e[k.saturating_sub(3)..(k + 4).min(lines)].iter().sum();
         (k, near / e.iter().sum::<f64>())
@@ -506,7 +514,23 @@ pub mod tests {
         let out_dir = std::env::var("ATRAC_OUT").unwrap_or_else(|_| ".".into());
         for path in list.split(';').filter(|s| !s.is_empty()) {
             let d = std::fs::read(path).unwrap();
-            let Some((plus, ch, align, joint, data)) = riff(&d) else {
+            // Son de film : trames précédées de 8 octets (0F D0, taille en mots de 8 octets).
+            let mut list: Vec<&[u8]> = Vec::new();
+            let (plus, ch, align, joint) = if d.starts_with(&[0x0F, 0xD0]) {
+                let mut o = 0;
+                while o + 8 <= d.len() && d[o] == 0x0F && d[o + 1] == 0xD0 {
+                    let size = ((d[o + 2] as usize & 3) << 8 | d[o + 3] as usize) * 8 + 0x10;
+                    list.push(&d[o + 8..(o + size).min(d.len())]);
+                    o += size;
+                }
+                if o != d.len() {
+                    println!("{path} : flux interrompu à l'octet {o} sur {}", d.len());
+                }
+                (true, if list[0][0] >> 5 == 1 { 2 } else { 1 }, list[0].len() as u32, false)
+            } else if let Some((plus, ch, align, joint, data)) = riff(&d) {
+                list = data.chunks_exact(align as usize).collect();
+                (plus, ch, align, joint)
+            } else {
                 println!("{path} : en-tête illisible");
                 continue;
             };
@@ -514,18 +538,26 @@ pub mod tests {
                 println!("{path} : forme non gérée (canaux {ch}, trame {align})");
                 continue;
             };
-            let frames = data.len() / align as usize;
+            let frames = list.len();
+            let sizes: std::collections::BTreeSet<usize> = list.iter().map(|f| f.len()).collect();
+            if sizes.len() > 1 {
+                println!("{path} : tailles de trame {sizes:?}");
+            }
             let f = pl.frame;
             let mut pcm = vec![0i16; frames * f * 2];
             let (mut bits, mut min_bits, mut max_bits) = (0usize, usize::MAX, 0usize);
             let t0 = std::time::Instant::now();
             for i in 0..frames {
-                let get = |k: u64| Some(&data[k as usize * align as usize..(k as usize + 1) * align as usize]);
+                let get = |k: u64| list.get(k as usize).copied();
                 pl.read((i * f) as u64, get, &mut pcm[i * f * 2..(i + 1) * f * 2]);
                 if std::env::var("ATRAC_TRACE").is_ok() {
                     if let Codec::A3p(d) = &pl.codec {
                         println!("trame {i} : {}", d.features());
                     }
+                }
+                if std::env::var("ATRAC_TRACE").is_ok() {
+                    println!("  crête {:.3}", pl.peak);
+                    pl.peak = 0.0;
                 }
                 bits += pl.bits;
                 min_bits = min_bits.min(pl.bits);
@@ -533,12 +565,13 @@ pub mod tests {
             }
             let dt = t0.elapsed().as_secs_f64();
             println!(
-                "{path} : {} {ch} canal(aux), trame {align} octets{}, {frames} trames, erreurs {}, bits lus moy {:.0} min {min_bits} max {max_bits} sur {}, {:.1} µs/trame ({:.2} % du temps réel)",
+                "{path} : {} {ch} canal(aux), trame {align} octets{}, {frames} trames, erreurs {}, bits lus moy {:.0} min {min_bits} max {max_bits} sur {}, crête {:.2}, {:.1} µs/trame ({:.2} % du temps réel)",
                 if plus { "ATRAC3+" } else { "ATRAC3" },
                 if joint { " stéréo jointe" } else { "" },
                 pl.errors,
                 bits as f64 / frames.max(1) as f64,
                 align * 8,
+                pl.peak,
                 dt * 1e6 / frames.max(1) as f64,
                 dt * 100.0 / (frames.max(1) * f) as f64 * 44100.0
             );
