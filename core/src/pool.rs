@@ -46,6 +46,13 @@ fn pool() -> &'static Pool {
         let n = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).clamp(1, 8) - 1;
         for _ in 0..n {
             let _ = std::thread::Builder::new().name("lissage".into()).spawn(|| {
+                // Priorité relevée : de courtes rafales à chaque image, que le système laisserait sinon sur
+                // les cœurs lents.
+                #[cfg(target_os = "android")]
+                // SAFETY : appel système sur le fil courant.
+                unsafe {
+                    libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8);
+                }
                 let p = pool();
                 let mut seen = 0;
                 loop {
