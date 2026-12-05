@@ -64,6 +64,7 @@ object PadThemes {
         "md" to PadTheme(0xFF26262A.toInt(), ink(0xFF303036), ink(0xFF6B7080), GRAY),
         "sms" to PadTheme(0xFF26262A.toInt(), ink(0xFF26262A), ink(0xFF55555E), GRAY),
         "gg" to PadTheme(0xFF2C2C32.toInt(), ink(0xFF3A3A42), ink(0xFF3A3A42), GRAY),
+        "gx4000" to PadTheme(0xFF2E2E33.toInt(), ink(0xFF3C3C44), ink(0xFF5A5A63), GRAY),
         "saturn" to PadTheme(
             0xFF2A2A2E.toInt(), ink(0xFF3A3A40), ink(0xFF55555E), ink(0xFF2A2A2E),
             mapOf("X" to ink(0xFF55555E), "Y" to ink(0xFF55555E), "Z" to ink(0xFF55555E)),

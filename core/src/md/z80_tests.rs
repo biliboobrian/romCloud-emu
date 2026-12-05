@@ -242,6 +242,46 @@ fn sst_recompiled() {
     }
 }
 
+/// Les mêmes vecteurs par la traduction à durées étirées (Amstrad), tous les opérandes relus en mémoire à
+/// l'exécution ; la fonction de durée rend ici les cycles tels quels, comparés à ceux des vecteurs.
+#[test]
+fn sst_stretched() {
+    use super::z80_recomp::*;
+    let count: usize = std::env::var("SST_COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(25);
+    for (direct, all) in [(false, true), (true, true), (true, false)] {
+        let mut jit = crate::jit::Jit::with_opt(None, 0, "none").unwrap();
+        let mut r = rig(true, direct);
+        let (mut n, mut reread) = (0, 0);
+        let (total, failed) = single_step(count, &mut |z, m, _| {
+            n += 1;
+            if n % 2000 == 0 {
+                jit = crate::jit::Jit::with_opt(None, 0, "none").unwrap();
+            }
+            let keep = (r.z.helpers, r.z.read_map, r.z.write_map);
+            r.z = z.clone();
+            (r.z.helpers, r.z.read_map, r.z.write_map) = keep;
+            r.z.limit = 0;
+            r.mem.ram.copy_from_slice(&m.ram);
+            r.mem.ports = m.ports.clone();
+            (r.mem.next, r.mem.io_ok) = (0, true);
+            let code = |a: u16| r.mem.ram[a as usize];
+            let stretch = Stretch { time: |_, t| t, access: |_| 0 };
+            let dynamic = |a: u16| all || a & 1 == 0;
+            let b = build_stretched(&*jit.isa, &code, r.z.pc, 1, Opts { exact: true, direct }, stretch, &dynamic);
+            reread += !b.dynamic.is_empty() as usize;
+            let f = jit.compile_with(0, b.func, false).unwrap();
+            let c = unsafe { f(&mut *r as *mut Rig as *mut u8) };
+            *z = r.z.clone();
+            m.ram.copy_from_slice(&r.mem.ram);
+            (m.next, m.io_ok) = (r.mem.next, r.mem.io_ok);
+            c
+        });
+        println!("accès directs {direct}, tous les opérandes {all} : {reread} instructions à opérande relu");
+        assert_eq!(failed, 0);
+        assert!(total == 0 || reread > total / 20);
+    }
+}
+
 /// Programmes au hasard, blocs de plusieurs instructions : interpréteur contre code recompilé, dans les deux
 /// modes (exact : arcade ; approché : Mega Drive et Master System).
 #[test]
