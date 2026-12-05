@@ -42,6 +42,8 @@ pub struct Bus {
     pub sdd1: Option<crate::snes::sdd1::Sdd1>,
     pub sram: Vec<u8>,
     pub sram_dirty: bool,
+    /// Du code traduit vient de la mémoire de la cartouche (sans SA-1).
+    pub sram_code: bool,
     pub wram: Vec<u8>,
     pub wram_addr: u32,
     pub ppu: Ppu,
@@ -129,6 +131,7 @@ impl Bus {
             sdd1,
             sram,
             sram_dirty: false,
+            sram_code: false,
             wram: vec![0; 0x20000],
             wram_addr: 0,
             ppu: Ppu::new(pal),
@@ -218,7 +221,7 @@ impl Bus {
     }
 
     #[inline]
-    fn sram_offset(&self, bank: u8, a: u16) -> Option<usize> {
+    pub(super) fn sram_offset(&self, bank: u8, a: u16) -> Option<usize> {
         if self.sram.is_empty() {
             return None;
         }
@@ -399,6 +402,7 @@ impl Bus {
             }
             self.sram[o] = v;
             self.sram_dirty = true;
+            self.code_dirty |= self.sram_code;
         }
     }
 

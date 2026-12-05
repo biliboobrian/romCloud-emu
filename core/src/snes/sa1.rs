@@ -643,10 +643,13 @@ impl Bus {
                 return true;
             }
         }
-        if self.sa1.is_none() {
-            return false;
-        }
         let (bank, a) = ((addr >> 16) as u8, addr as u16);
+        if self.sa1.is_none() {
+            // Code dans la mémoire de la cartouche : toute écriture dans celle-ci le fera oublier.
+            let in_sram = self.sram_offset(bank, a).is_some();
+            self.sram_code |= in_sram;
+            return in_sram;
+        }
         let low = bank & 0x40 == 0;
         let bw = if low && (0x6000..0x8000).contains(&a) {
             self.chip_mut().window_code = true;

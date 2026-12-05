@@ -261,6 +261,7 @@ impl Snes {
                 self.jit.remove(key);
             }
             self.bus.code_map.fill(0);
+            self.bus.sram_code = false;
             if let Some(s) = &mut self.bus.sa1 {
                 s.iram_code.fill(0);
                 s.bw_code.fill(0);
@@ -689,5 +690,35 @@ impl Machine for Snes {
             self.cpu.pb,
             self.cpu.pc
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Code copié dans la mémoire de la cartouche (70:0000), appelé, réécrit puis rappelé : le second appel
+    /// exécute le nouveau code.
+    #[test]
+    fn code_en_memoire_de_cartouche() {
+        let mut r = vec![0u8; 0x8000];
+        r[0x7FC0..0x7FD5].copy_from_slice(b"ESSAI SRAM           ");
+        r[0x7FD5..0x7FD9].copy_from_slice(&[0x20, 0x02, 0x05, 0x03]);
+        r[0x7FFC..0x7FFE].copy_from_slice(&[0x00, 0x80]);
+        let mut code = Vec::new();
+        // LDA #v ; STA $0100 ; RTL, écrit octet par octet en 70:0000.
+        for (i, v) in [0x01u8, 0xA9, 0x8D, 0x00, 0x01, 0x6B].iter().zip([1u8, 0, 2, 3, 4, 5]).map(|(v, i)| (i, *v)) {
+            code.extend([0xA9, v, 0x8F, i, 0x00, 0x70]);
+        }
+        // JSL ; $0101 = $0100 ; opérande changé ; JSL ; STP.
+        code.extend([0x22, 0x00, 0x00, 0x70, 0xAD, 0x00, 0x01, 0x8D, 0x01, 0x01, 0xA9, 0x02, 0x8F, 0x01, 0x00, 0x70, 0x22, 0x00, 0x00, 0x70, 0xDB]);
+        r[..code.len()].copy_from_slice(&code);
+        for verify in [false, true] {
+            let mut m = Snes::new(r.clone(), None).unwrap();
+            assert_eq!(m.bus.sram.len(), 0x2000);
+            m.verify = verify;
+            m.run_frame(0);
+            assert_eq!((m.cpu.stp, m.bus.wram[0x101], m.bus.wram[0x100], m.mismatches), (1, 1, 2, 0));
+        }
     }
 }
