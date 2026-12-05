@@ -1,12 +1,13 @@
 //! Super Nintendo : processeur 65816 recompilé (recomp.rs), bus (cartouche, DMA, HDMA), vidéo, son
-//! (SPC700 recompilé (spc_recomp.rs) et DSP). Les interpréteurs (cpu.rs, spc.rs) ne servent qu'aux essais
-//! (`verify`).
+//! (SPC700 recompilé (spc_recomp.rs) et DSP), second 65816 de la puce SA-1 (sa1.rs, recompilé par recomp.rs
+//! lui aussi). Les interpréteurs (cpu.rs, spc.rs) ne servent qu'aux essais (`verify`).
 pub mod bus;
 pub mod cpu;
 pub mod dsp;
 pub mod hd;
 pub mod ppu;
 pub mod recomp;
+pub mod sa1;
 pub mod spc;
 pub mod sdd1;
 pub mod spc_recomp;
@@ -18,10 +19,18 @@ use crate::system::{Machine, SystemInfo};
 use bus::Bus;
 use cpu::{Bus65, Cpu, Exec};
 use recomp::Flags;
+use sa1::Sa1Bus;
 use spc::Apu;
 
-/// Clés des blocs du SPC700 dans le moteur commun (celles du 65816 tiennent sur 27 bits).
+/// Clés des blocs du SPC700 dans le moteur commun (celles du 65816 tiennent sur 27 bits, plus le bloc de la
+/// cartouche choisi par le Super MMC sur les bits 27 à 29), et celles du 65816 de la puce SA-1.
 const SPC_KEY: u32 = 0x8000_0000;
+const SA1_KEY: u32 = 0x4000_0000;
+
+/// Position de l'indicateur de synchronisation depuis l'état que reçoit le code recompilé : la machine
+/// pour le processeur de la console, `sa1_cpu` pour celui de la puce SA-1.
+const SYNC: i32 = (std::mem::offset_of!(Snes, bus) + std::mem::offset_of!(Bus, sync)) as i32;
+const SA1_SYNC: i32 = (std::mem::offset_of!(Snes, bus) + std::mem::offset_of!(Bus, sa1_sync)) as i32 - std::mem::offset_of!(Snes, sa1_cpu) as i32;
 
 /// En tête : le processeur, dont le code recompilé reçoit l'adresse (celle de la machine).
 #[repr(C)]
@@ -42,6 +51,9 @@ pub struct Snes {
     verify_log: Vec<String>,
     /// Plans agrandis du rendu par plans (gardés d'une image à l'autre).
     hd_scratch: hd::Scratch,
+    /// Second 65816 (puce SA-1) : son code recompilé reçoit l'adresse de cet état.
+    pub sa1_cpu: Cpu,
+    pub sa1_blocks_run: u64,
 }
 
 fn apu<'a>(p: *mut Apu) -> &'a mut Apu {
@@ -105,11 +117,48 @@ extern "C" fn h_soft_int(s: *mut Snes, which: u32) -> u32 {
     0
 }
 
+/// La machine depuis l'état du second processeur (reçu par son code recompilé).
+fn sa1m<'a>(c: *mut Cpu) -> &'a mut Snes {
+    // SAFETY : appelé par le code du SA-1 avec l'adresse de son état, champ de la machine qui l'exécute.
+    unsafe { &mut *((c as *mut u8).sub(std::mem::offset_of!(Snes, sa1_cpu)) as *mut Snes) }
+}
+extern "C" fn h1_read(c: *mut Cpu, a: u32) -> u32 {
+    Sa1Bus(&mut sa1m(c).bus).read(a) as u32
+}
+extern "C" fn h1_write(c: *mut Cpu, a: u32, v: u32) -> u32 {
+    Sa1Bus(&mut sa1m(c).bus).write(a, v as u8);
+    0
+}
+extern "C" fn h1_idle(c: *mut Cpu) -> u32 {
+    Sa1Bus(&mut sa1m(c).bus).idle();
+    0
+}
+extern "C" fn h1_fetch(c: *mut Cpu, first: u32, n: u32) -> u32 {
+    let mut bus = Sa1Bus(&mut sa1m(c).bus);
+    for i in 0..n {
+        bus.read((first & 0xFF_0000) | (first.wrapping_add(i) & 0xFFFF));
+    }
+    0
+}
+extern "C" fn h1_soft_int(c: *mut Cpu, which: u32) -> u32 {
+    let m = sa1m(c);
+    let mut ex = Exec { cpu: &mut m.sa1_cpu, bus: &mut Sa1Bus(&mut m.bus) };
+    if which == 0 {
+        ex.interrupt(0xFFE6, 0xFFFE, true);
+    } else {
+        ex.interrupt(0xFFE4, 0xFFF4, true);
+    }
+    0
+}
+
 impl Snes {
     pub fn new(rom: Vec<u8>, dir: Option<&Path>) -> Result<Box<Snes>, String> {
         let bus = Bus::new(rom)?;
         // Sans optimisation de Cranelift : traduction plus courte, même vitesse ensuite (mesuré, PC et téléphone).
-        let jit = Jit::with_opt(dir, crate::jit::hash(&bus.rom), "none")?;
+        // Le code traduit lit `sync` à une position fixe depuis l'état reçu : ces positions entrent dans
+        // l'empreinte du cache, un cache fait pour une autre disposition de la machine est ignoré.
+        let layout = (SYNC as u32 as u64) << 32 | SA1_SYNC as u32 as u64;
+        let jit = Jit::with_opt(dir, crate::jit::hash(&bus.rom) ^ layout.wrapping_mul(0x9E37_79B9_7F4A_7C15), "none")?;
         let mut s = Box::new(Snes {
             cpu: Cpu::new(),
             bus,
@@ -123,6 +172,8 @@ impl Snes {
             mismatches: 0,
             verify_log: Vec::new(),
             hd_scratch: Default::default(),
+            sa1_cpu: Cpu::new(),
+            sa1_blocks_run: 0,
         });
         let h = &mut s.cpu.helpers;
         h[recomp::H_READ] = h_read as *const () as usize;
@@ -131,6 +182,13 @@ impl Snes {
         h[recomp::H_FETCH] = h_fetch as *const () as usize;
         h[recomp::H_ADC_SBC] = h_adc_sbc as *const () as usize;
         h[recomp::H_SOFT_INT] = h_soft_int as *const () as usize;
+        let h = &mut s.sa1_cpu.helpers;
+        h[recomp::H_READ] = h1_read as *const () as usize;
+        h[recomp::H_WRITE] = h1_write as *const () as usize;
+        h[recomp::H_IDLE] = h1_idle as *const () as usize;
+        h[recomp::H_FETCH] = h1_fetch as *const () as usize;
+        h[recomp::H_ADC_SBC] = h_adc_sbc as *const () as usize;
+        h[recomp::H_SOFT_INT] = h1_soft_int as *const () as usize;
         let h = &mut s.bus.apu.helpers;
         h[spc_recomp::H_READ] = hs_read as *const () as usize;
         h[spc_recomp::H_WRITE] = hs_write as *const () as usize;
@@ -151,7 +209,7 @@ impl Snes {
     }
 
     fn save_path(&self) -> Option<PathBuf> {
-        if self.bus.sram.is_empty() {
+        if self.bus.sram.is_empty() || self.bus.sa1.as_ref().is_some_and(|s| !s.battery) {
             return None;
         }
         self.dir.as_ref().map(|d| d.join("cartouche.srm"))
@@ -164,33 +222,171 @@ impl Snes {
     fn build(&self, pb: u8, pc: u16, flags: Flags) -> recomp::Built {
         let bus = &self.bus;
         let code = |a: u32| bus.code_byte(a);
-        let sync = (std::mem::offset_of!(Snes, bus) + std::mem::offset_of!(Bus, sync)) as i32;
-        recomp::build(&*self.jit.isa, &code, pb, pc, flags, sync, recomp::MAX_INSTRUCTIONS)
+        recomp::build(&*self.jit.isa, &code, pb, pc, flags, SYNC, recomp::MAX_INSTRUCTIONS)
     }
 
     /// Bloc traduit qui commence au PC dans le mode courant (traduit maintenant s'il ne l'est pas).
     fn block(&mut self) -> BlockFn {
         let flags = self.flags();
         let addr = ((self.cpu.pb as u32) << 16) | self.cpu.pc as u32;
-        let key = flags.key(addr);
+        let key = flags.key(addr) | self.bus.rom_block(addr) << 27;
         if let Some(f) = self.jit.get(key) {
             return f;
         }
         let built = self.build(self.cpu.pb, self.cpu.pc, flags);
-        let in_ram = Bus::wram_index(addr).is_some();
-        if in_ram {
-            let mut a = addr;
-            while a < built.end.max(addr + 1) {
-                if let Some(i) = Bus::wram_index(a) {
-                    self.bus.code_map[i] = 1;
-                }
-                a += 1;
-            }
-            self.ram_blocks.push(key);
-        }
+        let in_ram = self.mark_code(key, addr, built.end, false);
         match self.jit.compile_with(key, built.func, !in_ram) {
             Ok(f) => f,
             Err(e) => panic!("65816 : bloc {addr:06X} non traduit : {e}"),
+        }
+    }
+
+    /// Bloc placé en mémoire vive (vrai) : ses octets sont notés, une écriture dessus le fera oublier.
+    fn mark_code(&mut self, key: u32, addr: u32, end: u32, side: bool) -> bool {
+        let in_ram = self.bus.mark_code(addr, side);
+        if in_ram {
+            for a in addr + 1..end {
+                self.bus.mark_code(a, side);
+            }
+            self.ram_blocks.push(key);
+        }
+        in_ram
+    }
+
+    /// Blocs de la mémoire vive oubliés si leur code a été réécrit.
+    fn forget_ram_code(&mut self) {
+        if self.bus.code_dirty {
+            self.bus.code_dirty = false;
+            for key in self.ram_blocks.drain(..) {
+                self.jit.remove(key);
+            }
+            self.bus.code_map.fill(0);
+            if let Some(s) = &mut self.bus.sa1 {
+                s.iram_code.fill(0);
+                s.bw_code.fill(0);
+                s.window_code = false;
+            }
+        }
+    }
+
+    /// Bloc du SA-1 qui commence à son PC (traduit maintenant s'il ne l'est pas).
+    fn sa1_block(&mut self) -> BlockFn {
+        let c = &self.sa1_cpu;
+        let flags = Flags { m8: c.m8(), x8: c.x8(), e: c.e != 0 };
+        let addr = ((c.pb as u32) << 16) | c.pc as u32;
+        let key = SA1_KEY | flags.key(addr) | self.bus.rom_block(addr) << 27;
+        if let Some(f) = self.jit.get(key) {
+            return f;
+        }
+        let built = {
+            let bus = &self.bus;
+            let code = |a: u32| bus.sa1_code_byte(a);
+            recomp::build(&*self.jit.isa, &code, c.pb, c.pc, flags, SA1_SYNC, recomp::MAX_INSTRUCTIONS)
+        };
+        let in_ram = self.mark_code(key, addr, built.end, true);
+        match self.jit.compile_with(key, built.func, !in_ram) {
+            Ok(f) => f,
+            Err(e) => panic!("SA-1 : bloc {addr:06X} non traduit : {e}"),
+        }
+    }
+
+    /// Le second processeur rattrape le temps de la console : interruptions, attente ou blocs.
+    fn run_sa1(&mut self) {
+        if self.bus.sa1.as_ref().unwrap().tmc & 3 != 0 {
+            self.bus.sa1_timer();
+        }
+        let now = self.bus.clock;
+        loop {
+            let s = self.bus.sa1.as_mut().unwrap();
+            if s.clock >= now {
+                break;
+            }
+            // RESET ou attente (RDYB) tenus par la console.
+            if s.ccnt & 0x60 != 0 {
+                s.clock = now;
+                break;
+            }
+            if s.reset_pending {
+                s.reset_pending = false;
+                self.sa1_cpu = Cpu { pc: s.crv, helpers: self.sa1_cpu.helpers, ..Cpu::new() };
+            }
+            let c = &mut self.sa1_cpu;
+            let vector = if s.nmi_pending {
+                s.nmi_pending = false;
+                c.wai = 0;
+                Some((s.cnv, 0xFFEA, 0xFFFA))
+            } else if s.irq() && (c.p & cpu::I == 0 || c.wai != 0) {
+                c.wai = 0;
+                (c.p & cpu::I == 0).then_some((s.civ, 0xFFEE, 0xFFFE))
+            } else if c.wai != 0 || c.stp != 0 {
+                s.clock = now;
+                break;
+            } else {
+                let f = self.sa1_block();
+                self.sa1_blocks_run += 1;
+                self.bus.sa1_sync = false;
+                if self.verify {
+                    self.run_verified_sa1(f);
+                } else {
+                    // SAFETY : bloc traduit pour ce processeur (état en tête, runtime dans `helpers`).
+                    unsafe { f(&mut self.sa1_cpu as *mut Cpu as *mut u8) };
+                }
+                self.bus.sa1_sync = false;
+                self.forget_ram_code();
+                None
+            };
+            // Vecteurs du SA-1 : les registres CNV et CIV, pas la cartouche.
+            if let Some((v, native, emu)) = vector {
+                self.bus.sa1.as_mut().unwrap().vector = Some(v);
+                Exec { cpu: &mut self.sa1_cpu, bus: &mut Sa1Bus(&mut self.bus) }.interrupt(native, emu, false);
+                self.bus.sa1.as_mut().unwrap().vector = None;
+            }
+        }
+    }
+
+    /// Essais : le bloc du SA-1, puis l'interpréteur depuis le même état jusqu'à la même heure.
+    fn run_verified_sa1(&mut self, f: BlockFn) {
+        let (cpu0, bus0) = (self.sa1_cpu.clone(), self.bus.clone());
+        let start = ((cpu0.pb as u32) << 16) | cpu0.pc as u32;
+        unsafe { f(&mut self.sa1_cpu as *mut Cpu as *mut u8) };
+        let (cj, bj) = (self.sa1_cpu.clone(), self.bus.clone());
+        self.sa1_cpu = cpu0;
+        self.bus = bus0;
+        let (end, mut steps) = (bj.sa1.as_ref().unwrap().clock, 0);
+        while self.bus.sa1.as_ref().unwrap().clock < end && steps < 200 {
+            Exec { cpu: &mut self.sa1_cpu, bus: &mut Sa1Bus(&mut self.bus) }.step();
+            steps += 1;
+            if self.sa1_cpu.wai != 0 || self.sa1_cpu.stp != 0 {
+                break;
+            }
+        }
+        let (r, j) = (&self.sa1_cpu, &cj);
+        let mut diff = Vec::new();
+        for (name, x, y) in [("A", r.a, j.a), ("X", r.x, j.x), ("Y", r.y, j.y), ("S", r.s, j.s), ("D", r.d, j.d), ("PC", r.pc, j.pc)] {
+            if x != y {
+                diff.push(format!("{name} {x:04X}≠{y:04X}"));
+            }
+        }
+        for (name, x, y) in [("DB", r.db, j.db), ("PB", r.pb, j.pb), ("P", r.p, j.p), ("E", r.e, j.e), ("WAI", r.wai, j.wai), ("STP", r.stp, j.stp)] {
+            if x != y {
+                diff.push(format!("{name} {x:02X}≠{y:02X}"));
+            }
+        }
+        let (sr, sj) = (self.bus.sa1.as_ref().unwrap(), bj.sa1.as_ref().unwrap());
+        if sr.clock != sj.clock {
+            diff.push(format!("horloge {}≠{}", sr.clock, sj.clock));
+        }
+        if sr.iram != sj.iram {
+            diff.push("I-RAM".into());
+        }
+        if self.bus.sram != bj.sram {
+            diff.push("BW-RAM".into());
+        }
+        if !diff.is_empty() {
+            self.mismatches += 1;
+            if self.verify_log.len() < 30 {
+                self.verify_log.push(format!("SA-1 bloc {start:06X} ({steps} instructions, interpréteur ≠ recompilé) : {}", diff.join(", ")));
+            }
         }
     }
 
@@ -200,7 +396,7 @@ impl Snes {
             self.bus.nmi_pending = false;
             self.cpu.wai = 0;
             Exec { cpu: &mut self.cpu, bus: &mut self.bus }.interrupt(0xFFEA, 0xFFFA, false);
-        } else if self.bus.irq_flag && self.bus.nmitimen & 0x30 != 0 && (self.cpu.p & cpu::I == 0 || self.cpu.wai != 0) {
+        } else if (self.bus.irq_flag && self.bus.nmitimen & 0x30 != 0 || self.bus.sa1_irq) && (self.cpu.p & cpu::I == 0 || self.cpu.wai != 0) {
             self.cpu.wai = 0;
             if self.cpu.p & cpu::I == 0 {
                 Exec { cpu: &mut self.cpu, bus: &mut self.bus }.interrupt(0xFFEE, 0xFFFE, false);
@@ -218,13 +414,10 @@ impl Snes {
                 unsafe { f(self as *mut Snes as *mut u8) };
             }
             self.bus.sync = false;
-            if self.bus.code_dirty {
-                self.bus.code_dirty = false;
-                for key in self.ram_blocks.drain(..) {
-                    self.jit.remove(key);
-                }
-                self.bus.code_map.fill(0);
-            }
+            self.forget_ram_code();
+        }
+        if self.bus.sa1.is_some() {
+            self.run_sa1();
         }
         self.run_apu();
     }
@@ -387,7 +580,7 @@ impl Snes {
             if compiled >= limit {
                 break;
             }
-            let key = flags.key(addr);
+            let key = flags.key(addr) | self.bus.rom_block(addr) << 27;
             if Bus::wram_index(addr).is_some() || !seen.insert(key) || self.jit.get(key).is_some() {
                 continue;
             }
@@ -432,7 +625,7 @@ impl Machine for Snes {
     }
 
     fn save_ram(&self) -> Option<Vec<u8>> {
-        if self.bus.sram.is_empty() {
+        if self.bus.sram.is_empty() || self.bus.sa1.as_ref().is_some_and(|s| !s.battery) {
             None
         } else {
             Some(self.bus.sram.clone())
@@ -481,10 +674,11 @@ impl Machine for Snes {
 
     fn stats(&self) -> String {
         format!(
-            "{} ({}) : {} blocs du 65816 et {} du SPC700 exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; horloge {} cycles, SPC700 {} cycles ; PC {:02X}{:04X}",
+            "{} ({}) : {} blocs du 65816{} et {} du SPC700 exécutés, {} traduits ({} relus du cache, {} nouveaux){} ; horloge {} cycles, SPC700 {} cycles ; PC {:02X}{:04X}",
             self.title(),
             if self.bus.pal { "PAL" } else { "NTSC" },
             self.blocks_run,
+            if self.bus.sa1.is_some() { format!(", {} du SA-1", self.sa1_blocks_run) } else { String::new() },
             self.spc_blocks_run,
             self.jit.len(),
             self.jit.loaded,

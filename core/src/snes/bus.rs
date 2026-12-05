@@ -1,6 +1,6 @@
-//! Bus de la Super Nintendo : cartouche (LoROM, HiROM), mémoire de travail, registres du processeur
-//! (interruptions, minuteries H/V, lecture des manettes, multiplication et division), DMA et HDMA, et
-//! cadence de l'image (lignes de 1364 cycles de l'horloge maîtresse, 262 lignes en NTSC, 312 en PAL).
+//! Bus de la Super Nintendo : cartouche (LoROM, HiROM, puces S-DD1 et SA-1), mémoire de travail, registres
+//! du processeur (interruptions, minuteries H/V, lecture des manettes, multiplication et division), DMA et
+//! HDMA, et cadence de l'image (lignes de 1364 cycles de l'horloge maîtresse, 262 lignes en NTSC, 312 en PAL).
 use std::sync::Arc;
 
 use super::cpu::Bus65;
@@ -78,6 +78,11 @@ pub struct Bus {
     /// Octets de la mémoire de travail qui portent du code traduit ; une écriture dessus l'invalide.
     pub code_map: Vec<u8>,
     pub code_dirty: bool,
+    /// Puce SA-1 de la cartouche (sa BW-RAM est `sram`) ; son code recompilé doit rendre la main ; elle
+    /// tient la ligne IRQ de la console.
+    pub sa1: Option<Box<crate::snes::sa1::Sa1>>,
+    pub sa1_sync: bool,
+    pub sa1_irq: bool,
 }
 
 /// Boutons, dans l'ordre de lecture de la manette : B, Y, Select, Start, haut, bas, gauche, droite, A, X, L, R.
@@ -105,7 +110,17 @@ impl Bus {
         // Puce S-DD1 : disposition 32, type 43 à 45.
         let sdd1 = (rom.get(header + 0x15) == Some(&0x32) && matches!(rom.get(header + 0x16), Some(0x43..=0x45))).then(crate::snes::sdd1::Sdd1::new);
         let sram_kb = rom.get(header + 0x18).copied().unwrap_or(0);
-        let sram = if (1..=8).contains(&sram_kb) { vec![0; 1024 << sram_kb] } else { Vec::new() };
+        // Puce SA-1 : disposition 23, type 32 à 35 (pile de sauvegarde : 32 et 35) ; BW-RAM d'au moins 8 Kio.
+        let chip = rom[header + 0x16];
+        let bw_len = 1024usize << sram_kb.clamp(3, 8);
+        let sa1 = (rom[header + 0x15] == 0x23 && matches!(chip, 0x32..=0x35)).then(|| Box::new(crate::snes::sa1::Sa1::new(matches!(chip, 0x32 | 0x35), bw_len)));
+        let sram = if sa1.is_some() {
+            vec![0; bw_len]
+        } else if (1..=8).contains(&sram_kb) {
+            vec![0; 1024 << sram_kb]
+        } else {
+            Vec::new()
+        };
         let country = rom.get(header + 0x19).copied().unwrap_or(0);
         let pal = (2..=12).contains(&country);
         Ok(Bus {
@@ -145,6 +160,9 @@ impl Bus {
             sync: false,
             code_map: vec![0; 0x20000],
             code_dirty: false,
+            sa1,
+            sa1_sync: false,
+            sa1_irq: false,
         })
     }
 
@@ -166,6 +184,9 @@ impl Bus {
     #[inline]
     fn rom_offset(&self, bank: u8, a: u16) -> Option<usize> {
         let len = self.rom.len();
+        if let Some(s) = &self.sa1 {
+            return s.rom_offset(bank, a).map(|o| o % len);
+        }
         if let Some(s) = &self.sdd1 {
             if bank >= 0xC0 {
                 return Some(((s.mmc[(bank as usize >> 4) & 3] as usize) << 20 | (bank as usize & 15) << 16 | a as usize) % len);
@@ -200,6 +221,9 @@ impl Bus {
     fn sram_offset(&self, bank: u8, a: u16) -> Option<usize> {
         if self.sram.is_empty() {
             return None;
+        }
+        if self.sa1.is_some() {
+            return self.bw_offset(bank, a);
         }
         let b = bank & 0x7F;
         match self.mapping {
@@ -271,6 +295,9 @@ impl Bus {
         if let Some(o) = self.sram_offset(bank, a) {
             return self.sram[o];
         }
+        if let (Some(s), true) = (&self.sa1, bank & 0x40 == 0 && (0x3000..0x3800).contains(&a)) {
+            return s.iram[a as usize & 0x7FF];
+        }
         self.rom_offset(bank, a).map(|o| self.rom[o]).unwrap_or(0xFF)
     }
 
@@ -308,11 +335,21 @@ impl Bus {
                         _ => 0,
                     };
                 }
+                0x2200..=0x23FF if self.sa1.is_some() => return self.sa1_reg_read(a),
+                0x3000..=0x37FF if self.sa1.is_some() => return self.sa1.as_ref().unwrap().iram[a as usize & 0x7FF],
+                0xFFEA..=0xFFEF if bank == 0 && self.sa1.is_some() => {
+                    if let Some(v) = self.sa1_vector(a) {
+                        return v;
+                    }
+                }
                 _ => {}
             }
         }
         if let Some(o) = self.sram_offset(bank, a) {
-            return self.sram[o];
+            return match &self.sa1 {
+                Some(s) if s.cc1 => self.cc1_read(o),
+                _ => self.sram[o],
+            };
         }
         match self.rom_offset(bank, a) {
             Some(o) => self.rom[o],
@@ -351,10 +388,15 @@ impl Bus {
                     }
                     return;
                 }
+                0x2200..=0x23FF if self.sa1.is_some() => return self.sa1_reg_write(a, v),
+                0x3000..=0x37FF if self.sa1.is_some() => return self.iram_write(a as usize & 0x7FF, v, false),
                 _ => {}
             }
         }
         if let Some(o) = self.sram_offset(bank, a) {
+            if self.sa1.is_some() {
+                return self.bw_write(o, v, false);
+            }
             self.sram[o] = v;
             self.sram_dirty = true;
         }
@@ -755,7 +797,7 @@ fn detect(rom: &[u8]) -> (Mapping, usize) {
         }
         let mut s = 0;
         let mode = rom[h + 0x15];
-        if lo && mode & 0xEF == 0x20 || !lo && mode & 0xEF == 0x21 {
+        if lo && (mode & 0xEF == 0x20 || mode == 0x23) || !lo && mode & 0xEF == 0x21 {
             s += 4;
         }
         let chk = u16::from_le_bytes([rom[h + 0x1E], rom[h + 0x1F]]);
