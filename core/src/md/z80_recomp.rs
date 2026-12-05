@@ -50,6 +50,8 @@ pub struct Built {
     pub instructions: usize,
     /// Fin du code lu (adresse qui suit le dernier octet).
     pub end: u32,
+    /// Octets d'opérandes relus en mémoire à l'exécution (voir `build_stretched`).
+    pub dynamic: Vec<u16>,
 }
 
 /// Traduit le bloc qui commence en `start` ; `code` lit les octets du programme.
@@ -58,6 +60,29 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: u
 }
 
 pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: usize, opts: Opts) -> Built {
+    build_with(isa, code, start, limit, opts, None, None)
+}
+
+/// Durées d'une machine qui étire les cycles du processeur (Amstrad : multiples d'une microseconde).
+#[derive(Clone, Copy)]
+pub struct Stretch {
+    /// (Octets de l'instruction, durée exacte en cycles) → durée dans l'unité de la machine.
+    pub time: fn(&[u8], u32) -> u32,
+    /// Moment des accès au bus dans l'instruction, ajouté à `Z80::cycles` avant chaque appel du runtime.
+    pub access: fn(&[u8]) -> u32,
+}
+
+/// Comme `build_opt`, avec les durées de `stretch` ; le bloc s'arrête aussi après l'instruction qui atteint
+/// `Z80::limit` (interruptions prises à l'instruction près).
+///
+/// `dynamic` : adresses d'opérandes (valeurs, adresses, déplacements, cibles de JP et CALL) que le programme
+/// réécrit ; ces octets sont relus en mémoire à l'exécution au lieu d'être figés dans le bloc, qui n'a donc
+/// pas à être retraduit quand ils changent. Ceux qui ont été traités ainsi sont rendus dans `Built::dynamic`.
+pub fn build_stretched(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: usize, opts: Opts, stretch: Stretch, dynamic: &dyn Fn(u16) -> bool) -> Built {
+    build_with(isa, code, start, limit, opts, Some(stretch), Some(dynamic))
+}
+
+fn build_with(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: usize, opts: Opts, stretch: Option<Stretch>, dynamic: Option<&dyn Fn(u16) -> bool>) -> Built {
     let call_conv = isa.default_call_conv();
     let mut sig = Signature::new(call_conv);
     sig.params.push(AbiParam::new(I64));
@@ -92,7 +117,7 @@ pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limi
         wmap = b.ins().load(I64, MemFlagsData::trusted(), ctx, o::WRITE_MAP);
     }
     let q0 = b.ins().uload8(I32, MemFlagsData::trusted(), ctx, o::Q);
-    let mut e = Emitter { b, code, ctx, r8, f, ix, iy, sp, rr, cyc, wz, sig1, sig2, sig_daa, pc: start, write_flag: None, opts, rmap, wmap, dirty: 0, q: Some(q0), flags_set: false };
+    let mut e = Emitter { b, code, ctx, r8, f, ix, iy, sp, rr, cyc, wz, sig1, sig2, sig_daa, pc: start, write_flag: None, opts, rmap, wmap, dirty: 0, q: Some(q0), flags_set: false, stretch, ins: [0; 6], pre: 0, dynamic, dyn_used: Vec::new() };
     e.load_state();
     let zero = e.k(0);
     e.b.def_var(e.cyc, zero);
@@ -112,6 +137,10 @@ pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limi
             e.q = if e.flags_set { Some(e.getf()) } else { None };
         }
         e.flags_set = false;
+        if e.stretch.is_some() {
+            e.ins = std::array::from_fn(|i| (e.code)(e.pc.wrapping_add(i as u16)));
+            e.pre = 0;
+        }
         count += 1;
         let open = e.step();
         end = end.max(e.pc as u32);
@@ -121,10 +150,10 @@ pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limi
         let next = e.pc;
         e.end_instruction(next);
     }
-    let Emitter { mut b, .. } = e;
+    let Emitter { mut b, dyn_used, .. } = e;
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
-    Built { func, instructions: count, end }
+    Built { func, instructions: count, end, dynamic: dyn_used }
 }
 
 struct Emitter<'a, 'c> {
@@ -152,6 +181,12 @@ struct Emitter<'a, 'c> {
     dirty: u32,
     q: Option<Value>,
     flags_set: bool,
+    /// Durées étirées : octets de l'instruction en cours, cycles exacts de ses préfixes.
+    stretch: Option<Stretch>,
+    ins: [u8; 6],
+    pre: u32,
+    dynamic: Option<&'c dyn Fn(u16) -> bool>,
+    dyn_used: Vec<u16>,
 }
 
 const REG_OFFSET: [i32; 8] = [o::B, o::C, o::D, o::E, o::H, o::L, -1, o::A];
@@ -195,7 +230,19 @@ impl Emitter<'_, '_> {
         let sh = bit.trailing_zeros();
         self.shlk(c, sh)
     }
+    /// Cycles d'un préfixe : comptés avec ceux de l'instruction quand les durées sont étirées.
+    fn cyc_pre(&mut self, n: u32) {
+        if self.stretch.is_some() {
+            self.pre += n;
+        } else {
+            self.cyc_add(n);
+        }
+    }
     fn cyc_add(&mut self, n: u32) {
+        let n = match self.stretch {
+            Some(s) => (s.time)(&self.ins, self.pre + n),
+            None => n,
+        };
         let c = self.b.use_var(self.cyc);
         let v = self.addk(c, n);
         self.b.def_var(self.cyc, v);
@@ -208,6 +255,41 @@ impl Emitter<'_, '_> {
     fn fetch16(&mut self) -> u16 {
         let lo = self.fetch() as u16;
         lo | ((self.fetch() as u16) << 8)
+    }
+    /// Les `n` prochains octets comptent-ils un opérande réécrit par le programme ?
+    fn is_dynamic(&self, n: u16) -> bool {
+        self.dynamic.is_some_and(|d| (0..n).any(|i| d(self.pc.wrapping_add(i))))
+    }
+    /// Octet d'opérande : constante, ou relu en mémoire s'il est réécrit par le programme.
+    fn imm8(&mut self) -> Value {
+        if !self.is_dynamic(1) {
+            let v = self.fetch() as u32;
+            return self.k(v);
+        }
+        self.dyn_used.push(self.pc);
+        let a = self.k(self.pc as u32);
+        self.pc = self.pc.wrapping_add(1);
+        self.read(a)
+    }
+    fn imm16(&mut self) -> Value {
+        if !self.is_dynamic(2) {
+            let v = self.fetch16() as u32;
+            return self.k(v);
+        }
+        let lo = self.imm8();
+        let hi = self.imm8();
+        let hi = self.shlk(hi, 8);
+        self.or(hi, lo)
+    }
+    /// Déplacement signé de (IX+d).
+    fn disp(&mut self) -> Value {
+        if !self.is_dynamic(1) {
+            let d = self.fetch() as i8 as i32 as u32;
+            return self.k(d);
+        }
+        let v = self.imm8();
+        let v = self.b.ins().ireduce(cranelift_codegen::ir::types::I8, v);
+        self.b.ins().sextend(I32, v)
     }
 
     fn get(&mut self, r: usize) -> Value {
@@ -423,6 +505,17 @@ impl Emitter<'_, '_> {
             self.exit_const(next);
             self.b.switch_to_block(cont);
         }
+        if self.stretch.is_some() {
+            let out = self.b.create_block();
+            let cont = self.b.create_block();
+            let limit = self.b.ins().load(I32, MemFlagsData::trusted(), self.ctx, o::LIMIT);
+            let c = self.b.use_var(self.cyc);
+            let over = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, c, limit);
+            self.b.ins().brif(over, out, &[], cont, &[]);
+            self.b.switch_to_block(out);
+            self.exit_const(next);
+            self.b.switch_to_block(cont);
+        }
     }
     fn store_u8(&mut self, v: Value, off: i32) {
         self.b.ins().istore8(MemFlagsData::trusted(), v, self.ctx, off);
@@ -447,7 +540,11 @@ impl Emitter<'_, '_> {
         self.b.ins().load(I64, MemFlagsData::trusted(), slot, 0)
     }
     fn note_cycles(&mut self) {
-        if self.opts.direct {
+        if let Some(s) = self.stretch {
+            let c = self.b.use_var(self.cyc);
+            let c = self.addk(c, (s.access)(&self.ins));
+            self.b.ins().store(MemFlagsData::trusted(), c, self.ctx, o::CYCLES);
+        } else if self.opts.direct {
             let c = self.b.use_var(self.cyc);
             self.b.ins().store(MemFlagsData::trusted(), c, self.ctx, o::CYCLES);
         }
@@ -561,9 +658,9 @@ impl Emitter<'_, '_> {
         match x {
             Idx::Hl => self.hl(),
             _ => {
-                let d = self.fetch() as i8 as i32 as u32;
+                let d = self.disp();
                 let base = self.idx(x);
-                let a = self.addk(base, d);
+                let a = self.b.ins().iadd(base, d);
                 let a = self.andk(a, 0xFFFF);
                 self.set_wz(a);
                 a
@@ -886,18 +983,18 @@ impl Emitter<'_, '_> {
         let op = self.fetch();
         match op {
             0xCB => {
-                let d = self.fetch() as i8 as i32 as u32;
+                let d = self.disp();
                 let base = self.idx(x);
-                let m = self.addk(base, d);
+                let m = self.b.ins().iadd(base, d);
                 let m = self.andk(m, 0xFFFF);
                 self.set_wz(m);
-                self.cyc_add(8);
+                self.cyc_pre(8);
                 self.cb(x, Some(m))
             }
             0xDD | 0xFD | 0xED => {
                 if self.opts.exact {
                     self.r_inc();
-                    self.cyc_add(4);
+                    self.cyc_pre(4);
                 }
                 match op {
                     0xDD => self.indexed(Idx::Ix),
@@ -906,7 +1003,7 @@ impl Emitter<'_, '_> {
                 }
             }
             _ => {
-                self.cyc_add(4);
+                self.cyc_pre(4);
                 // Opérande (IX+d) : lecture du déplacement et calcul de l'adresse.
                 let more = match op {
                     0x36 => 5,
@@ -916,7 +1013,7 @@ impl Emitter<'_, '_> {
                     _ => 0,
                 };
                 if self.opts.exact {
-                    self.cyc_add(more);
+                    self.cyc_pre(more);
                 }
                 self.main(op, x)
             }
@@ -1003,8 +1100,7 @@ impl Emitter<'_, '_> {
                 return self.branch(t, 12, target, 7, next, true);
             }
             _ if z == 1 && q == 0 && op < 0x40 => {
-                let v = self.fetch16() as u32;
-                let v = self.k(v);
+                let v = self.imm16();
                 self.set_rp(p, x, v);
                 10
             }
@@ -1031,32 +1127,28 @@ impl Emitter<'_, '_> {
                 7
             }
             0x22 => {
-                let a = self.fetch16() as u32;
-                let a = self.k(a);
+                let a = self.imm16();
                 let v = self.idx(x);
                 self.write16(a, v);
                 self.set_wz1(a);
                 16
             }
             0x2A => {
-                let a = self.fetch16() as u32;
-                let a = self.k(a);
+                let a = self.imm16();
                 let v = self.read16(a);
                 self.set_idx(x, v);
                 self.set_wz1(a);
                 16
             }
             0x32 => {
-                let a = self.fetch16() as u32;
-                let a = self.k(a);
+                let a = self.imm16();
                 let v = self.get(7);
                 self.write(a, v);
                 self.set_wz_a(a);
                 13
             }
             0x3A => {
-                let a = self.fetch16() as u32;
-                let a = self.k(a);
+                let a = self.imm16();
                 let v = self.read(a);
                 self.set(7, v);
                 self.set_wz1(a);
@@ -1081,8 +1173,7 @@ impl Emitter<'_, '_> {
             }
             _ if z == 6 && op < 0x40 => {
                 let m = if y == 6 { Some(self.mem_addr(x)) } else { None };
-                let v = self.fetch() as u32;
-                let v = self.k(v);
+                let v = self.imm8();
                 self.set_r(y, x, m, v);
                 if y == 6 {
                     10
@@ -1228,6 +1319,22 @@ impl Emitter<'_, '_> {
                 self.set_wz(w);
                 return self.branch(t, 10, a, 10, next, false);
             }
+            0xC3 if self.is_dynamic(2) => {
+                let t = self.imm16();
+                self.set_wz(t);
+                self.cyc_add(10);
+                self.exit(t);
+                return false;
+            }
+            0xCD if self.is_dynamic(2) => {
+                let t = self.imm16();
+                let n = self.k(self.pc as u32);
+                self.push(n);
+                self.set_wz(t);
+                self.cyc_add(17);
+                self.exit(t);
+                return false;
+            }
             0xC3 => {
                 let a = self.fetch16();
                 let w = self.k(a as u32);
@@ -1237,10 +1344,9 @@ impl Emitter<'_, '_> {
                 return false;
             }
             0xD3 | 0xDB => {
-                let n = self.fetch() as u32;
+                let nk = self.imm8();
                 let a = self.get(7);
                 let hi = self.shlk(a, 8);
-                let nk = self.k(n);
                 let port = self.or(nk, hi);
                 if op == 0xD3 {
                     self.port_out(port, a);
@@ -1337,8 +1443,7 @@ impl Emitter<'_, '_> {
                 return false;
             }
             _ if op >> 6 == 3 && z == 6 => {
-                let v = self.fetch() as u32;
-                let v = self.k(v);
+                let v = self.imm8();
                 self.alu(y, v);
                 7
             }
@@ -1480,8 +1585,7 @@ impl Emitter<'_, '_> {
                     15
                 }
                 3 => {
-                    let a = self.fetch16() as u32;
-                    let a = self.k(a);
+                    let a = self.imm16();
                     if q == 0 {
                         let v = self.get_rp(p, Idx::Hl);
                         self.write16(a, v);

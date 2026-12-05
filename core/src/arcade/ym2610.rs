@@ -195,8 +195,8 @@ impl Channel {
 }
 
 #[derive(Clone, Default)]
-struct Ssg {
-    r: [u8; 16],
+pub(crate) struct Ssg {
+    pub(crate) r: [u8; 16],
     cnt: [u16; 3],
     out: [bool; 3],
     noise_cnt: u16,
@@ -215,7 +215,7 @@ fn ssg_volume(i: usize) -> i32 {
 }
 
 impl Ssg {
-    fn write(&mut self, r: usize, v: u8) {
+    pub(crate) fn write(&mut self, r: usize, v: u8) {
         self.r[r & 15] = v;
         if r == 13 {
             self.env_cnt = 0;
@@ -225,7 +225,7 @@ impl Ssg {
         }
     }
     /// Un pas du générateur (horloge du SSG / 8 : 250 kHz).
-    fn tick(&mut self) {
+    pub(crate) fn tick(&mut self) {
         for c in 0..3 {
             let p = (self.r[2 * c] as u16 | (self.r[2 * c + 1] as u16 & 15) << 8).max(1);
             self.cnt[c] += 1;
@@ -271,13 +271,17 @@ impl Ssg {
         }
     }
     fn output(&self) -> i32 {
-        let mut v = 0;
+        self.levels().iter().sum()
+    }
+    /// Sortie de chacune des trois voies (machines qui les placent à gauche, au centre et à droite).
+    pub(crate) fn levels(&self) -> [i32; 3] {
+        let mut v = [0; 3];
         for c in 0..3 {
             let tone = self.r[7] & (1 << c) != 0 || self.out[c];
             let noise = self.r[7] & (8 << c) != 0 || self.noise & 1 != 0;
             if tone && noise {
                 let l = self.r[8 + c];
-                v += ssg_volume(if l & 16 != 0 { self.env_step as usize & 31 } else { (l as usize & 15) * 2 + (l & 15 != 0) as usize });
+                v[c] = ssg_volume(if l & 16 != 0 { self.env_step as usize & 31 } else { (l as usize & 15) * 2 + (l & 15 != 0) as usize });
             }
         }
         v

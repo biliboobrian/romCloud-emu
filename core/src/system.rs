@@ -59,7 +59,7 @@ pub trait Machine {
 }
 
 /// Identifiants des systèmes recompilés (ceux de l'application).
-pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "ngp", "vita", "wiiu"];
+pub const SYSTEMS: &[&str] = &["gb", "gbc", "snes", "md", "sms", "gg", "nes", "n64", "nds", "psx", "arcade", "psp", "xbox", "gba", "dc", "saturn", "gc", "ngp", "vita", "wiiu", "gx4000"];
 
 static BIOS_DIR: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
 
@@ -142,6 +142,7 @@ pub fn open(system: &str, rom: Vec<u8>, dir: Option<&Path>, recompile: bool) -> 
         "nes" => Ok(crate::nes::Nes::new(rom, dir)?),
         "gg" => Ok(crate::sms::MasterSystem::game_gear(rom, dir)?),
         "sms" => Ok(crate::sms::MasterSystem::new(rom, dir)?),
+        "gx4000" => Ok(crate::gx4000::Gx4000::new(rom, dir)?),
         "nds" => Ok(crate::nds::Nds::new(rom, dir)?),
         "gba" => Ok(crate::gba::Gba::new(rom, dir)?),
         "md" => Ok(crate::md::MegaDrive::new(rom, dir)?),

@@ -239,6 +239,19 @@ object Systems {
         recompiled = true,
     )
 
+    /** Amstrad GX4000 (bits de core/src/gx4000/mod.rs) : manette à deux boutons, PAUSE est le bouton de la console. */
+    val GX4000 = EmuSystem(
+        id = "gx4000",
+        name = "Amstrad GX4000",
+        shortName = "GX4000",
+        extensions = listOf("cpr"),
+        buttons = SMS.buttons,
+        pad = SMS.pad,
+        defaultKeys = SMS.defaultKeys,
+        aspect = 4f / 3f,
+        recompiled = true,
+    )
+
     /** NES (bits dans l'ordre du registre de la manette, core/src/nes/mod.rs). */
     val NES = EmuSystem(
         id = "nes",
@@ -864,7 +877,7 @@ object Systems {
         touchFull = true,
     )
 
-    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP, VITA, WIIU)
+    val all: List<EmuSystem> = listOf(GB, GBC, SNES, MD, SMS, GG, NES, N64, NDS, PSX, ARCADE, PSP, XBOX, GBA, DC, SATURN, GC, NGP, VITA, WIIU, GX4000)
 
     fun byId(id: String): EmuSystem? = all.firstOrNull { it.id == id }
 
