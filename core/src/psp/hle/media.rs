@@ -1,4 +1,4 @@
-//! Codecs : ATRAC3 / ATRAC3+ (décodés par atrac.rs), films (image sautée, son ATRAC3+ décodé).
+//! Codecs : ATRAC3 / ATRAC3+ (décodés par atrac.rs), films (image H.264 décodée par h264.rs, son ATRAC3+).
 use super::*;
 
 #[derive(Clone, Default)]
@@ -44,6 +44,13 @@ pub struct Mpeg {
     /// Son du film : octets du flux élémentaire (trames ATRAC3+ précédées de 8 octets) et décodeur.
     es: std::collections::VecDeque<u8>,
     dec: Option<(usize, atrac3p::Dec)>,
+    /// Image du film : octets du flux élémentaire H.264 pas encore décodés, débuts des unités d'accès
+    /// (délimiteurs) trouvés dedans, position jusqu'où ils ont été cherchés, et décodeur.
+    ves: Vec<u8>,
+    aus: std::collections::VecDeque<usize>,
+    scan: usize,
+    vdec: Option<Box<h264::Decoder>>,
+    shown: bool,
 }
 
 pub struct Media {
@@ -51,10 +58,13 @@ pub struct Media {
     pub atrac: Vec<Option<Atrac>>,
     pub mpeg: u32,
     pub psmf_status: u32,
+    /// Taille du flux du film en cours (en-tête PSMF), 0 inconnue ; format de pixel des images décodées.
+    pub mpeg_size: u32,
+    pub mpeg_mode: u32,
 }
 impl Media {
     pub fn new() -> Media {
-        Media { m: Mpeg::default(), atrac: vec![None; 6], mpeg: 0, psmf_status: 0 }
+        Media { m: Mpeg::default(), atrac: vec![None; 6], mpeg: 0, psmf_status: 0, mpeg_size: 0, mpeg_mode: 3 }
     }
 }
 
@@ -398,6 +408,14 @@ impl Mpeg {
                     self.es.extend(&d[a + 4..b]);
                 }
             }
+            // Flux vidéo : charge utile du paquet, à la suite du flux élémentaire.
+            if id & 0xF0 == 0xE0 && o + 9 <= d.len() {
+                let (a, b) = (o + 9 + d[o + 8] as usize, (o + 6 + n).min(d.len()));
+                if a < b && self.ves.len() < 1 << 23 {
+                    self.ves.extend_from_slice(&d[a..b]);
+                    self.find_units();
+                }
+            }
             if (id & 0xF0 == 0xE0 || id == 0xBD) && o + 14 <= d.len() && d[o + 7] & 0x80 != 0 {
                 let b = &d[o + 9..o + 14];
                 let pts = ((b[0] as u64 >> 1 & 7) << 30) | (b[1] as u64) << 22 | (b[2] as u64 >> 1) << 15 | (b[3] as u64) << 7 | b[4] as u64 >> 1;
@@ -419,6 +437,70 @@ impl Mpeg {
     fn used(&self) -> u32 {
         let first = |q: &std::collections::VecDeque<(u64, u32)>| q.front().map(|x| x.1).unwrap_or(self.written);
         self.written - first(&self.video).min(first(&self.audio))
+    }
+}
+impl Mpeg {
+    /// Cherche les délimiteurs d'unité d'accès (00 00 01, type 9) dans les octets nouveaux.
+    fn find_units(&mut self) {
+        let v = &self.ves;
+        let mut i = self.scan;
+        while i + 4 <= v.len() {
+            if v[i] == 0 && v[i + 1] == 0 && v[i + 2] == 1 {
+                if v[i + 3] & 31 == 9 {
+                    self.aus.push_back(i);
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+        self.scan = i;
+    }
+    /// Unités d'accès entières en attente : la dernière ne l'est qu'une fois tout le flux fourni.
+    fn units(&self, size: u32) -> usize {
+        let all = size == 0 || self.written as u64 * 2048 >= size as u64;
+        if all {
+            self.aus.len().max(!self.ves.is_empty() as usize)
+        } else {
+            self.aus.len().saturating_sub(1)
+        }
+    }
+    /// Décode l'unité d'accès suivante ; l'image, s'il en sort une, se lit par vdec.output().
+    fn video_frame(&mut self) {
+        let end = if self.aus.len() >= 2 { self.aus[1] } else { self.ves.len() };
+        let dec = self.vdec.get_or_insert_with(|| Box::new(h264::Decoder::new()));
+        dec.decode(&self.ves[..end]);
+        self.ves.drain(..end);
+        while self.aus.front().is_some_and(|&a| a < end) {
+            self.aus.pop_front();
+        }
+        for a in &mut self.aus {
+            *a -= end;
+        }
+        self.scan = self.scan.saturating_sub(end);
+    }
+}
+/// Écrit une image décodée dans le tampon du programme : BT.601 à niveaux réduits vers le format demandé
+/// (0 : 565, 1 : 5551, 2 : 4444, 3 : 8888), lignes de `stride` pixels.
+fn put_frame(mem: &crate::psp::cpu::Mem, f: &h264::Frame, buf: u32, stride: u32, mode: u32) {
+    let (w, h) = (f.w.min(stride as usize), f.h.min(272));
+    let bpp = if mode == 3 { 4 } else { 2 };
+    if w == 0 || !mem.valid_range(buf, stride * (h as u32 - 1) * bpp + w as u32 * bpp) {
+        return;
+    }
+    let mut rgb = vec![0u32; f.w * f.h];
+    h264::to_rgb(f, &mut rgb, f.w);
+    for y in 0..h {
+        let d = mem.slice(buf + y as u32 * stride * bpp, w as u32 * bpp);
+        for (o, &c) in d.chunks_exact_mut(bpp as usize).zip(&rgb[y * f.w..]) {
+            let (r, g, b) = (c & 0xFF, c >> 8 & 0xFF, c >> 16);
+            match mode {
+                0 => o.copy_from_slice(&((r >> 3 | (g >> 2) << 5 | (b >> 3) << 11) as u16).to_le_bytes()),
+                1 => o.copy_from_slice(&((r >> 3 | (g >> 3) << 5 | (b >> 3) << 10 | 0x8000) as u16).to_le_bytes()),
+                2 => o.copy_from_slice(&((r >> 4 | (g >> 4) << 4 | (b >> 4) << 8 | 0xF000) as u16).to_le_bytes()),
+                _ => o.copy_from_slice(&(c | 0xFF00_0000).to_le_bytes()),
+            }
+        }
     }
 }
 impl Mpeg {
@@ -501,7 +583,12 @@ fn ring_free(p: &mut Psp) {
 }
 fn mpeg_au(p: &mut Psp, video: bool) {
     let au = p.a(2);
+    let size = p.k.media.mpeg_size;
     let m = &mut p.k.media.m;
+    // Une image n'est rendue qu'une fois tous ses octets fournis par le programme.
+    if video && m.units(size) == 0 {
+        return p.ret(0x8061_8001);
+    }
     let e = if video { m.video.pop_front() } else { m.audio.pop_front() };
     let Some((pts, _)) = e else { return p.ret(0x8061_8001) };
     p.mem.w32(au, (pts >> 32) as u32);
@@ -620,6 +707,7 @@ pub const TABLE: &[(&str, F)] = &[
         let (b, o) = (p.a(1), p.a(2));
         let v = p.mem.r32(b + 8).swap_bytes();
         p.mem.w32(o, v);
+        p.k.media.mpeg_size = p.mem.r32(b + 12).swap_bytes();
         p.ret(0)
     }),
     ("sceMpegQueryStreamSize", |p| {
@@ -641,20 +729,50 @@ pub const TABLE: &[(&str, F)] = &[
         p.mem.w32(b, 8192);
         p.ret(0)
     }),
-    ("sceMpegAvcDecodeMode", ok),
+    ("sceMpegAvcDecodeMode", |p| {
+        // Structure : inconnu (−1), format de pixel.
+        let m = p.a(1);
+        if p.mem.valid(m) && p.mem.r32(m + 4) <= 3 {
+            p.k.media.mpeg_mode = p.mem.r32(m + 4);
+        }
+        p.ret(0)
+    }),
     ("sceMpegAvcDecode", |p| {
-        // Image non décodée : noire.
         let (w, buf, o) = (p.a(2), p.mem.r32(p.a(3)), p.a(4));
-        if p.mem.valid(buf) {
-            p.mem.slice(buf, w * 272 * 4).fill(0);
+        let mode = p.k.media.mpeg_mode;
+        let m = &mut p.k.media.m;
+        m.video_frame();
+        match m.vdec.as_mut().and_then(|d| d.output()) {
+            Some(f) => {
+                put_frame(&p.mem, &f, buf, w, mode);
+                m.shown = true;
+            }
+            // Rien de décodé depuis le début du film (flux refusé) : image noire.
+            None if !m.shown => {
+                let n = w * 272 * if mode == 3 { 4 } else { 2 };
+                if p.mem.valid_range(buf, n) {
+                    p.mem.slice(buf, n).fill(0);
+                }
+            }
+            None => {}
         }
         p.mem.w32(o, 1);
         p.ret(0);
         p.eat_us(3000)
     }),
     ("sceMpegAvcDecodeStop", |p| {
-        let o = p.a(3);
-        p.mem.w32(o, 0);
+        // Images encore retenues par le décodeur (flux réordonné) : une par appel.
+        let (w, buf, o) = (p.a(1), p.a(2), p.a(3));
+        let mode = p.k.media.mpeg_mode;
+        let mut got = 0;
+        if let Some(d) = p.k.media.m.vdec.as_mut() {
+            d.flush();
+            if let Some(f) = d.output() {
+                put_frame(&p.mem, &f, buf, w, mode);
+                got = 1;
+            }
+        }
+        p.mem.w32(o, got);
         p.ret(0)
     }),
     ("sceMpegAvcDecodeFlush", ok),
