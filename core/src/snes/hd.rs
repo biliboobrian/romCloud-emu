@@ -21,22 +21,15 @@ pub struct Scratch {
 pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, scratch: &mut Scratch) -> (usize, usize) {
     let n = n.clamp(2, 6);
     let (ow, oh) = (WIDTH * n, HEIGHT * n);
-    let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).clamp(1, 8);
 
-    // 1. Plans non vides agrandis, en parallèle.
+    // 1. Plans non vides agrandis, l'un après l'autre, chacun réparti sur tous les fils.
     let used: [bool; 10] = std::array::from_fn(|l| cap.layers[l].iter().any(|&c| c != 0));
     let Scratch { hd, touched } = scratch;
-    // Deux fils par plan (mesuré sur téléphone : au-delà, les cœurs lents et la création des fils coûtent
-    // plus qu'ils ne rapportent).
-    let bands = if threads >= 4 { 2 } else { 1 };
-    std::thread::scope(|s| {
-        for (l, (buf, t)) in hd.iter_mut().zip(touched.iter_mut()).enumerate() {
-            if used[l] {
-                let src = &cap.layers[l];
-                s.spawn(move || crate::xbrz::scale_sparse(n, src, WIDTH, HEIGHT, buf, t, bands));
-            }
+    for (l, (buf, t)) in hd.iter_mut().zip(touched.iter_mut()).enumerate() {
+        if used[l] {
+            crate::xbrz::scale_sparse(n, &cap.layers[l], WIDTH, HEIGHT, buf, t, 2);
         }
-    });
+    }
     // Pixels à recomposer : ceux qu'un plan au moins a fondus.
     let mut edge = vec![false; WIDTH * HEIGHT];
     for l in 0..10 {
@@ -52,27 +45,16 @@ pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, s
     out.resize(ow * oh, 0xFF00_0000);
     // Groupes de 2 lignes d'origine pris tour à tour : les cœurs rapides en font davantage.
     const ROWS: usize = 2;
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let hd = &*hd;
     let touched = &*touched;
     let edge = &edge;
     let out_ptr = SendPtr(out.as_mut_ptr());
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            let next = &next;
-            let out_ptr = &out_ptr;
-            s.spawn(move || loop {
-                let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let y0 = g * ROWS;
-                if y0 >= HEIGHT {
-                    break;
-                }
-                for sy in y0..(y0 + ROWS).min(HEIGHT) {
-                    // SAFETY : chaque ligne d'origine n'est prise que par un seul fil ; `out` fait ow × oh.
-                    let lines = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(sy * n * ow), n * ow) };
-                    compose_row(cap, frame, edge, hd, touched, &used, n, sy, lines);
-                }
-            });
+    crate::pool::run(HEIGHT.div_ceil(ROWS), &|g| {
+        let out_ptr = &out_ptr;
+        for sy in g * ROWS..((g + 1) * ROWS).min(HEIGHT) {
+            // SAFETY : chaque ligne d'origine n'est prise que par un seul fil ; `out` fait ow × oh.
+            let lines = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(sy * n * ow), n * ow) };
+            compose_row(cap, frame, edge, hd, touched, &used, n, sy, lines);
         }
     });
     (ow, oh)

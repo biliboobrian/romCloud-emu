@@ -38,7 +38,8 @@ const CORNER: usize = 4;
 
 /// Couverture (0 à 255) de chaque sous-pixel N × N, pour chaque forme, coin bas-droit.
 struct Tables {
-    alpha: [Vec<u8>; SHAPES],
+    /// Par forme et par coin (rotation) : sous-pixels couverts (colonne, ligne, couverture non nulle).
+    cover: [[Vec<(u8, u8, u8)>; 4]; SHAPES],
 }
 
 fn tables(n: usize) -> &'static Tables {
@@ -79,7 +80,27 @@ fn tables(n: usize) -> &'static Tables {
             }
             a
         });
-        Tables { alpha }
+        let alpha: [Vec<u8>; SHAPES] = alpha;
+        let cover = std::array::from_fn(|shape| {
+            std::array::from_fn(|rot| {
+                let mut v = Vec::new();
+                for j in 0..n {
+                    for i in 0..n {
+                        let a = alpha[shape][j * n + i];
+                        if a != 0 {
+                            // Sous-pixel (i, j) du coin bas-droit, tourné vers le coin `rot`.
+                            let (mut ri, mut rj) = (i, j);
+                            for _ in 0..rot {
+                                (ri, rj) = (n - 1 - rj, ri);
+                            }
+                            v.push((ri as u8, rj as u8, a));
+                        }
+                    }
+                }
+                v
+            })
+        });
+        Tables { cover }
     })
 }
 
@@ -166,7 +187,7 @@ impl<T> Rows<T> {
     }
 }
 
-/// `bands` : nombre de fils de lignes traitées en parallèle (même résultat quel qu'il soit).
+/// `bands` supérieur à 1 : lignes réparties sur les fils de `pool` de lignes traitées en parallèle (même résultat quel qu'il soit).
 fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, mut touched: Option<&mut Vec<u8>>, bands: usize) {
     let sparse = touched.is_some();
     let n = n.clamp(2, 6);
@@ -187,21 +208,7 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
     let mut blend = vec![[Blend::None; 4]; w * h];
     // Groupes de 8 lignes pris tour à tour par chaque fil : les cœurs rapides en font davantage.
     let per = if bands <= 1 { h.max(1) } else { 8 };
-    let groups = |work: &(dyn Fn(usize, usize) + Sync)| {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..bands {
-                let next = &next;
-                s.spawn(move || loop {
-                    let y0 = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * per;
-                    if y0 >= h {
-                        break;
-                    }
-                    work(y0, per.min(h - y0));
-                });
-            }
-        });
-    };
+    let groups = |work: &(dyn Fn(usize, usize) + Sync)| crate::pool::run(h.div_ceil(per), &|g| work(g * per, per.min(h - g * per)));
     let corners = |y0: usize, blend: &mut [[Blend; 4]]| {
     let y1 = y0 + blend.len() / w;
     for y in y0 as isize - 1..y1 as isize {
@@ -283,10 +290,12 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
                 // Voisins vus depuis le coin `rot` ramené en bas à droite (rotation d'un quart de tour à
                 // chaque pas, dans le sens des aiguilles d'une montre).
                 let nb = |dx: isize, dy: isize| -> u32 {
-                    let (mut dx, mut dy) = (dx, dy);
-                    for _ in 0..rot {
-                        (dx, dy) = (-dy, dx);
-                    }
+                    let (dx, dy) = match rot {
+                        0 => (dx, dy),
+                        1 => (-dy, dx),
+                        2 => (-dx, -dy),
+                        _ => (dy, -dx),
+                    };
                     px(x as isize + dx, y as isize + dy)
                 };
                 let (b, c) = (nb(0, -1), nb(1, -1));
@@ -312,21 +321,9 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
                 } else {
                     CORNER
                 };
-                let alpha = &t.alpha[shape];
-                for j in 0..n {
-                    for i in 0..n {
-                        let a = alpha[j * n + i] as u32;
-                        if a == 0 {
-                            continue;
-                        }
-                        // Sous-pixel (i, j) du coin bas-droit, tourné vers le coin `rot`.
-                        let (mut ri, mut rj) = (i, j);
-                        for _ in 0..rot {
-                            (ri, rj) = (n - 1 - rj, ri);
-                        }
-                        let p = &mut out[o + rj * ow + ri];
-                        *p = mix(*p, color, a);
-                    }
+                for &(ri, rj, a) in &t.cover[shape][rot] {
+                    let p = &mut out[o + rj as usize * ow + ri as usize];
+                    *p = mix(*p, color, a as u32);
                 }
             }
         }

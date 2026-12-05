@@ -10,6 +10,7 @@ pub mod arm7;
 pub(crate) mod chd;
 pub mod dc;
 pub mod filter;
+pub mod pool;
 pub mod xbrz;
 pub mod gb;
 pub mod gc;
