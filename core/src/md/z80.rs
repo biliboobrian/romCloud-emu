@@ -59,6 +59,8 @@ pub struct Z80 {
     pub read_map: usize,
     pub write_map: usize,
     flags_set: bool,
+    /// Durées étirées (`z80_recomp::Stretch`) : le bloc s'arrête après l'instruction qui atteint cette durée.
+    pub limit: u32,
 }
 
 pub mod offsets {
@@ -90,6 +92,7 @@ pub mod offsets {
     pub const CYCLES: i32 = offset_of!(Z80, cycles) as i32;
     pub const READ_MAP: i32 = offset_of!(Z80, read_map) as i32;
     pub const WRITE_MAP: i32 = offset_of!(Z80, write_map) as i32;
+    pub const LIMIT: i32 = offset_of!(Z80, limit) as i32;
 }
 
 /// DAA : (A, F) corrigés.
@@ -430,6 +433,11 @@ impl Z80 {
 
     /// Interruption masquable (mode 1 : RST 38h ; mode 2 : vecteur I:FF).
     pub fn irq<B: BusZ80>(&mut self, bus: &mut B) -> u32 {
+        self.irq_vector(bus, 0xFF)
+    }
+
+    /// La même, l'octet du mode 2 étant fourni par le périphérique qui interrompt.
+    pub fn irq_vector<B: BusZ80>(&mut self, bus: &mut B, vector: u8) -> u32 {
         if !self.iff1 || self.ei_delay {
             return 0;
         }
@@ -442,7 +450,7 @@ impl Z80 {
         self.push(bus, pc);
         match self.im {
             2 => {
-                let v = ((self.i as u16) << 8) | 0xFF;
+                let v = ((self.i as u16) << 8) | vector as u16;
                 self.pc = Self::read16(bus, v);
                 19
             }

@@ -14,6 +14,7 @@ pub mod xbrz;
 pub mod gb;
 pub mod gc;
 pub mod gpu_view;
+pub mod gx4000;
 pub mod jit;
 pub mod md;
 pub mod n64;
