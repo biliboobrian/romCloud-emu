@@ -108,7 +108,7 @@ fn vlcs() -> &'static Vlcs {
 
 impl Rd {
     /// Bloc de coefficients en CABAC (7.3.5.3.2) : niveaux par position de balayage ; rend leur nombre.
-    fn residual_cabac(&mut self, cat: usize, inc: usize, max: usize, lev: &mut [i32; 16]) -> usize {
+    pub(super) fn residual_cabac(&mut self, cat: usize, inc: usize, max: usize, lev: &mut [i32; 16]) -> usize {
         if self.dec(85 + cat * 4 + inc) == 0 {
             return 0;
         }
@@ -162,7 +162,7 @@ impl Rd {
     }
 
     /// Bloc de coefficients en CAVLC (9.2) ; None si un code est invalide.
-    fn residual_cavlc(&mut self, nc: i32, max: usize, lev: &mut [i32; 16]) -> Option<usize> {
+    pub(super) fn residual_cavlc(&mut self, nc: i32, max: usize, lev: &mut [i32; 16]) -> Option<usize> {
         let v = vlcs();
         let tab = match nc {
             -1 => 4,

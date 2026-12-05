@@ -741,7 +741,11 @@ pub const TABLE: &[(&str, F)] = &[
         let (w, buf, o) = (p.a(2), p.mem.r32(p.a(3)), p.a(4));
         let mode = p.k.media.mpeg_mode;
         let m = &mut p.k.media.m;
+        let before = m.vdec.as_ref().map_or(0, |d| d.errors);
         m.video_frame();
+        if p.debug && m.vdec.as_ref().is_some_and(|d| d.errors != before) {
+            eprintln!("[mpeg] tranche illisible, image {}", m.vdec.as_ref().unwrap().pictures);
+        }
         match m.vdec.as_mut().and_then(|d| d.output()) {
             Some(f) => {
                 put_frame(&p.mem, &f, buf, w, mode);

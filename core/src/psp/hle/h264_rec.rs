@@ -10,7 +10,7 @@ fn clip(v: i32) -> u8 {
 }
 
 /// Transformée inverse 4×4 (8.5.10) ajoutée à la prédiction ; lignes puis colonnes, comme la norme.
-fn idct_add(d: &mut [u8], o: usize, s: usize, c: &[i32]) {
+pub(super) fn idct_add(d: &mut [u8], o: usize, s: usize, c: &[i32]) {
     let mut t = [0i32; 16];
     if c[1..16].iter().all(|&v| v == 0) {
         // Coefficient continu seul : même valeur partout.
@@ -92,7 +92,7 @@ fn copy(src: &[u8], o: usize, s: usize, w: usize, h: usize, out: &mut [u8; 256])
 }
 
 /// Luma au quart de pixel (8.4.2.2.1) : o est la position entière dans le plan de référence.
-fn luma_mc(src: &[u8], o: usize, s: usize, fx: usize, fy: usize, w: usize, h: usize, out: &mut [u8; 256]) {
+pub(super) fn luma_mc(src: &[u8], o: usize, s: usize, fx: usize, fy: usize, w: usize, h: usize, out: &mut [u8; 256]) {
     let mut t = [0u8; 256];
     match (fx, fy) {
         (0, 0) => copy(src, o, s, w, h, out),

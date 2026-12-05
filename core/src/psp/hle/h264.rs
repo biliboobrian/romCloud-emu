@@ -784,8 +784,8 @@ impl Decoder {
             self.synced = true;
             self.start_pic(&h, &pps);
         }
-        self.init_slice(&h, &pps);
-        let ok = self.slice_data(h.first_mb, h.qp, h.cabac_init);
+        // Tranche P ou B sans aucune image de référence : illisible, ses macroblocs seront comblés.
+        let ok = self.init_slice(&h, &pps) && self.slice_data(h.first_mb, h.qp, h.cabac_init);
         if !ok {
             self.errors += 1;
         }
@@ -961,7 +961,7 @@ impl Decoder {
     }
 
     /// Listes de références de la tranche (8.2.4), poids implicites et facteurs du direct temporel.
-    fn init_slice(&mut self, h: &Hdr, pps: &Pps) {
+    fn init_slice(&mut self, h: &Hdr, pps: &Pps) -> bool {
         let max_fn = 1 << self.a.log2_fn;
         for p in &mut self.pics {
             p.fnw = if p.frame_num > h.frame_num { p.frame_num - max_fn } else { p.frame_num };
@@ -1020,6 +1020,9 @@ impl Decoder {
                 let i = if list[k] == usize::MAX { *list.iter().find(|&&i| i != usize::MAX).unwrap_or(&fallback) } else { list[k] };
                 s.rl[l][k] = i;
                 s.ruid[l][k] = if i == self.ci { -2 } else { pics[i].uid };
+                if i == self.ci {
+                    return false;
+                }
             }
         }
         s.ty = h.ty;
@@ -1068,6 +1071,7 @@ impl Decoder {
         }
         let cqp = pps.cqp;
         self.slices.push(SlDeblock { idc: h.deblock, alpha: h.alpha, beta: h.beta, cqp });
+        true
     }
 
     /// Fin de l'image en cours : macroblocs manquants, filtre, marges, marquage, sortie.
@@ -1302,12 +1306,57 @@ mod tests {
         let every: usize = std::env::var("H264_EVERY").ok().and_then(|s| s.parse().ok()).unwrap_or(30);
         let mut at = access_units(&es);
         at.push(es.len());
+        // H264_FUZZ=n : n passes sur le flux abîmé au hasard, pour débusquer les plantages.
+        let rounds: u32 = std::env::var("H264_FUZZ").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut seed = 0x9e37_79b9u32;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..rounds {
+            let mut d = Decoder::new();
+            for w in at.windows(2) {
+                let mut au = es[w[0]..w[1]].to_vec();
+                if rnd() % 4 == 0 {
+                    for _ in 0..1 + rnd() % 3 {
+                        let i = rnd() as usize % au.len();
+                        match rnd() % 3 {
+                            0 => au[i] ^= 1 << (rnd() % 8),
+                            1 => au[i] = rnd() as u8,
+                            _ => au.truncate(i.max(6)),
+                        }
+                    }
+                }
+                d.decode(&au);
+                while d.output().is_some() {}
+            }
+            println!("passe {round} : {} images, {} erreurs", d.pictures, d.errors);
+        }
         let mut d = Decoder::new();
         let (mut n, mut sum) = (0usize, 0u64);
-        let t = std::time::Instant::now();
+        let stats = std::env::var("H264_STATS").is_ok();
+        let mut prev: Vec<u8> = Vec::new();
+        let mut ms = 0.0;
         for w in at.windows(2) {
-            d.decode(&es[w[0]..w[1]]);
+            let au = &es[w[0]..w[1]];
+            let t = std::time::Instant::now();
+            let e = d.errors;
+            d.decode(au);
+            ms += t.elapsed().as_secs_f64() * 1000.0;
+            if d.errors != e {
+                println!("erreur dans l'unité {} (octet {}, {} octets)", d.pictures, w[0], au.len());
+            }
             while let Some(f) = d.output() {
+                if stats {
+                    // Écart moyen de luma avec l'image précédente : une dérive se verrait aux images IDR.
+                    let y: Vec<u8> = (0..f.h).flat_map(|r| f.y[r * f.ys..r * f.ys + f.w].iter().copied()).collect();
+                    let diff: u64 = if prev.len() == y.len() { y.iter().zip(&prev).map(|(a, b)| a.abs_diff(*b) as u64).sum() } else { 0 };
+                    let idr = au.windows(4).any(|x| x[..3] == [0, 0, 1] && x[3] & 31 == 5);
+                    println!("stat {n} {} {:.4} {}", idr as u8, diff as f64 / y.len() as f64, au.len());
+                    prev = y;
+                }
                 let mut rgb = vec![0u32; f.w * f.h];
                 to_rgb(&f, &mut rgb, f.w);
                 sum = rgb.iter().fold(sum, |s, &p| s.wrapping_mul(31).wrapping_add(p as u64));
@@ -1320,7 +1369,6 @@ mod tests {
                 n += 1;
             }
         }
-        let ms = t.elapsed().as_secs_f64() * 1000.0;
         println!("{} unités, {n} images, {} erreurs, {:.3} ms par image, somme {sum:016x}", at.len() - 1, d.errors, ms / n.max(1) as f64);
     }
 }
