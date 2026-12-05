@@ -19,7 +19,7 @@ mod exec;
 pub use exec::ExecMemory;
 
 /// Version du format des blocs : un cache d'une autre version est ignoré.
-pub const CACHE_VERSION: u32 = 1;
+pub const CACHE_VERSION: u32 = include!(concat!(env!("OUT_DIR"), "/src_hash.rs"));
 
 /// Fonction d'un bloc traduit : reçoit l'état de la machine, rend le nombre de cycles écoulés.
 pub type BlockFn = unsafe extern "C" fn(*mut u8) -> u32;
