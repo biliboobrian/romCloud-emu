@@ -13,6 +13,12 @@ pub mod atrac3;
 pub mod atrac3p;
 pub mod atrac3p_tab;
 pub mod audio;
+pub mod h264;
+pub mod h264_mb;
+pub mod h264_rec;
+pub mod h264_tab;
+#[cfg(test)]
+mod h264_test;
 pub mod io;
 pub mod media;
 pub mod memory;
