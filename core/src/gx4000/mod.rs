@@ -32,6 +32,8 @@ const NONE: (u32, usize) = (u32::MAX, 0);
 const STRETCH: Stretch = Stretch { time: timing::nops, access: timing::access };
 /// Traductions gardées pour une même adresse de la mémoire vive (code qui se réécrit).
 const VARIANTS: usize = 16;
+/// Traductions du code en mémoire vive gardées sur disque, au plus.
+const RAM_CODE: usize = 16384;
 /// Instructions par bloc : peu, les blocs étant de toute façon coupés aux HSYNC (interruptions).
 const BLOCK: usize = 16;
 /// Avance sur laquelle la prochaine interruption est cherchée (microsecondes).
@@ -69,6 +71,13 @@ pub struct Gx4000 {
     smc: Vec<u32>,
     stamp: u32,
     variants: HashMap<u16, Vec<Variant>>,
+    /// Traductions du code en mémoire vive, gardées d'une partie à l'autre (retrouvées par leurs octets) :
+    /// adresse, bloc entier en mémoire vive, rang, octets, opérandes relus, code produit. Les marques de
+    /// `smc` sont gardées avec elles : les rangs gardent leur sens d'une partie à l'autre.
+    ram_code: Vec<(u16, bool, u32, Vec<u8>, Vec<u16>, Vec<u8>)>,
+    ram_known: std::collections::HashSet<u64>,
+    ram_unsaved: bool,
+    ram_file: Option<(std::path::PathBuf, u64)>,
     /// Moment où une interruption peut naître (calculé à l'avance, refait quand le matériel est réécrit).
     event_at: u64,
     /// L'image précédente s'est terminée sur un VSYNC.
@@ -87,7 +96,8 @@ impl Gx4000 {
         // Empreinte : le jeu et les sources du traducteur (un cache d'un autre traducteur est ignoré).
         let version = crate::jit::hash(concat!(include_str!("mod.rs"), include_str!("timing.rs"), include_str!("../md/z80_recomp.rs")).as_bytes());
         // Sans optimisation de Cranelift : beaucoup de code en mémoire vive, traduit en cours de jeu.
-        let jit = Jit::with_opt(dir, crate::jit::hash(&cart) ^ version, "fast")?;
+        let print = crate::jit::hash(&cart) ^ version;
+        let jit = Jit::with_opt(dir, print, "fast")?;
         let mut m = Box::new(Gx4000 {
             z80: Z80::default(),
             bus: Bus::new(cart),
@@ -100,6 +110,10 @@ impl Gx4000 {
             smc: vec![0; 0x10000],
             stamp: 1,
             variants: HashMap::new(),
+            ram_code: Vec::new(),
+            ram_known: Default::default(),
+            ram_unsaved: false,
+            ram_file: dir.map(|d| (d.join(format!("gx4000-ram-{}.bin", std::env::consts::ARCH)), print)),
             event_at: 0,
             synced: false,
             blocks_run: 0,
@@ -110,6 +124,7 @@ impl Gx4000 {
             log: Vec::new(),
         });
         m.z80.exact = true;
+        m.load_ram_code();
         m.z80.read_map = m.read_map.as_ptr() as usize;
         m.z80.write_map = m.write_map.as_ptr() as usize;
         let h = &mut m.z80.helpers;
@@ -193,6 +208,91 @@ impl Gx4000 {
         hit
     }
 
+    /// Traductions du code en mémoire vive d'une partie précédente : remises en service telles quelles, elles
+    /// ne servent que là où la mémoire porte de nouveau les mêmes octets.
+    fn load_ram_code(&mut self) {
+        let Some((p, print)) = &self.ram_file else { return };
+        let Ok(d) = std::fs::read(p) else { return };
+        if d.len() < 12 || d[..4] != crate::jit::CACHE_VERSION.to_le_bytes() || d[4..12] != print.to_le_bytes() {
+            return;
+        }
+        if d.len() < 20 {
+            return;
+        }
+        // Octets réécrits connus, puis rang courant.
+        let marks = u32::from_le_bytes(d[12..16].try_into().unwrap()) as usize;
+        self.stamp = u32::from_le_bytes(d[16..20].try_into().unwrap());
+        let mut at = 20;
+        for m in d.get(at..at + 6 * marks).unwrap_or(&[]).chunks_exact(6) {
+            self.smc[u16::from_le_bytes([m[0], m[1]]) as usize] = u32::from_le_bytes(m[2..6].try_into().unwrap());
+        }
+        at += 6 * marks;
+        let mut take = |n: usize| {
+            let r = d.get(at..at + n);
+            at += n;
+            r
+        };
+        let word = |b: &[u8]| u16::from_le_bytes([b[0], b[1]]);
+        while let Some(h) = take(13) {
+            let (pc, plain, nb, nd) = (word(h), h[2] != 0, word(&h[3..]) as usize, word(&h[5..]) as usize);
+            let nc = word(&h[7..]) as usize;
+            let born = u32::from_le_bytes(h[9..13].try_into().unwrap());
+            let (Some(bytes), Some(dy), Some(code)) = (take(nb), take(2 * nd), take(nc)) else { break };
+            let dynamic: Vec<u16> = dy.chunks_exact(2).map(word).collect();
+            let list = self.variants.entry(pc).or_default();
+            // Une traduction qui fige un octet réécrit depuis ne resservirait pas : laissée de côté.
+            let stale = (0..nb).any(|i| {
+                let a = pc.wrapping_add(i as u16);
+                let since = self.smc[a as usize];
+                since != 0 && born <= since && !dynamic.contains(&a)
+            });
+            if stale || list.len() >= VARIANTS || self.ram_code.len() >= RAM_CODE || !self.ram_known.insert(Self::ram_print(pc, bytes, &dynamic)) {
+                continue;
+            }
+            if let Ok(f) = self.jit.place(code) {
+                list.push(Variant { bytes: bytes.to_vec(), dynamic: dynamic.clone(), born, f: f as usize, plain });
+                self.ram_code.push((pc, plain, born, bytes.to_vec(), dynamic, code.to_vec()));
+            }
+        }
+    }
+    fn ram_print(pc: u16, bytes: &[u8], dynamic: &[u16]) -> u64 {
+        let d: Vec<u8> = dynamic.iter().flat_map(|a| a.to_le_bytes()).collect();
+        crate::jit::hash(bytes) ^ crate::jit::hash(&d).rotate_left(21) ^ (pc as u64) << 48
+    }
+    fn save_ram_code(&mut self) {
+        let Some((p, print)) = &self.ram_file else { return };
+        if !std::mem::take(&mut self.ram_unsaved) {
+            return;
+        }
+        let mut out = crate::jit::CACHE_VERSION.to_le_bytes().to_vec();
+        out.extend_from_slice(&print.to_le_bytes());
+        let marks: Vec<(usize, u32)> = self.smc.iter().copied().enumerate().filter(|m| m.1 != 0).collect();
+        out.extend_from_slice(&(marks.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.stamp.to_le_bytes());
+        for (a, v) in marks {
+            out.extend_from_slice(&(a as u16).to_le_bytes());
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (pc, plain, born, bytes, dynamic, code) in &self.ram_code {
+            if bytes.len() > 0xFFFF || code.len() > 0xFFFF {
+                continue;
+            }
+            out.extend_from_slice(&pc.to_le_bytes());
+            out.push(*plain as u8);
+            for n in [bytes.len(), dynamic.len(), code.len()] {
+                out.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+            out.extend_from_slice(&born.to_le_bytes());
+            out.extend_from_slice(bytes);
+            out.extend(dynamic.iter().flat_map(|a| a.to_le_bytes()));
+            out.extend_from_slice(code);
+        }
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, out).is_err() || std::fs::rename(&tmp, p).is_err() {
+            self.ram_unsaved = true;
+        }
+    }
+
     fn block(&mut self) -> BlockFn {
         let pc = self.z80.pc;
         let area = self.bus.area(pc);
@@ -249,11 +349,15 @@ impl Gx4000 {
             self.fast[pc as usize] = (key, f as usize);
             return f;
         }
-        let (f, _) = self.jit.compile_code(key, built.func).unwrap_or_else(|e| panic!("Z80 : bloc {pc:04X} non traduit : {e}"));
+        let (f, machine) = self.jit.compile_code(key, built.func).unwrap_or_else(|e| panic!("Z80 : bloc {pc:04X} non traduit : {e}"));
         self.jit.remove(key);
         let block_end = built.end.max(pc as u32 + 1);
-        let bytes = (pc as u32..block_end).map(|a| bus.byte(a as u16)).collect();
+        let bytes: Vec<u8> = (pc as u32..block_end).map(|a| bus.byte(a as u16)).collect();
         let plain = whole && matches!(area, Area::Ram);
+        if self.ram_code.len() < RAM_CODE && self.ram_known.insert(Self::ram_print(pc, &bytes, &built.dynamic)) {
+            self.ram_code.push((pc, plain, self.stamp + 1, bytes.clone(), built.dynamic.clone(), machine));
+            self.ram_unsaved = true;
+        }
         let list = self.variants.entry(pc).or_default();
         if list.len() >= VARIANTS {
             list.remove(0);
@@ -383,6 +487,7 @@ impl Machine for Gx4000 {
     }
     fn flush(&mut self) {
         self.jit.save_cache();
+        self.save_ram_code();
     }
     fn stats(&self) -> String {
         let c = &self.bus.scan.crtc;
