@@ -26,11 +26,14 @@ pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, s
     // 1. Plans non vides agrandis, en parallèle.
     let used: [bool; 10] = std::array::from_fn(|l| cap.layers[l].iter().any(|&c| c != 0));
     let Scratch { hd, touched } = scratch;
+    // Deux fils par plan (mesuré sur téléphone : au-delà, les cœurs lents et la création des fils coûtent
+    // plus qu'ils ne rapportent).
+    let bands = if threads >= 4 { 2 } else { 1 };
     std::thread::scope(|s| {
         for (l, (buf, t)) in hd.iter_mut().zip(touched.iter_mut()).enumerate() {
             if used[l] {
                 let src = &cap.layers[l];
-                s.spawn(move || crate::xbrz::scale_sparse(n, src, WIDTH, HEIGHT, buf, t));
+                s.spawn(move || crate::xbrz::scale_sparse(n, src, WIDTH, HEIGHT, buf, t, bands));
             }
         }
     });
@@ -47,8 +50,8 @@ pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, s
     // 2. Recomposition, par bandes de lignes en parallèle.
     // Chaque pixel est écrit plus bas : pas besoin d'effacer.
     out.resize(ow * oh, 0xFF00_0000);
-    // Groupes de 8 lignes pris tour à tour : les cœurs rapides en font davantage.
-    const ROWS: usize = 8;
+    // Groupes de 2 lignes d'origine pris tour à tour : les cœurs rapides en font davantage.
+    const ROWS: usize = 2;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let hd = &*hd;
     let touched = &*touched;
@@ -61,13 +64,13 @@ pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, s
             s.spawn(move || loop {
                 let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let y0 = g * ROWS;
-                if y0 >= oh {
+                if y0 >= HEIGHT {
                     break;
                 }
-                for y in y0..(y0 + ROWS).min(oh) {
-                    // SAFETY : chaque ligne n'est prise que par un seul fil ; `out` fait ow × oh.
-                    let line = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(y * ow), ow) };
-                    compose_row(cap, frame, edge, hd, touched, &used, n, y, line);
+                for sy in y0..(y0 + ROWS).min(HEIGHT) {
+                    // SAFETY : chaque ligne d'origine n'est prise que par un seul fil ; `out` fait ow × oh.
+                    let lines = unsafe { std::slice::from_raw_parts_mut(out_ptr.0.add(sy * n * ow), n * ow) };
+                    compose_row(cap, frame, edge, hd, touched, &used, n, sy, lines);
                 }
             });
         }
@@ -109,77 +112,95 @@ fn over(dst: u32, src: u32) -> u32 {
     r
 }
 
-/// Un écran (plans `first` à `first + 4`) en un point de l'image agrandie, peint sur `base` du plan le
-/// moins au plus prioritaire (à égalité, BG1 devant).
-#[allow(clippy::too_many_arguments)]
-fn screen_at(cap: &LayerCapture, hd: &[Vec<u32>; 10], touched: &[Vec<u8>; 10], used: &[bool; 10], first: usize, base: u32, at: usize, sx: usize, sy: usize) -> u32 {
+/// Plans d'un écran (`first` à `first + 4`) visibles au pixel d'origine (sx, sy), du moins au plus
+/// prioritaire (à égalité, BG1 devant) : (plan, fondu, couleur d'origine). L'ordre ne dépend pas du point
+/// de l'image agrandie.
+fn screen_list(cap: &LayerCapture, touched: &[Vec<u8>; 10], used: &[bool; 10], first: usize, sx: usize, sy: usize, list: &mut [(u8, usize, bool, u32); 5]) -> usize {
     let i = sy * WIDTH + sx;
-    let mut list = [(0u8, 0usize, 0u32); 5];
     let mut k = 0;
     for l in first..first + 5 {
         if !used[l] {
             continue;
         }
-        // Bloc fondu : l'image agrandie ; sinon simple carré de la couleur d'origine.
-        let c = if touched[l][i] != 0 { hd[l][at] } else { cap.layers[l][i] };
-        if c >> 24 == 0 {
+        let t = touched[l][i] != 0;
+        let c = cap.layers[l][i];
+        if !t && c >> 24 == 0 {
             continue;
         }
         let z = z_at(cap, l, sx, sy);
         if z == 0 {
             continue;
         }
-        list[k] = (z, l, c);
+        list[k] = (z, l, t, c);
         k += 1;
     }
-    let list = &mut list[..k];
-    list.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    list[..k].sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    k
+}
+
+/// L'écran en un point de l'image agrandie, peint sur `base` : bloc fondu, l'image agrandie ; sinon simple
+/// carré de la couleur d'origine.
+#[inline]
+fn screen_at(hd: &[Vec<u32>; 10], list: &[(u8, usize, bool, u32)], base: u32, at: usize) -> u32 {
     let mut c = base;
-    for &(_, _, col) in list.iter() {
-        c = over(c, col);
+    for &(_, l, t, col) in list {
+        let col = if t { hd[l][at] } else { col };
+        if col >> 24 != 0 {
+            c = over(c, col);
+        }
     }
     c
 }
 
+/// Les `n` lignes agrandies de la ligne d'origine `sy`.
 #[allow(clippy::too_many_arguments)]
-fn compose_row(cap: &LayerCapture, frame: &[u32], edge: &[bool], hd: &[Vec<u32>; 10], touched: &[Vec<u8>; 10], used: &[bool; 10], n: usize, y: usize, line: &mut [u32]) {
+fn compose_row(cap: &LayerCapture, frame: &[u32], edge: &[bool], hd: &[Vec<u32>; 10], touched: &[Vec<u8>; 10], used: &[bool; 10], n: usize, sy: usize, lines: &mut [u32]) {
     let ow = WIDTH * n;
-    let sy = y / n;
     let bright = cap.bright[sy] as u32;
-    for (x, dst) in line.iter_mut().enumerate() {
-        let sx = x / n;
+    let (mut main, mut sub) = ([(0u8, 0usize, false, 0u32); 5], [(0u8, 0usize, false, 0u32); 5]);
+    for sx in 0..WIDTH {
         let i = sy * WIDTH + sx;
         if !edge[i] {
             // Aucun contour fondu ici : le pixel de l'image normale.
-            *dst = frame[i];
+            for dy in 0..n {
+                lines[dy * ow + sx * n..dy * ow + sx * n + n].fill(frame[i]);
+            }
             continue;
         }
-        let at = y * ow + x;
-        let mut c = screen_at(cap, hd, touched, used, 0, cap.backdrop[sy], at, sx, sy);
         // Effets de couleur du pixel d'origine.
         let post = cap.post[i];
-        if post & POST_BLACK != 0 {
-            c = 0xFF00_0000;
-        }
-        if post & POST_MATH != 0 {
-            // Second écran agrandi lui aussi (sur la couleur fixe là où il est transparent).
-            let o = if post & POST_OTHER_SUB != 0 { screen_at(cap, hd, touched, used, 5, cap.fixed[sy], at, sx, sy) } else { cap.other[i] };
-            let mut r = 0xFF00_0000;
-            for s in [0, 8, 16] {
-                let a = ((c >> s) & 0xFF) as i32;
-                let b = ((o >> s) & 0xFF) as i32;
-                let mut v = if post & POST_SUB != 0 { a - b } else { a + b };
-                if post & POST_HALF != 0 {
-                    v >>= 1;
+        let k = screen_list(cap, touched, used, 0, sx, sy, &mut main);
+        let both = post & POST_MATH != 0 && post & POST_OTHER_SUB != 0;
+        let ks = if both { screen_list(cap, touched, used, 5, sx, sy, &mut sub) } else { 0 };
+        for dy in 0..n {
+            for dx in 0..n {
+                let rel = dy * ow + sx * n + dx;
+                let at = sy * n * ow + rel;
+                let mut c = screen_at(hd, &main[..k], cap.backdrop[sy], at);
+                if post & POST_BLACK != 0 {
+                    c = 0xFF00_0000;
                 }
-                r |= (v.clamp(0, 255) as u32) << s;
+                if post & POST_MATH != 0 {
+                    // Second écran agrandi lui aussi (sur la couleur fixe là où il est transparent).
+                    let o = if both { screen_at(hd, &sub[..ks], cap.fixed[sy], at) } else { cap.other[i] };
+                    let mut r = 0xFF00_0000;
+                    for s in [0, 8, 16] {
+                        let a = ((c >> s) & 0xFF) as i32;
+                        let b = ((o >> s) & 0xFF) as i32;
+                        let mut v = if post & POST_SUB != 0 { a - b } else { a + b };
+                        if post & POST_HALF != 0 {
+                            v >>= 1;
+                        }
+                        r |= (v.clamp(0, 255) as u32) << s;
+                    }
+                    c = r;
+                }
+                if bright < 15 {
+                    let scale = |v: u32| v * (bright + 1) / 16;
+                    c = 0xFF00_0000 | (scale((c >> 16) & 0xFF) << 16) | (scale((c >> 8) & 0xFF) << 8) | scale(c & 0xFF);
+                }
+                lines[rel] = c;
             }
-            c = r;
         }
-        if bright < 15 {
-            let scale = |v: u32| v * (bright + 1) / 16;
-            c = 0xFF00_0000 | (scale((c >> 16) & 0xFF) << 16) | (scale((c >> 8) & 0xFF) << 8) | scale(c & 0xFF);
-        }
-        *dst = c;
     }
 }

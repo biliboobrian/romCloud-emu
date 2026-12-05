@@ -144,19 +144,30 @@ fn mix(dst: u32, src: u32, a: u32) -> u32 {
 
 /// `src` (w × h, 0xAABBGGRR) agrandi `n` fois (2 à 6) dans `out`.
 pub fn scale(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
-    scale_masked(n, src, w, h, out, None);
+    scale_masked(n, src, w, h, out, None, 1);
 }
 
 /// Comme `scale`, mais seuls les blocs des pixels dont un coin a été fondu sont écrits dans `out` (les
 /// autres ne sont que de simples carrés de leur couleur, à lire dans `src`) ; `touched` (w × h) reçoit 1
 /// pour ces pixels.
-pub fn scale_sparse(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, touched: &mut Vec<u8>) {
+pub fn scale_sparse(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, touched: &mut Vec<u8>, bands: usize) {
     touched.clear();
     touched.resize(w * h, 0);
-    scale_masked(n, src, w, h, out, Some(touched));
+    scale_masked(n, src, w, h, out, Some(touched), bands);
 }
 
-fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, mut touched: Option<&mut Vec<u8>>) {
+/// Début d'un tableau dont les fils se partagent les lignes.
+struct Rows<T>(*mut T);
+// SAFETY : les fils écrivent des lignes distinctes.
+unsafe impl<T> Sync for Rows<T> {}
+impl<T> Rows<T> {
+    fn get(&self) -> *mut T {
+        self.0
+    }
+}
+
+/// `bands` : nombre de fils de lignes traitées en parallèle (même résultat quel qu'il soit).
+fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, mut touched: Option<&mut Vec<u8>>, bands: usize) {
     let sparse = touched.is_some();
     let n = n.clamp(2, 6);
     let t = tables(n);
@@ -172,8 +183,28 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
     };
 
     // 1. Coins à fondre : pour chaque pixel, ses coins bas-droit, bas-gauche, haut-gauche, haut-droit.
+    // Une bande ne note que ses propres lignes (celle d'avant est relue pour les coins qu'elle y marque).
     let mut blend = vec![[Blend::None; 4]; w * h];
-    for y in -1..h as isize {
+    // Groupes de 8 lignes pris tour à tour par chaque fil : les cœurs rapides en font davantage.
+    let per = if bands <= 1 { h.max(1) } else { 8 };
+    let groups = |work: &(dyn Fn(usize, usize) + Sync)| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..bands {
+                let next = &next;
+                s.spawn(move || loop {
+                    let y0 = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * per;
+                    if y0 >= h {
+                        break;
+                    }
+                    work(y0, per.min(h - y0));
+                });
+            }
+        });
+    };
+    let corners = |y0: usize, blend: &mut [[Blend; 4]]| {
+    let y1 = y0 + blend.len() / w;
+    for y in y0 as isize - 1..y1 as isize {
         for x in -1..w as isize {
             // Carré f g / j k (f en (x, y)) et ses voisins.
             let (b, c) = (px(x, y - 1), px(x + 1, y - 1));
@@ -187,8 +218,8 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
             let jg = dist(i, f) + dist(f, c) + dist(nn, k) + dist(k, hh) + 4.0 * dist(j, g);
             let fk = dist(e, j) + dist(j, oo) + dist(b, g) + dist(g, l) + 4.0 * dist(f, k);
             let mut mark = |xx: isize, yy: isize, corner: usize, v: Blend| {
-                if xx >= 0 && yy >= 0 && (xx as usize) < w && (yy as usize) < h {
-                    let p = &mut blend[yy as usize * w + xx as usize][corner];
+                if xx >= 0 && yy >= y0 as isize && (xx as usize) < w && (yy as usize) < y1 {
+                    let p = &mut blend[(yy as usize - y0) * w + xx as usize][corner];
                     if (v as u8) > (*p as u8) {
                         *p = v;
                     }
@@ -214,12 +245,22 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
             }
         }
     }
+    };
+    if per >= h {
+        corners(0, &mut blend);
+    } else {
+        let at = Rows(blend.as_mut_ptr());
+        // SAFETY : chaque groupe de lignes n'est pris que par un seul fil.
+        groups(&|y0, rows| corners(y0, unsafe { std::slice::from_raw_parts_mut(at.get().add(y0 * w), rows * w) }));
+    }
+    let blend = &blend;
 
     // 2. Agrandissement : chaque pixel N × N, puis ses coins marqués.
-    for y in 0..h {
+    let enlarge = |y0: usize, out: &mut [u32], mut touched: Option<&mut [u8]>| {
+    for y in y0..y0 + out.len() / (n * ow) {
         for x in 0..w {
             let e = src[y * w + x];
-            let o = y * n * ow + x * n;
+            let o = (y - y0) * n * ow + x * n;
             let bl = blend[y * w + x];
             if bl == [Blend::None; 4] {
                 if !sparse {
@@ -233,7 +274,7 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
                 out[o + r * ow..o + r * ow + n].fill(e);
             }
             if let Some(t) = touched.as_deref_mut() {
-                t[y * w + x] = 1;
+                t[(y - y0) * w + x] = 1;
             }
             for rot in 0..4 {
                 if bl[rot] == Blend::None {
@@ -289,6 +330,18 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
                 }
             }
         }
+    }
+    };
+    if per >= h {
+        enlarge(0, out, touched.as_deref_mut().map(|t| &mut t[..]));
+    } else {
+        let at = Rows(out.as_mut_ptr());
+        let marks = touched.as_deref_mut().map(|t| Rows(t.as_mut_ptr()));
+        // SAFETY : chaque groupe de lignes (image agrandie et repères) n'est pris que par un seul fil.
+        groups(&|y0, rows| unsafe {
+            let t = marks.as_ref().map(|m| std::slice::from_raw_parts_mut(m.get().add(y0 * w), rows * w));
+            enlarge(y0, std::slice::from_raw_parts_mut(at.get().add(y0 * n * ow), rows * n * ow), t)
+        });
     }
 }
 
