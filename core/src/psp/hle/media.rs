@@ -354,9 +354,8 @@ fn mpeg_create(p: &mut Psp) {
     if size < 0x10000 {
         return p.ret(0x8061_0022);
     }
-    // Nouveau film : le reste du son du précédent (trame incomplète) ne doit pas se coller au suivant.
-    p.k.media.m.es.clear();
-    p.k.media.m.dec = None;
+    // Nouveau film : rien du précédent ne reste (unités annoncées mais jamais lues, trame de son incomplète).
+    p.k.media.m = Mpeg::default();
     let h = data + 0x30;
     p.mem.w32(m, h);
     p.mem.write(h, b"LIBMPEG\x00001\0");
