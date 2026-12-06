@@ -252,23 +252,47 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
         // Rendu par plans : premier appel (préparation), puis durée d'un appel courant.
         let layered = match filter {
             romcloud_emu::filter::Filter::XbrzLayers(n) => {
-                m.render_layers(n as usize, &mut out);
-                let t1 = Instant::now();
-                let r = m.render_layers(n as usize, &mut out);
-                println!("rendu par plans (appel courant) : {:.2} ms", t1.elapsed().as_secs_f64() * 1000.0);
+                let mut r = m.render_layers(n as usize, &mut out);
+                let ms = steady(&mut || r = m.render_layers(n as usize, &mut out));
+                println!("rendu par plans (appel courant) : {:.2} ms (médiane), {:.2} ms (minimum)", ms.0, ms.1);
                 r
             }
             _ => None,
         };
         let (fw, fh) = match layered {
             Some(size) => size,
-            None => romcloud_emu::filter::apply(filter, &px, iw, ih, &mut out, &mut tmp),
+            None => {
+                // Premier appel (préparation, fils), puis durée d'un appel courant.
+                let mut r = romcloud_emu::filter::apply(filter, &px, iw, ih, &mut out, &mut tmp);
+                let ms = steady(&mut || r = romcloud_emu::filter::apply(filter, &px, iw, ih, &mut out, &mut tmp));
+                println!("filtre (appel courant) : {:.2} ms (médiane), {:.2} ms (minimum)", ms.0, ms.1);
+                r
+            }
         };
         println!("filtre {filter:?} : {fw} × {fh} en {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         write_png(std::path::Path::new(&p), &out, fw, fh);
         println!("image : {p}");
     }
     m.flush();
+}
+
+/// Durée d'un appel au rythme d'un jeu (un appel toutes les 8 ms, comme entre deux images) : médiane et
+/// minimum sur 30 appels, en millisecondes.
+fn steady(f: &mut dyn FnMut()) -> (f64, f64) {
+    let mut ms: Vec<f64> = (0..30)
+        .map(|_| {
+            // Attente active : le fil reste sur son cœur, comme pendant l'émulation d'une image.
+            let wait = Instant::now();
+            while wait.elapsed().as_millis() < 8 {
+                std::hint::spin_loop();
+            }
+            let t = Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    ms.sort_by(|a, b| a.total_cmp(b));
+    (ms[ms.len() / 2], ms[0])
 }
 
 /// PNG sans compression (blocs « stored » de zlib) : suffisant pour regarder une image.
