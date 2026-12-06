@@ -165,7 +165,7 @@ fn mix(dst: u32, src: u32, a: u32) -> u32 {
 
 /// `src` (w × h, 0xAABBGGRR) agrandi `n` fois (2 à 6) dans `out`.
 pub fn scale(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>) {
-    scale_masked(n, src, w, h, out, None, 1);
+    scale_masked(n, src, w, h, out, None, 2);
 }
 
 /// Comme `scale`, mais seuls les blocs des pixels dont un coin a été fondu sont écrits dans `out` (les
@@ -211,16 +211,26 @@ fn scale_masked(n: usize, src: &[u32], w: usize, h: usize, out: &mut Vec<u32>, m
     let groups = |work: &(dyn Fn(usize, usize) + Sync)| crate::pool::run(h.div_ceil(per), &|g| work(g * per, per.min(h - g * per)));
     let corners = |y0: usize, blend: &mut [[Blend; 4]]| {
     let y1 = y0 + blend.len() / w;
+    let line = |y: isize| -> &[u32] {
+        let y = y.clamp(0, h as isize - 1) as usize;
+        &src[y * w..(y + 1) * w]
+    };
+    let last = w as isize - 1;
     for y in y0 as isize - 1..y1 as isize {
+        let (r0, r1, r2, r3) = (line(y - 1), line(y), line(y + 1), line(y + 2));
         for x in -1..w as isize {
-            // Carré f g / j k (f en (x, y)) et ses voisins.
-            let (b, c) = (px(x, y - 1), px(x + 1, y - 1));
-            let (e, f, g, hh) = (px(x - 1, y), px(x, y), px(x + 1, y), px(x + 2, y));
-            let (i, j, k, l) = (px(x - 1, y + 1), px(x, y + 1), px(x + 1, y + 1), px(x + 2, y + 1));
-            let (nn, oo) = (px(x, y + 2), px(x + 1, y + 2));
+            // Carré f g / j k (f en (x, y)) : rien à fondre s'il est uni par lignes ou par colonnes (le
+            // cas de presque toute l'image), vu avant de lire ses voisins.
+            let (x0, x1) = (x.max(0) as usize, (x + 1).min(last) as usize);
+            let (f, g, j, k) = (r1[x0], r1[x1], r2[x0], r2[x1]);
             if (f == g && j == k) || (f == j && g == k) {
                 continue;
             }
+            let (xm, x2) = ((x - 1).max(0) as usize, (x + 2).min(last) as usize);
+            let (b, c) = (r0[x0], r0[x1]);
+            let (e, hh) = (r1[xm], r1[x2]);
+            let (i, l) = (r2[xm], r2[x2]);
+            let (nn, oo) = (r3[x0], r3[x1]);
             // Contraste le long de chaque diagonale (j-g et f-k).
             let jg = dist(i, f) + dist(f, c) + dist(nn, k) + dist(k, hh) + 4.0 * dist(j, g);
             let fk = dist(e, j) + dist(j, oo) + dist(b, g) + dist(g, l) + 4.0 * dist(f, k);

@@ -45,8 +45,25 @@ fn pool() -> &'static Pool {
     static P: OnceLock<Pool> = OnceLock::new();
     P.get_or_init(|| {
         let n = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).clamp(1, 8) - 1;
+        let fast = fast_cores();
         for _ in 0..n {
-            let _ = std::thread::Builder::new().name("lissage".into()).spawn(|| {
+            let _ = std::thread::Builder::new().name("lissage".into()).spawn(move || {
+                #[cfg(target_os = "android")]
+                if fast != 0 {
+                    // Fils tenus sur les cœurs rapides : mesuré deux fois plus court qu'en laissant le
+                    // système en placer sur les cœurs lents.
+                    // SAFETY : appel système sur le fil courant, masque de la taille annoncée.
+                    unsafe {
+                        let mut set: libc::cpu_set_t = std::mem::zeroed();
+                        for c in 0..64 {
+                            if fast >> c & 1 != 0 {
+                                libc::CPU_SET(c, &mut set);
+                            }
+                        }
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                    }
+                }
+                let _ = fast;
                 // Priorité relevée : de courtes rafales à chaque image, que le système laisserait sinon sur
                 // les cœurs lents.
                 #[cfg(target_os = "android")]
@@ -78,6 +95,17 @@ fn pool() -> &'static Pool {
         }
         Pool { job: Mutex::new(None), serial: AtomicUsize::new(0), start: Condvar::new(), busy: Mutex::new(()) }
     })
+}
+
+/// Cœurs rapides (masque), 0 si tous les cœurs se valent ou si l'information manque : sur un téléphone,
+/// un fil placé sur un cœur lent fait attendre tous les autres.
+fn fast_cores() -> u64 {
+    let freq: Vec<u64> = (0..64)
+        .map_while(|c| std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")).ok())
+        .map(|v| v.trim().parse().unwrap_or(0))
+        .collect();
+    let Some(&low) = freq.iter().min() else { return 0 };
+    freq.iter().enumerate().filter(|(_, &f)| f > low).fold(0u64, |m, (c, _)| m | 1 << c)
 }
 
 /// Appelle `f(0)` à `f(tasks - 1)`, chacun une fois, répartis sur les fils du groupe et celui-ci ; rend la
