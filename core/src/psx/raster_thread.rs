@@ -46,6 +46,7 @@ impl RasterThread {
             let (t, rx) = channel::<Vec<u32>>();
             let s = shared.clone();
             let ok = std::thread::Builder::new().name("dessin psx".into()).spawn(move || {
+                crate::pool::worker_thread();
                 while let Ok(b) = rx.recv() {
                     play(&mut s.raster.lock().unwrap(), &b);
                     *s.done.lock().unwrap() += 1;

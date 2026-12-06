@@ -253,11 +253,7 @@ impl Front {
                 }
                 let _free = Free(d.clone());
                 // Comme le fil de l'émulation : sur un cœur rapide.
-                #[cfg(target_os = "android")]
-                // SAFETY : appel sans pointeur ; un refus est sans effet.
-                unsafe {
-                    libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8);
-                }
+                crate::pool::worker_thread();
                 let mut w = Worker { core: Core::new(g.clone(), 1, &o, dir.as_deref()), xf: Xf::new(), out: Vec::new(), done: d, tag: caps_tag(&g.caps), setup: 0.0 };
                 w.core.init_bbox();
                 for mut p in rx {

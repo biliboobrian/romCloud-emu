@@ -617,6 +617,7 @@ impl Soft {
         for _ in 1..n {
             let s = shared.clone();
             std::thread::spawn(move || {
+                crate::pool::worker_thread();
                 let mut seen = 0;
                 loop {
                     let task = {

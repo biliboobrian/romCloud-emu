@@ -928,6 +928,7 @@ impl Pool {
             .map(|_| {
                 let s = shared.clone();
                 std::thread::spawn(move || {
+                    crate::pool::worker_thread();
                     let mut w = Work::new();
                     let mut seen = 0;
                     loop {

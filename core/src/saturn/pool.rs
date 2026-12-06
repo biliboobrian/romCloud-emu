@@ -31,9 +31,10 @@ impl Pool {
     pub fn new() -> Pool {
         let s = Arc::new(Shared { st: Mutex::new(State { job: None, n: 0, epoch: 0, inside: 0, quit: false }), wake: Condvar::new(), done: Condvar::new(), next: AtomicUsize::new(0) });
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-        // Téléphone : aucun fil. Mesuré (Snapdragon 865, Sega Rally) : 4,4 × la vitesse réelle sans fil, 3,6 à 4,0 avec
-        // un à sept fils, quelles que soient leur priorité et la taille des lots (réveils, petits cœurs).
-        let default = if cfg!(target_os = "android") { 0 } else { cores.saturating_sub(1).min(3) };
+        // Téléphone : des fils seulement s'ils peuvent être tenus sur les cœurs rapides. Mesuré (Snapdragon
+        // 865, Sega Rally) : 6,6 × la vitesse réelle sans fil, 7,6 avec trois fils sur les cœurs rapides,
+        // 4,8 quand le système les place où il veut (réveils, petits cœurs).
+        let default = if cfg!(target_os = "android") { crate::pool::fast_count().saturating_sub(1).min(3) } else { cores.saturating_sub(1).min(3) };
         let want = std::env::var("SATURN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(default);
         let mut threads = Vec::new();
         for _ in 0..want {
@@ -75,6 +76,7 @@ impl Pool {
 }
 
 fn worker(s: &Shared) {
+    crate::pool::worker_thread();
     let mut seen = 0;
     loop {
         let (raw, n);

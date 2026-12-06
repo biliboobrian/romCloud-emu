@@ -159,7 +159,10 @@ impl Gpu {
         let max_dim = limits.max_texture_dimension_2d;
         let thread = std::thread::Builder::new()
             .name("dessin dreamcast".into())
-            .spawn(move || Worker::new(d, q, limits, want, cache_path, v, choices).run(rx))
+            .spawn(move || {
+                crate::pool::worker_thread();
+                Worker::new(d, q, limits, want, cache_path, v, choices).run(rx)
+            })
             .map_err(|e| e.to_string())?;
         Ok(Gpu { tx: Some(tx), thread: Some(thread), view, parts: (instance, adapter, device, queue), name, next: 1, k: 1, max_dim })
     }

@@ -102,6 +102,7 @@ impl Raster {
                 let (tx, rx) = channel::<Arc<Job>>();
                 let done = self.done_tx.clone();
                 std::thread::spawn(move || {
+                    crate::pool::worker_thread();
                     while let Ok(j) = rx.recv() {
                         work(&j);
                         drop(j);

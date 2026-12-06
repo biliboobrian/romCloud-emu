@@ -379,11 +379,7 @@ impl RdpWorker {
         std::thread::spawn(move || {
             // Android : priorité de l'affichage (comme le fil de l'émulation), sinon le fil peut tomber sur
             // un cœur lent, où relire ce que le processeur graphique a dessiné est trois fois plus lent.
-            #[cfg(target_os = "android")]
-            // SAFETY : appel système sur le fil courant.
-            unsafe {
-                libc::setpriority(libc::PRIO_PROCESS, libc::gettid() as libc::id_t, -8);
-            }
+            crate::pool::worker_thread();
             let mem = mem;
             // SAFETY : voir RdramPtr.
             let rdram = unsafe { std::slice::from_raw_parts_mut(mem.0, mem.1) };

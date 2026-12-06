@@ -289,6 +289,7 @@ impl Drop for Raster {
 }
 
 fn worker(s: &Shared) {
+    crate::pool::worker_thread();
     super::cpu::set_fp_mode(super::cpu::FP_JIT);
     let mut seen = 0;
     loop {
