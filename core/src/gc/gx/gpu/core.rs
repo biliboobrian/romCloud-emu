@@ -220,7 +220,7 @@ struct Util {
 const NONE: u32 = u32::MAX;
 
 fn texture(d: &wgpu::Device, w: u32, h: u32, mips: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
-    d.create_texture(&wgpu::TextureDescriptor { label: Some("gx"), size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 }, mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+    d.create_texture(&wgpu::TextureDescriptor { label: Some("gx"), size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 }, mip_level_count: mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[], texture_binding_view_dimension: None })
 }
 
 impl Gpu {

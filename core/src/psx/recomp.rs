@@ -585,17 +585,17 @@ impl Emitter<'_, '_> {
         // Chargés dans le bloc courant : pas gardés d'un chemin à l'autre (`trusted` + readonly suffit à
         // l'optimiseur pour les regrouper).
         let mut fl = MemFlagsData::trusted();
-        fl.set_readonly();
+        fl.set_readonly(true);
         self.b.ins().load(I64, fl, self.ctx, o::RAM)
     }
     fn lines(&mut self) -> Value {
         let mut fl = MemFlagsData::trusted();
-        fl.set_readonly();
+        fl.set_readonly(true);
         self.b.ins().load(I64, fl, self.ctx, o::LINES)
     }
     fn scratch(&mut self) -> Value {
         let mut fl = MemFlagsData::trusted();
-        fl.set_readonly();
+        fl.set_readonly(true);
         self.b.ins().load(I64, fl, self.ctx, o::SCRATCH)
     }
 

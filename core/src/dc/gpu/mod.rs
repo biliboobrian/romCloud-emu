@@ -439,6 +439,7 @@ impl Worker {
                 format: COLOR,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default());
         let query = feat.contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
@@ -640,8 +641,9 @@ impl Worker {
     }
 
     fn submit(&mut self, enc: wgpu::CommandEncoder) {
-        let i = self.queue.submit([enc.finish()]);
-        self.flight.push_back(i);
+        if let Some(i) = self.queue.submit([enc.finish()]) {
+            self.flight.push_back(i);
+        }
         if self.flight.len() > IN_FLIGHT {
             let t = std::time::Instant::now();
             let i = self.flight.pop_front();
@@ -676,6 +678,7 @@ impl Worker {
             format: COLOR,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = tex.create_view(&Default::default());
         let u = [t.w as u32, t.h as u32, img.w, img.k, img.take.w, img.take.h, img.take.ctrl, at.1 | at.0 << 16];
@@ -734,6 +737,7 @@ impl Worker {
                     format: wgpu::TextureFormat::Bgra8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
+                    texture_binding_view_dimension: None,
                 });
                 let v = x.create_view(&Default::default());
                 (x, v)
@@ -782,7 +786,7 @@ impl Worker {
             return i;
         }
         let tex = |format, usage| {
-            self.device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[] })
+            self.device.create_texture(&wgpu::TextureDescriptor { label: None, size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage, view_formats: &[], texture_binding_view_dimension: None })
         };
         use wgpu::TextureUsages as T;
         let color = tex(COLOR, T::RENDER_ATTACHMENT | T::TEXTURE_BINDING).create_view(&Default::default());

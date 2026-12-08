@@ -130,7 +130,7 @@ pub fn instance(path: &str) -> Result<wgpu::Instance, String> {
         let mut sdk = [0 as c_char; 92];
         libc::__system_property_get(c"ro.build.version.sdk".as_ptr(), sdk.as_mut_ptr());
         let sdk = CStr::from_ptr(sdk.as_ptr()).to_str().ok().and_then(|s| s.parse().ok()).unwrap_or(30);
-        let hal = wgpu::hal::vulkan::Instance::from_raw(entry, raw, ver, sdk, None, exts, flags, Default::default(), false, None).map_err(|e| e.to_string())?;
+        let hal = wgpu::hal::vulkan::Instance::from_raw(entry, raw, ver, sdk, None, exts, flags, Default::default(), false, Default::default(), None, None).map_err(|e| e.to_string())?;
         Ok(wgpu::Instance::from_hal::<wgpu::hal::api::Vulkan>(hal))
     }
 }

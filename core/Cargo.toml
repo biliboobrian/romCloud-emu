@@ -18,13 +18,13 @@ path = "src/bin/cli.rs"
 [dependencies]
 bytemuck = "1"
 # Générateur de code machine (ARM64 sur le téléphone, x86-64 pour les essais sur PC).
-cranelift-codegen = { version = "0.137", default-features = false, features = ["std", "x86", "arm64"] }
-cranelift-frontend = "0.137"
-cranelift-native = "0.137"
+cranelift-codegen = { version = "0.138", default-features = false, features = ["std", "x86", "arm64"] }
+cranelift-frontend = "0.138"
+cranelift-native = "0.138"
 pollster = "1"
 # Décompression zstd (images RVZ), en Rust.
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "vulkan", "dx12", "wgsl"] }
+wgpu = { version = "31", default-features = false, features = ["std", "vulkan", "dx12", "wgsl"] }
 
 [profile.release]
 opt-level = 3

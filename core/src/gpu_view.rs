@@ -196,8 +196,9 @@ impl GpuView {
         if bytes > 0 {
             let mut enc = self.device.create_command_encoder(&Default::default());
             enc.copy_buffer_to_buffer(cur, 0, &s.0.as_ref().unwrap().0, 0, bytes);
-            let idx = self.queue.submit([enc.finish()]);
-            i.flight.push_back(idx);
+            if let Some(idx) = self.queue.submit([enc.finish()]) {
+                i.flight.push_back(idx);
+            }
         }
         if i.flight.len() > IN_FLIGHT {
             i.flight.pop_front()
@@ -285,7 +286,7 @@ impl GpuView {
         let format = [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Bgra8Unorm]
             .into_iter()
             .find(|f| caps.formats.contains(f))
-            .unwrap_or_else(|| caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]));
+            .unwrap_or_else(|| caps.formats.iter().copied().find(|f| !f.has_srgb_suffix()).unwrap_or(caps.formats[0]));
         let mut config = surface.get_default_config(&self.adapter, w.max(1), h.max(1)).ok_or("surface sans réglage")?;
         config.format = format;
         config.view_formats = vec![];

@@ -43,7 +43,7 @@ struct ReadJob {
     buf: wgpu::Buffer,
     cap: u64,
     bytes: u64,
-    index: wgpu::SubmissionIndex,
+    index: Option<wgpu::SubmissionIndex>,
     data: std::sync::Arc<(std::sync::Mutex<Option<Vec<u8>>>, std::sync::Condvar)>,
 }
 
@@ -222,7 +222,7 @@ pub struct GpuRdp {
     held: std::cell::RefCell<Vec<wgpu::CommandBuffer>>,
     reader: std::sync::mpsc::Sender<ReadJob>,
     /// Image demandée à la trame précédente (tampon de lecture, envoi, taille).
-    shown: Option<(wgpu::Buffer, wgpu::SubmissionIndex, u32, u32)>,
+    shown: Option<(wgpu::Buffer, Option<wgpu::SubmissionIndex>, u32, u32)>,
     n_sync: u64,
     /// Dernière image affichée demandée (adresse, version, origine, taille, facteur) et dernière lue.
     shown_key: Option<(u32, u64, u32, u32, u32, u32)>,
@@ -374,7 +374,7 @@ impl GpuRdp {
                 .name("lecture n64".into())
                 .spawn(move || {
                     for j in jobs {
-                        let _ = device.poll(wgpu::PollType::Wait { submission_index: Some(j.index), timeout: None });
+                        let _ = device.poll(wgpu::PollType::Wait { submission_index: j.index, timeout: None });
                         let slice = j.buf.slice(..j.bytes);
                         let mut v = vpool.lock().unwrap().pop().unwrap_or_default();
                         v.clear();
@@ -823,7 +823,7 @@ impl GpuRdp {
     }
 
     /// Envoi de `cb`, précédé du travail gardé.
-    fn submit(&self, cb: wgpu::CommandBuffer) -> wgpu::SubmissionIndex {
+    fn submit(&self, cb: wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> {
         let mut v = std::mem::take(&mut *self.held.borrow_mut());
         v.push(cb);
         self.queue.submit(v)
@@ -1862,7 +1862,7 @@ impl GpuRdp {
         let key = (addr, img.version, origin, w, h, self.k);
         if self.shown_key == Some(key) {
             if let Some((buf, pidx, pw, ph)) = self.shown.take() {
-                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(pidx), timeout: None });
+                let _ = self.device.poll(wgpu::PollType::Wait { submission_index: pidx, timeout: None });
                 if let Ok(v) = buf.slice(..).get_mapped_range() {
                     self.last_frame = Some((bytemuck::cast_slice::<u8, u32>(&v).to_vec(), pw, ph));
                 }
@@ -1904,7 +1904,7 @@ impl GpuRdp {
             return self.last_frame.clone();
         };
         let t0 = std::time::Instant::now();
-        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(pidx), timeout: None });
+        let _ = self.device.poll(wgpu::PollType::Wait { submission_index: pidx, timeout: None });
         self.t_wait.set(self.t_wait.get() + t0.elapsed());
         let t1 = std::time::Instant::now();
         let out = match buf.slice(..).get_mapped_range() {
@@ -1979,6 +1979,7 @@ fn hw_texture(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }

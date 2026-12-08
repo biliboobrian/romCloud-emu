@@ -13,8 +13,8 @@ path = "src/main.rs"
 # Moteur de RomCloud Emu (recompilateurs Cranelift, matériel des consoles), partagé avec l'appli Android.
 romcloud-emu-core = { path = "../core" }
 # Archives .zip (méthode deflate).
-miniz_oxide = "0.8"
-windows-sys = { version = "0.61", features = [
+miniz_oxide = "0.9"
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Media",

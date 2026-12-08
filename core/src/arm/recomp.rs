@@ -410,7 +410,7 @@ pub fn build_timed(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> Option<u32>, start
     let fv: [Variable; 6] = std::array::from_fn(|_| b.declare_var(I32));
     let lead_var = b.declare_var(I32);
     let t = MemFlagsData::trusted();
-    let ro = MemFlagsData::trusted().with_readonly();
+    let ro = MemFlagsData::trusted().with_readonly(true);
     let used = (u.read | u.written) & 0x7FFF;
     for (i, &v) in regs.iter().enumerate() {
         if used >> i & 1 != 0 {
@@ -959,7 +959,7 @@ impl Emitter<'_> {
             let pc = self.kp(self.pc);
             self.b.ins().store(MemFlagsData::trusted(), pc, self.ctx, off::AT);
         }
-        let p = self.b.ins().load(I64, MemFlagsData::trusted().with_readonly(), self.ctx, off::HELPERS + 8 * h as i32);
+        let p = self.b.ins().load(I64, MemFlagsData::trusted().with_readonly(true), self.ctx, off::HELPERS + 8 * h as i32);
         let i = self.b.ins().call_indirect(self.sig, p, &[self.ctx, a, b, c]);
         self.b.inst_results(i)[0]
     }
@@ -968,7 +968,7 @@ impl Emitter<'_> {
         let page = self.b.ins().uextend(I64, page);
         let o = self.b.ins().ishl_imm_u(page, 2);
         let p = self.b.ins().iadd(map, o);
-        self.b.ins().load(I32, MemFlagsData::trusted().with_readonly(), p, 0)
+        self.b.ins().load(I32, MemFlagsData::trusted().with_readonly(true), p, 0)
     }
     fn host(&mut self, e: Value, a: Value, size: u32) -> (Value, Value) {
         let o = self.and(a, 0x3FFF & !(size - 1));

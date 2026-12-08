@@ -548,7 +548,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Code, region: &Region, mode: Mode) 
         b.ins().return_(&[]);
         b.switch_to_block(ok);
     }
-    let ram = b.ins().load(I64, fl.with_readonly(), ctx, O_RAM);
+    let ram = b.ins().load(I64, fl.with_readonly(true), ctx, O_RAM);
     let mut used = 0u64;
     for bb in &region.bbs {
         let (mut pc, mut sz) = bb.at;
