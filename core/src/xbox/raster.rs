@@ -356,17 +356,14 @@ pub fn draw(d: &Draw, verts: &[[Vertex; 3]], flat: Option<usize>, threads: usize
     // Lignes par paquets entrelacés : charge équilibrée.
     let total = std::sync::atomic::AtomicU64::new(0);
     let next = std::sync::atomic::AtomicI32::new(y0);
-    std::thread::scope(|s| {
-        for _ in 0..n {
-            s.spawn(|| loop {
-                let a = next.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
-                if a >= y1 {
-                    break;
-                }
-                let c = band(d, &tris, a, (a + 16).min(y1));
-                total.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
-            });
+    // Fils persistants : en créer à chaque dessin coûte plus que le dessin.
+    crate::pool::run(n as usize, &|_| loop {
+        let a = next.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
+        if a >= y1 {
+            break;
         }
+        let c = band(d, &tris, a, (a + 16).min(y1));
+        total.fetch_add(c, std::sync::atomic::Ordering::Relaxed);
     });
     total.into_inner()
 }
