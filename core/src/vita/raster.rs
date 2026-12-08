@@ -346,10 +346,14 @@ pub fn flush(t: &Target, depth: &mut DepthBuf, draws: &[Draw], threads: usize) -
     let reps: Vec<Report> = if threads == 1 {
         vec![work()]
     } else {
-        std::thread::scope(|s| {
-            let h: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
-            h.into_iter().map(|h| h.join().unwrap()).collect()
-        })
+        // Fils persistants (en créer à chaque scène coûte plus que bien des scènes), sur les cœurs rapides
+        // d'un téléphone.
+        let reps = std::sync::Mutex::new(Vec::new());
+        crate::pool::run(threads, &|_| {
+            let r = work();
+            reps.lock().unwrap().push(r);
+        });
+        reps.into_inner().unwrap()
     };
     let mut out = Report { pixels: 0, checked: 0, mismatches: 0, notes: Vec::new() };
     for r in reps {

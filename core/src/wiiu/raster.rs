@@ -320,6 +320,7 @@ impl Pool {
                 let (tx, rx) = std::sync::mpsc::channel::<Job>();
                 let d = dtx.clone();
                 std::thread::spawn(move || {
+                    crate::pool::worker_thread();
                     while let Ok(j) = rx.recv() {
                         // SAFETY : voir `Job`.
                         unsafe { (*j.0)() };
