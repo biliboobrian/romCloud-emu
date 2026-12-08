@@ -14,6 +14,32 @@ unsafe impl Sync for SendPtr {}
 pub struct Scratch {
     hd: [Vec<u32>; 10],
     touched: [Vec<u8>; 10],
+    /// Image précédente : plans tels qu'ils ont été agrandis (facteur `n`), reste de la capture et image
+    /// normale, tampon de sortie. Un plan resté le même (décor fixe, menu) n'est pas agrandi de nouveau, et
+    /// une image en tout point la même n'est pas recomposée.
+    prev: [Vec<u32>; 10],
+    n: usize,
+    rest: Option<Rest>,
+    out: (usize, usize),
+}
+
+/// Ce dont dépend la recomposition, en plus des plans agrandis.
+#[derive(PartialEq)]
+struct Rest {
+    used: [bool; 10],
+    z: [Vec<u8>; 10],
+    fixed: Vec<u32>,
+    backdrop: Vec<u32>,
+    post: Vec<u8>,
+    other: Vec<u32>,
+    bright: Vec<u8>,
+    frame: Vec<u32>,
+}
+
+/// Réemploi de l'image précédente (coupé par ROMCLOUD_HD_FULL, pour mesurer le rendu complet).
+fn reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ROMCLOUD_HD_FULL").is_none())
 }
 
 /// Image recomposée `n` fois plus grande dans `out` ; `frame` : l'image normale (copiée telle quelle là où
@@ -24,10 +50,41 @@ pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, s
 
     // 1. Plans non vides agrandis, l'un après l'autre, chacun réparti sur tous les fils.
     let used: [bool; 10] = std::array::from_fn(|l| cap.layers[l].iter().any(|&c| c != 0));
-    let Scratch { hd, touched } = scratch;
+    let reuse = reuse();
+    let same_n = reuse && scratch.n == n;
+    scratch.n = n;
+    let mut changed = !same_n;
+    let Scratch { hd, touched, prev, rest, out: last_out, .. } = scratch;
     for (l, (buf, t)) in hd.iter_mut().zip(touched.iter_mut()).enumerate() {
-        if used[l] {
+        if used[l] && !(same_n && prev[l] == cap.layers[l] && buf.len() == ow * oh) {
             crate::xbrz::scale_sparse(n, &cap.layers[l], WIDTH, HEIGHT, buf, t, 2);
+            prev[l].clone_from(&cap.layers[l]);
+            changed = true;
+        }
+    }
+    // Rien n'a changé et la sortie est encore celle de l'image précédente : elle est déjà dessinée.
+    let same_rest = rest.as_ref().is_some_and(|r| {
+        r.used == used && r.frame == frame && r.post == cap.post && r.z == cap.z && r.other == cap.other && r.fixed == cap.fixed && r.backdrop == cap.backdrop && r.bright == cap.bright
+    });
+    if reuse && !changed && same_rest && *last_out == (out.as_ptr() as usize, out.len()) && out.len() == ow * oh {
+        return (ow, oh);
+    }
+    if reuse && !same_rest {
+        match rest {
+            Some(r) => {
+                r.used = used;
+                r.frame.clear();
+                r.frame.extend_from_slice(frame);
+                r.post.clone_from(&cap.post);
+                for (a, b) in r.z.iter_mut().zip(&cap.z) {
+                    a.clone_from(b);
+                }
+                r.other.clone_from(&cap.other);
+                r.fixed.clone_from(&cap.fixed);
+                r.backdrop.clone_from(&cap.backdrop);
+                r.bright.clone_from(&cap.bright);
+            }
+            None => *rest = Some(Rest { used, z: cap.z.clone(), fixed: cap.fixed.clone(), backdrop: cap.backdrop.clone(), post: cap.post.clone(), other: cap.other.clone(), bright: cap.bright.clone(), frame: frame.to_vec() }),
         }
     }
     // Pixels à recomposer : ceux qu'un plan au moins a fondus.
@@ -45,6 +102,7 @@ pub fn render(cap: &LayerCapture, frame: &[u32], n: usize, out: &mut Vec<u32>, s
     out.resize(ow * oh, 0xFF00_0000);
     // Groupes de 2 lignes d'origine pris tour à tour : les cœurs rapides en font davantage.
     const ROWS: usize = 2;
+    *last_out = (out.as_ptr() as usize, out.len());
     let hd = &*hd;
     let touched = &*touched;
     let edge = &edge;
@@ -184,5 +242,55 @@ fn compose_row(cap: &LayerCapture, frame: &[u32], edge: &[bool], hd: &[Vec<u32>;
                 lines[rel] = c;
             }
         }
+    }
+}
+
+#[test]
+fn reuse_gives_the_same_image() {
+    // Suite d'images où tantôt un plan, tantôt un réglage, tantôt rien ne change : le rendu qui réemploie
+    // l'image précédente doit égaler le rendu complet.
+    let mut seed = 12345u32;
+    let mut rnd = move || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        seed >> 8
+    };
+    let mut cap = LayerCapture::new();
+    let mut frame = vec![0xFF00_0000u32; WIDTH * HEIGHT];
+    let mut paint = |cap: &mut LayerCapture, frame: &mut Vec<u32>, l: usize, rnd: &mut dyn FnMut() -> u32| {
+        // Pavés de couleur de 5 × 3 pixels, certains transparents.
+        let (dx, dy) = (rnd() as usize % 7, rnd() as usize % 5);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let k = ((x + dx) / 5 + (y + dy) / 3 * 31 + l * 7) as u32;
+                let c = if k % 4 == 0 { 0 } else { 0xFF00_0000 | (k.wrapping_mul(2654435761) >> 8 & 0xE0E0E0) };
+                cap.layers[l][y * WIDTH + x] = c;
+                cap.z[l][y * WIDTH + x] = if c == 0 { 0 } else { 1 + (l as u8 % 5) * 2 };
+                if c != 0 && l < 5 {
+                    frame[y * WIDTH + x] = c;
+                }
+            }
+        }
+    };
+    let mut kept = Scratch::default();
+    let mut out = Vec::new();
+    for step in 0..24 {
+        match step % 6 {
+            0 => paint(&mut cap, &mut frame, 0, &mut rnd),
+            1 => {}
+            2 => paint(&mut cap, &mut frame, 4, &mut rnd),
+            3 => cap.bright[40] = (step % 16) as u8,
+            4 => {
+                paint(&mut cap, &mut frame, 6, &mut rnd);
+                for p in cap.post.iter_mut().skip(step * 100).take(5000) {
+                    *p = POST_MATH | POST_OTHER_SUB | POST_HALF;
+                }
+            }
+            _ => cap.backdrop[100] = 0xFF00_0000 | rnd(),
+        }
+        let n = if step < 12 { 3 } else { 4 };
+        let size = render(&cap, &frame, n, &mut out, &mut kept);
+        let mut full = Vec::new();
+        assert_eq!(render(&cap, &frame, n, &mut full, &mut Scratch::default()), size);
+        assert!(out == full, "image {step} différente");
     }
 }

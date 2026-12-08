@@ -661,6 +661,8 @@ impl Machine for Snes {
     fn set_layer_capture(&mut self, on: bool) {
         if on != self.bus.ppu.capture.is_some() {
             self.bus.ppu.capture = if on { Some(Box::new(ppu::LayerCapture::new())) } else { None };
+            // Le tampon de sortie a pu servir à autre chose entre-temps : rien à réemployer.
+            self.hd_scratch = Default::default();
         }
     }
 

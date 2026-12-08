@@ -201,6 +201,7 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     let mut audio = Vec::new();
     let t = Instant::now();
     let mut slow: Vec<(u32, f64)> = Vec::new();
+    let mut each = std::env::var_os("EMU_FILTER_EACH").map(|_| (Vec::new(), 0.0f64, 0xCBF2_9CE4_8422_2325u64));
     for f in 0..frames {
         while next < inputs.len() && inputs[next].0 <= f {
             buttons = inputs[next].1;
@@ -210,6 +211,13 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
         m.run_frame(buttons);
         if let Some(v) = &gv {
             v.capture(f as usize % romcloud_emu::gpu_view::SLOTS);
+        }
+        // EMU_FILTER_EACH : rendu par plans à chaque image, comme les applications (durée et empreinte).
+        if let (Some(e), romcloud_emu::filter::Filter::XbrzLayers(n)) = (each.as_mut(), filter) {
+            let t = Instant::now();
+            m.render_layers(n as usize, &mut e.0);
+            e.1 += t.elapsed().as_secs_f64();
+            e.2 = e.0.iter().step_by(7).fold(e.2, |h, &p| (h ^ p as u64).wrapping_mul(0x100_0000_01B3));
         }
         let dt = tf.elapsed().as_secs_f64() * 1000.0;
         if dt > 1000.0 / info.fps {
@@ -226,6 +234,9 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     }
     let secs = t.elapsed().as_secs_f64();
     println!("{frames} images en {secs:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", frames as f64 / secs, frames as f64 / secs / info.fps);
+    if let Some(e) = &each {
+        println!("rendu par plans à chaque image : {:.2} ms par image, empreinte {:016x}", e.1 * 1000.0 / frames.max(1) as f64, e.2);
+    }
     if !slow.is_empty() {
         let worst = slow.iter().cloned().fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         let list: Vec<String> = slow.iter().take(40).map(|(f, d)| format!("{f}:{d:.0}")).collect();
