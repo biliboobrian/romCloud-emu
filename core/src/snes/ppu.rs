@@ -122,7 +122,7 @@ impl Default for LayerCapture {
 #[derive(Clone, Copy, Default)]
 struct Px {
     color: u16,
-    opaque: bool,
+    /// Priorité + 1 ; 0 : transparent (un pixel passe devant un autre si son `z` est plus grand).
     z: u8,
     math: bool,
 }
@@ -521,7 +521,7 @@ BG{} ligne {row} :", bg + 1);
             if color == 0 {
                 continue;
             }
-            out[x] = Px { color: base_color + color, opaque: true, z, math: true };
+            out[x] = Px { color: base_color + color, z: z + 1, math: true };
         }
     }
 
@@ -573,7 +573,7 @@ BG{} ligne {row} :", bg + 1);
             if color == 0 {
                 continue;
             }
-            out[x] = Px { color, opaque: true, z, math: true };
+            out[x] = Px { color, z: z + 1, math: true };
         }
     }
 
@@ -651,7 +651,7 @@ BG{} ligne {row} :", bg + 1);
                 if color == 0 {
                     continue;
                 }
-                out[x as usize] = Px { color: 128 + pal * 16 + color, opaque: true, z: zs[prio], math: pal >= 4 };
+                out[x as usize] = Px { color: 128 + pal * 16 + color, z: zs[prio] + 1, math: pal >= 4 };
             }
         }
     }
@@ -691,7 +691,7 @@ BG{} ligne {row} :", bg + 1);
         let (colors, zs) = (&mut cap.layers[slot][o..o + WIDTH], &mut cap.z[slot][o..o + WIDTH]);
         for x in 0..WIDTH {
             let p = layer[x];
-            (colors[x], zs[x]) = if !p.opaque || (windowed && self.window(index, x as u8)) { (0, 0) } else { (bgr(self.rgb_of(&p, true)), p.z + 1) };
+            (colors[x], zs[x]) = if p.z == 0 || (windowed && self.window(index, x as u8)) { (0, 0) } else { (bgr(self.rgb_of(&p, true)), p.z) };
         }
         cap.rows[slot][row] = true;
         self.capture = Some(cap);
@@ -751,16 +751,13 @@ BG{} ligne {row} :", bg + 1);
 
     fn merge(&self, out: &mut [Px; WIDTH], layer: &[Px; WIDTH], index: usize, wmask: u8) {
         let windowed = wmask & (1 << index) != 0;
+        // Plan de la couleur : bit de CGADSUB (sprites : seulement palettes 4 à 7).
+        let math = if index == 4 { self.cgadsub & 0x10 != 0 } else { self.cgadsub & (1 << index) != 0 };
         for x in 0..WIDTH {
-            let p = layer[x];
-            if !p.opaque || (windowed && self.window(index, x as u8)) {
-                continue;
-            }
-            if !out[x].opaque || p.z > out[x].z {
-                let mut p = p;
-                // Plan de la couleur : bit de CGADSUB (sprites : seulement palettes 4 à 7).
-                p.math = if index == 4 { p.math && self.cgadsub & 0x10 != 0 } else { self.cgadsub & (1 << index) != 0 };
-                // Index du plan gardé dans les bits hauts de z pour le mélange : inutile ici.
+            let mut p = layer[x];
+            // Devant ce qui est déjà là (à priorité égale, le premier plan dessiné reste).
+            if p.z > out[x].z && !(windowed && self.window(index, x as u8)) {
+                p.math = if index == 4 { p.math && math } else { math };
                 out[x] = p;
             }
         }
@@ -808,9 +805,23 @@ BG{} ligne {row} :", bg + 1);
         let bright = (self.inidisp & 0x0F) as u32;
         // La fenêtre de couleur n'est calculée que si un des deux réglages en dépend.
         let color_window = matches!(self.cgwsel >> 6 & 3, 1 | 2) || matches!(self.cgwsel >> 4 & 3, 1 | 2);
+        if !math_on && self.cgwsel >> 6 & 3 == 0 && !capturing {
+            // Ni mélange de couleurs ni écran noirci (le cas courant) : la couleur de chaque pixel, telle quelle.
+            let back = self.cgram[0];
+            for x in 0..WIDTH {
+                let m = &main[x];
+                let mut c = bgr(if m.z != 0 { self.cgram[m.color as usize & 0xFF] } else { back });
+                if bright < 15 {
+                    let scale = |v: u32| v * (bright + 1) / 16;
+                    c = 0xFF00_0000 | (scale((c >> 16) & 0xFF) << 16) | (scale((c >> 8) & 0xFF) << 8) | scale(c & 0xFF);
+                }
+                self.frame[row + x] = c;
+            }
+            return;
+        }
         for x in 0..WIDTH {
             let m = &main[x];
-            let (mut color, math) = if m.opaque { (self.rgb_of(m, true), m.math) } else { (self.cgram[0], self.cgadsub & 0x20 != 0) };
+            let (mut color, math) = if m.z != 0 { (self.rgb_of(m, true), m.math) } else { (self.cgram[0], self.cgadsub & 0x20 != 0) };
             // Fenêtre de couleur : écran noir (bits 6-7) et mélange interdit (bits 4-5).
             let win = color_window && self.window(5, x as u8);
             let region = |sel: u8| match sel & 3 {
@@ -827,7 +838,7 @@ BG{} ligne {row} :", bg + 1);
             let mut other_c = 0;
             if math && math_on && !region(self.cgwsel >> 4) {
                 let (other, sub_transparent) = match &sub {
-                    Some(s) if s[x].opaque => (self.rgb_of(&s[x], true), false),
+                    Some(s) if s[x].z != 0 => (self.rgb_of(&s[x], true), false),
                     Some(_) => (fixed, true),
                     None => (fixed, false),
                 };
