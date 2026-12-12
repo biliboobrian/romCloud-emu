@@ -92,6 +92,8 @@ pub struct LayerCapture {
     pub other: Vec<u32>,
     /// Luminosité (0 à 15), par ligne.
     pub bright: Vec<u8>,
+    /// Lignes de chaque plan écrites à l'image précédente : les seules à effacer avant la suivante.
+    rows: [Vec<bool>; 10],
 }
 
 impl LayerCapture {
@@ -105,6 +107,7 @@ impl LayerCapture {
             post: vec![0; n],
             other: vec![0; n],
             bright: vec![15; HEIGHT],
+            rows: std::array::from_fn(|_| vec![false; HEIGHT]),
         }
     }
 }
@@ -459,45 +462,66 @@ BG{} ligne {row} :", bg + 1);
         let vofs = self.vofs[bg] as usize;
         let yy = (y as usize + vofs) & 0x3FF;
         let mode0_offset = if self.bgmode & 7 == 0 { bg as u16 * 32 } else { 0 };
+        let ty = yy / tile_px;
+        let planes = bpp as usize / 2;
+        // Par colonne de 8 pixels : l'entrée de la carte et la ligne de la tuile ne sont lues qu'une fois.
+        let mut column = usize::MAX;
+        let (mut words, mut hflip, mut empty) = ([0u16; 4], false, true);
+        let (mut base_color, mut z) = (0u16, 0u8);
         for x in 0..WIDTH {
             let xx = (x + hofs) & 0x3FF;
-            let tx = xx / tile_px;
-            let ty = yy / tile_px;
-            // Écrans de 32 × 32 tuiles, 1 à 4 selon la taille.
-            let mut map = map_base + ((ty & 31) << 5) + (tx & 31);
-            if tx & 32 != 0 && sc & 1 != 0 {
-                map += 0x400;
+            if xx >> 3 != column {
+                column = xx >> 3;
+                let tx = xx / tile_px;
+                // Écrans de 32 × 32 tuiles, 1 à 4 selon la taille.
+                let mut map = map_base + ((ty & 31) << 5) + (tx & 31);
+                if tx & 32 != 0 && sc & 1 != 0 {
+                    map += 0x400;
+                }
+                if ty & 32 != 0 && sc & 2 != 0 {
+                    map += if sc & 1 != 0 { 0x800 } else { 0x400 };
+                }
+                let entry = self.vram[map & 0x7FFF];
+                let mut tile = (entry & 0x3FF) as usize;
+                let pal = (entry >> 10) & 7;
+                hflip = entry & 0x4000 != 0;
+                let mut px = xx % tile_px;
+                let mut py = yy % tile_px;
+                if hflip {
+                    px = tile_px - 1 - px;
+                }
+                if entry & 0x8000 != 0 {
+                    py = tile_px - 1 - py;
+                }
+                if big {
+                    tile += (px / 8) + (py / 8) * 16;
+                }
+                let addr = chr_base + tile * (bpp as usize * 4) + py % 8;
+                empty = true;
+                for (plane, w) in words.iter_mut().enumerate().take(planes) {
+                    *w = self.vram[(addr + plane * 8) & 0x7FFF];
+                    empty &= *w == 0;
+                }
+                base_color = match bpp {
+                    2 => mode0_offset + pal * 4,
+                    4 => pal * 16,
+                    _ => 0,
+                };
+                z = if entry & 0x2000 != 0 { z_high } else { z_low };
             }
-            if ty & 32 != 0 && sc & 2 != 0 {
-                map += if sc & 1 != 0 { 0x800 } else { 0x400 };
+            if empty {
+                continue;
             }
-            let entry = self.vram[map & 0x7FFF];
-            let mut tile = (entry & 0x3FF) as usize;
-            let pal = ((entry >> 10) & 7) as u16;
-            let prio = entry & 0x2000 != 0;
-            let hflip = entry & 0x4000 != 0;
-            let vflip = entry & 0x8000 != 0;
-            let mut px = xx % tile_px;
-            let mut py = yy % tile_px;
-            if hflip {
-                px = tile_px - 1 - px;
+            let bit = if hflip { xx & 7 } else { 7 - (xx & 7) };
+            let mut color = 0u16;
+            for (plane, &w) in words.iter().enumerate().take(planes) {
+                color |= ((w >> bit) & 1) << (plane * 2);
+                color |= ((w >> (bit + 8)) & 1) << (plane * 2 + 1);
             }
-            if vflip {
-                py = tile_px - 1 - py;
-            }
-            if big {
-                tile += (px / 8) + (py / 8) * 16;
-            }
-            let color = self.tile_pixel(chr_base, tile, bpp, px % 8, py % 8);
             if color == 0 {
                 continue;
             }
-            let c = match bpp {
-                2 => mode0_offset + pal * 4 + color,
-                4 => pal * 16 + color,
-                _ => color,
-            };
-            out[x] = Px { color: c, opaque: true, z: if prio { z_high } else { z_low }, math: true };
+            out[x] = Px { color: base_color + color, opaque: true, z, math: true };
         }
     }
 
@@ -571,7 +595,7 @@ BG{} ligne {row} :", bg + 1);
         let first = if self.oam_priority { ((self.oam_addr >> 2) & 0x7F) as usize } else { 0 };
         let mut count = 0;
         // Ordre de priorité : le premier sprite trouvé passe devant ; on dessine donc du dernier au premier.
-        let mut list: Vec<usize> = Vec::with_capacity(32);
+        let mut list = [0usize; 32];
         for k in 0..128 {
             let i = (first + k) & 127;
             let high = self.oam[0x200 + i / 4] >> ((i & 3) * 2);
@@ -593,9 +617,9 @@ BG{} ligne {row} :", bg + 1);
                 self.obj_range_over = true;
                 break;
             }
-            list.push(i);
+            list[count - 1] = i;
         }
-        for &i in list.iter().rev() {
+        for &i in list[..count.min(32)].iter().rev() {
             let high = self.oam[0x200 + i / 4] >> ((i & 3) * 2);
             let (w, h) = sizes[((high >> 1) & 1) as usize];
             let mut sx = self.oam[i * 4] as i32 | (((high & 1) as i32) << 8);
@@ -661,23 +685,16 @@ BG{} ligne {row} :", bg + 1);
     /// dans la capture (5 de plus pour le second écran).
     fn capture_layer(&mut self, row: usize, index: usize, slot: usize, layer: &[Px; WIDTH], wmask: u8) {
         let windowed = wmask & (1 << index) != 0;
-        let cols: Vec<(u32, u8)> = (0..WIDTH)
-            .map(|x| {
-                let p = layer[x];
-                if !p.opaque || (windowed && self.window(index, x as u8)) {
-                    (0, 0)
-                } else {
-                    (bgr(self.rgb_of(&p, true)), p.z + 1)
-                }
-            })
-            .collect();
-        if let Some(cap) = self.capture.as_mut() {
-            let o = row * WIDTH;
-            for (x, (c, z)) in cols.into_iter().enumerate() {
-                cap.layers[slot][o + x] = c;
-                cap.z[slot][o + x] = z;
-            }
+        // La capture est sortie le temps d'écrire la ligne (les fenêtres et la palette se lisent dans `self`).
+        let Some(mut cap) = self.capture.take() else { return };
+        let o = row * WIDTH;
+        let (colors, zs) = (&mut cap.layers[slot][o..o + WIDTH], &mut cap.z[slot][o..o + WIDTH]);
+        for x in 0..WIDTH {
+            let p = layer[x];
+            (colors[x], zs[x]) = if !p.opaque || (windowed && self.window(index, x as u8)) { (0, 0) } else { (bgr(self.rgb_of(&p, true)), p.z + 1) };
         }
+        cap.rows[slot][row] = true;
+        self.capture = Some(cap);
     }
 
     /// Plans visibles d'un écran (masque TM ou TS), fenêtres appliquées (TMW ou TSW) ; `capture` : (ligne,
@@ -762,8 +779,10 @@ BG{} ligne {row} :", bg + 1);
         let row = y * WIDTH;
         if let Some(cap) = self.capture.as_mut() {
             for l in 0..10 {
-                cap.layers[l][row..row + WIDTH].fill(0);
-                cap.z[l][row..row + WIDTH].fill(0);
+                if std::mem::take(&mut cap.rows[l][y]) {
+                    cap.layers[l][row..row + WIDTH].fill(0);
+                    cap.z[l][row..row + WIDTH].fill(0);
+                }
             }
             cap.post[row..row + WIDTH].fill(0);
             cap.backdrop[y] = 0xFF00_0000;
@@ -787,11 +806,13 @@ BG{} ligne {row} :", bg + 1);
             cap.bright[y] = (self.inidisp & 0x0F) as u8;
         }
         let bright = (self.inidisp & 0x0F) as u32;
+        // La fenêtre de couleur n'est calculée que si un des deux réglages en dépend.
+        let color_window = matches!(self.cgwsel >> 6 & 3, 1 | 2) || matches!(self.cgwsel >> 4 & 3, 1 | 2);
         for x in 0..WIDTH {
             let m = &main[x];
             let (mut color, math) = if m.opaque { (self.rgb_of(m, true), m.math) } else { (self.cgram[0], self.cgadsub & 0x20 != 0) };
             // Fenêtre de couleur : écran noir (bits 6-7) et mélange interdit (bits 4-5).
-            let win = self.window(5, x as u8);
+            let win = color_window && self.window(5, x as u8);
             let region = |sel: u8| match sel & 3 {
                 0 => false,
                 1 => !win,
