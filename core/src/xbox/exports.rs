@@ -1185,6 +1185,7 @@ impl Sys<'_> {
                 match p {
                     Some(p) => {
                         self.k.contiguous.insert(p, n);
+                        self.cpu.mem.touch_range(p, n * 4096);
                         self.cpu.mem.ram[p as usize..(p + n * 4096) as usize].fill(0);
                         Ret(0x8000_0000 | p, if ord == 165 { 1 } else { 5 })
                     }

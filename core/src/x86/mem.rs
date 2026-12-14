@@ -15,6 +15,10 @@ pub trait Device {
     fn write(&mut self, addr: u32, size: u32, v: u32) -> bool;
     fn port_in(&mut self, port: u16, size: u32) -> u32;
     fn port_out(&mut self, port: u16, size: u32, v: u32);
+    /// Accès à une page physique gardée : le périphérique y ramène ce qu'il tenait ailleurs.
+    fn guard_hit(&mut self, _page: u32) {}
+    /// Changements de garde demandés : (première page physique, nombre, gardée).
+    fn guard_changes(&mut self, _out: &mut Vec<(u32, u32, bool)>) {}
 }
 
 pub struct NoDevice;
@@ -60,6 +64,11 @@ pub struct Mem {
     pub log: Option<Log>,
     /// Aucun accès direct (vérification : tout passe par `read`/`write`).
     pub no_direct: bool,
+    /// Pages physiques gardées (compte) : leur contenu à jour est chez un périphérique (surfaces du processeur
+    /// graphique). Sans accès direct ; le premier accès le fait revenir (`Device::guard_hit`).
+    guard: Box<[u8]>,
+    guarded: usize,
+    guard_tmp: Vec<(u32, u32, bool)>,
 }
 
 impl Mem {
@@ -77,6 +86,9 @@ impl Mem {
             dirty: Vec::new(),
             log: None,
             no_direct: false,
+            guard: vec![0; ram / PAGE].into_boxed_slice(),
+            guarded: 0,
+            guard_tmp: Vec::new(),
         }
     }
 
@@ -120,7 +132,7 @@ impl Mem {
     fn refresh(&mut self, vp: usize) {
         let e = self.pt[vp];
         let (mut r, mut w) = (0, 0);
-        if e & P_PRESENT != 0 && !self.no_direct {
+        if e & P_PRESENT != 0 && !self.no_direct && self.guard[(e >> 12) as usize] == 0 {
             let host = (self.ram.as_ptr() as usize + (e & !0xFFF) as usize).wrapping_sub(vp << 12);
             r = host;
             if e & P_WRITE != 0 && self.code[(e >> 12) as usize] == 0 {
@@ -136,6 +148,46 @@ impl Mem {
             if self.pt[vp] & P_PRESENT != 0 {
                 self.refresh(vp);
             }
+        }
+    }
+    /// Gardes demandées par le périphérique reportées sur les pages.
+    pub fn sync_guards(&mut self) {
+        let mut v = std::mem::take(&mut self.guard_tmp);
+        self.dev.guard_changes(&mut v);
+        for (page, n, on) in v.drain(..) {
+            for p in page as usize..((page + n) as usize).min(self.guard.len()) {
+                let was = self.guard[p];
+                self.guard[p] = if on { was.saturating_add(1) } else { was.saturating_sub(1) };
+                if (was == 0) != (self.guard[p] == 0) {
+                    if was == 0 {
+                        self.guarded += 1;
+                    } else {
+                        self.guarded -= 1;
+                    }
+                    for i in 0..self.rev[p].len() {
+                        let vp = self.rev[p][i] as usize;
+                        self.refresh(vp);
+                    }
+                }
+            }
+        }
+        self.guard_tmp = v;
+    }
+    /// Accès à l'adresse physique `p` : si sa page est gardée, son contenu revient d'abord.
+    #[inline]
+    fn touch(&mut self, p: u32) {
+        if self.guarded != 0 && self.guard[(p >> 12) as usize] != 0 {
+            self.dev.guard_hit(p >> 12);
+            self.sync_guards();
+        }
+    }
+    /// Accès direct du système à [phys, phys + len) : pages gardées ramenées d'abord.
+    pub fn touch_range(&mut self, phys: u32, len: u32) {
+        if self.guarded == 0 || len == 0 {
+            return;
+        }
+        for page in phys >> 12..=(phys + len - 1) >> 12 {
+            self.touch(page << 12);
         }
     }
     /// Adresse physique d'une adresse virtuelle présente.
@@ -183,6 +235,7 @@ impl Mem {
     pub fn read(&mut self, addr: u32, size: u32) -> Result<u32, u32> {
         if (addr & 0xFFF) + size <= 0x1000 {
             if let Some(p) = self.page(addr, false) {
+                self.touch(p);
                 let p = p as usize;
                 let r = &self.ram;
                 return Ok(match size {
@@ -197,7 +250,10 @@ impl Mem {
         for i in 0..size {
             let a = addr.wrapping_add(i);
             let b = match self.page(a, false) {
-                Some(p) => self.ram[p as usize] as u32,
+                Some(p) => {
+                    self.touch(p);
+                    self.ram[p as usize] as u32
+                }
                 None => self.dev_read(a, 1)?,
             };
             v |= b << (8 * i);
@@ -287,6 +343,7 @@ impl Mem {
     }
     #[inline]
     fn put(&mut self, p: u32, size: u32, v: u32) {
+        self.touch(p);
         if let Some(l) = self.log.as_mut() {
             for i in 0..size {
                 l.writes.push((p + i, self.ram[(p + i) as usize]));
@@ -313,6 +370,7 @@ impl Mem {
         if self.pt[(addr >> 12) as usize] & P_PRESENT != 0 || !self.dev.write(addr, size, v) {
             return Err(WriteStop::Fault(addr));
         }
+        self.sync_guards();
         if let Some(l) = self.log.as_mut() {
             l.io.push((addr as u64, size, v, true));
         }
@@ -381,6 +439,7 @@ impl Mem {
             let n = (4096 - (at as usize & 0xFFF)).min(d.len() - i);
             match self.page(at, false) {
                 Some(p) => {
+                    self.touch(p);
                     let c = self.code[(p >> 12) as usize];
                     if c != 0 {
                         self.dirty.push((p >> 12, c));

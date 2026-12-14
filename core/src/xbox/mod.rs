@@ -14,6 +14,7 @@ mod ac97;
 mod crypto;
 pub mod exports;
 pub mod fs;
+pub mod gpu;
 pub mod kernel;
 mod names;
 pub mod nv2a;
@@ -87,6 +88,16 @@ impl Device for Bus {
         }
     }
     fn port_out(&mut self, _port: u16, _size: u32, _v: u32) {}
+    fn guard_hit(&mut self, page: u32) {
+        if let Some(g) = self.nv.borrow_mut().gpu.as_mut() {
+            g.page_hit(page);
+        }
+    }
+    fn guard_changes(&mut self, out: &mut Vec<(u32, u32, bool)>) {
+        if let Some(g) = self.nv.borrow_mut().gpu.as_mut() {
+            g.take_guards(out);
+        }
+    }
 }
 
 pub struct Xbox {
@@ -174,8 +185,21 @@ impl Xbox {
         k.links.insert("\\??\\cdrom0:".into(), "\\Device\\CdRom0".into());
         let mut x = Box::new(Xbox { cpu, eng, k, nv, ac, usb, clock, frame: vec![0xFF00_0000; WIDTH * HEIGHT], frames: 0, audio: Vec::new(), dir: dir.map(Path::to_path_buf), cpu_ns: 0, total_ns: 0, idle_cycles: 0, last_slice: 0 });
         x.eng.hle = HLE_BASE..HLE_END;
+        if !cfg!(test) && std::env::var("XBOX_GPU").as_deref() != Ok("0") {
+            if let Err(e) = x.enable_gpu(&gpu::Opts::from_env()) {
+                gpu::log(&format!("[xbox] dessin logiciel : {e}"));
+            }
+        }
         x.load(&format!("\\Device\\CdRom0\\{name}"))?;
         Ok(x)
+    }
+
+    /// Dessin du NV2A sur le processeur graphique (Err : aucun utilisable, le dessin logiciel reste).
+    pub fn enable_gpu(&mut self, o: &gpu::Opts) -> Result<(), String> {
+        let g = gpu::Gpu::new(self.cpu.mem.ram.as_ptr() as usize, RAM, self.dir.as_deref(), o)?;
+        gpu::log(&format!("[xbox] dessin sur le processeur graphique : {}", g.name));
+        self.nv.borrow_mut().gpu = Some(g);
+        Ok(())
     }
 
     fn sys(&mut self) -> Sys<'_> {
@@ -320,7 +344,8 @@ impl Machine for Xbox {
             self.ac.borrow_mut().run(200, &mut self.audio);
         }
         self.nv.borrow_mut().vblank();
-        self.nv.borrow().scan_out(&mut self.frame, WIDTH, HEIGHT);
+        self.nv.borrow_mut().end_frame(&mut self.frame, WIDTH, HEIGHT);
+        self.cpu.mem.sync_guards();
         self.total_ns += t0.elapsed().as_nanos() as u64;
     }
     fn frame(&self) -> &[u32] {
@@ -340,6 +365,18 @@ impl Machine for Xbox {
         if self.dir.is_some() {
             self.eng.save_cache();
         }
+        if let Some(g) = self.nv.borrow_mut().gpu.as_mut() {
+            g.save();
+        }
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        if let Some(g) = self.nv.borrow_mut().gpu.as_mut() {
+            g.set_scale(k);
+        }
+        self.cpu.mem.sync_guards();
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.nv.borrow_mut().gpu.as_mut().map(|g| g.view())
     }
     fn stats(&self) -> String {
         let nv = self.nv.borrow();
@@ -361,6 +398,9 @@ impl Machine for Xbox {
             nv.pixels,
             nv.frame
         );
+        if let Some(g) = &nv.gpu {
+            s.push_str(&format!("\n{}", g.stats_line()));
+        }
         if !self.k.unknown.is_empty() {
             s.push_str(&format!("\nfonctions du noyau non fournies : {:?}", self.k.unknown.iter().map(|(o, n)| (exports::name(*o), n)).collect::<Vec<_>>()));
         }

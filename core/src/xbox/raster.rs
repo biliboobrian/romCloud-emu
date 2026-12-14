@@ -9,6 +9,7 @@ use super::vp::V4;
 pub const N_VAR: usize = 25;
 
 #[derive(Clone, Copy)]
+#[repr(C)]
 pub struct Vertex {
     pub x: f32,
     pub y: f32,
@@ -59,6 +60,8 @@ pub struct Draw {
     pub ram: usize,
     pub ram_len: usize,
     pub ps: unsafe extern "C" fn(*mut u8) -> u32,
+    /// Réglage des combineurs (programme du processeur graphique).
+    pub cfg: super::ps::Config,
     pub base: PsState,
     pub stages: [u32; 4],
     pub input: u32,

@@ -1,9 +1,10 @@
 //! Processeur graphique NV2A : registres, file de commandes (PFIFO), classe 3D « Kelvin » (PGRAPH).
 //! Les programmes de sommets et les combineurs sont traduits en code machine ; le dessin est fait par le
-//! processeur (`raster`).
+//! processeur graphique (`gpu`) ou, à défaut, par le processeur (`raster`).
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::gpu;
 use super::ps;
 use super::raster::{self, Draw, Sampler, Surface, Tex, Vertex, N_VAR};
 use super::vp::{self, VpState, V4};
@@ -83,6 +84,10 @@ pub struct Nv2a {
     pub draw_ns: u64,
     pub interp: bool,
     running: bool,
+    /// Dessin sur le processeur graphique (None : dessin logiciel).
+    pub gpu: Option<Box<gpu::Gpu>>,
+    /// Tracés encore à compter pixel par pixel (compte rendu demandé par le programme) : dessin logiciel.
+    counting: u32,
 }
 
 // SAFETY : la machine n'est utilisée que par un fil à la fois ; `ram` pointe dans sa propre mémoire.
@@ -135,6 +140,8 @@ impl Nv2a {
             draw_ns: 0,
             interp: std::env::var_os("XBOX_GPU_INTERP").is_some(),
             running: false,
+            gpu: None,
+            counting: 0,
         };
         g.regs[0] = 0x02A0_00A1; // puce NV2A
         g.regs[0x680500 / 4] = 0x0001_1C01; // PLL : 233 MHz
@@ -484,12 +491,17 @@ impl Nv2a {
                 // Compte rendu : date, pixels dessinés, état.
                 let a = self.dma(self.m[0x1A8 / 4]).wrapping_add(v & 0xFF_FFFF);
                 let (t, n) = (self.timer, self.pixels as u32);
+                self.counting = 0;
                 self.wr32(a, t as u32);
                 self.wr32(a + 4, (t >> 32) as u32);
                 self.wr32(a + 8, n);
                 self.wr32(a + 12, 0);
             }
-            0x17C8 => self.pixels = 0,
+            0x17C8 => {
+                // Le compte des pixels n'existe que dans le dessin logiciel : il sert jusqu'au compte rendu.
+                self.pixels = 0;
+                self.counting = 256;
+            }
             _ => {
                 self.m[i] = v;
                 match m {
@@ -868,6 +880,14 @@ impl Nv2a {
                 eprintln!("dessin {} : {} triangles, surface {:x} {}x{}, étages {:?}, premier {:?}", self.draws, t.len(), d.surf.color, d.surf.w, d.surf.h, d.stages, (t[0][0].x, t[0][0].y, t[0][0].z, t[0][0].w, &t[0][0].var[..4]));
             }
             let flat = if d.flat { Some(if self.prim == 6 { 2 } else { 0 }) } else { None };
+            if let Some(g) = self.gpu.as_mut() {
+                if self.counting == 0 && g.draw(&d, &t, flat) {
+                    self.draw_ns += t0.elapsed().as_nanos() as u64;
+                    return;
+                }
+                self.counting = self.counting.saturating_sub(1);
+                g.soft(&d.surf);
+            }
             self.pixels += raster::draw(&d, &t, flat, self.threads);
         }
         self.draw_ns += t0.elapsed().as_nanos() as u64;
@@ -963,6 +983,7 @@ impl Nv2a {
             ram: self.ram,
             ram_len: self.ram_len,
             ps: f,
+            cfg,
             base,
             stages,
             input: m(0x1E78),
@@ -1004,6 +1025,13 @@ impl Nv2a {
         let (c, z) = (self.m[0x1D90 / 4], self.m[0x1D8C / 4]);
         if self.trace {
             eprintln!("effacement {v:x} : {x0},{y0} à {x1},{y1} couleur {c:x} en {:x} pas {:x} format {} ; profondeur {z:x} en {:x} pas {:x} format {}", s.color, s.color_pitch, s.color_fmt, s.zeta, s.zeta_pitch, s.zeta_fmt);
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            if g.clear(&s, v, [x0 as u32, y0 as u32, x1 as u32, y1 as u32], c, z) {
+                self.draw_ns += t0.elapsed().as_nanos() as u64;
+                return;
+            }
+            g.soft(&s);
         }
         if v & 0xF0 != 0 && s.color_fmt != 0 {
             let b = Surface::bpp(s.color_fmt);
@@ -1079,6 +1107,13 @@ impl Nv2a {
         let dst = self.dma(s2(self, 0x188)).wrapping_add(s2(self, 0x30C));
         let (pi, po, sz) = (b(self, 0x300), b(self, 0x304), b(self, 0x308));
         let (w, h) = ((sz & 0xFFFF) * bpp, sz >> 16);
+        if let Some(g) = self.gpu.as_mut() {
+            // Source et destination à jour en mémoire (la destination, changée ici, sera renvoyée au besoin).
+            let span = |base: u32, at: u32, pitch: u32| ((base.wrapping_add((at >> 16) * pitch) & 0x0FFF_FFFF) as usize, (h * pitch + (at & 0xFFFF) * bpp + w) as usize);
+            for (a, n) in [span(src, pi, sp), span(dst, po, dp)] {
+                g.need_mem(a, n);
+            }
+        }
         for y in 0..h {
             let a = src.wrapping_add(((pi >> 16) + y) * sp + (pi & 0xFFFF) * bpp);
             let d = (dst.wrapping_add(((po >> 16) + y) * dp + (po & 0xFFFF) * bpp) & 0x0FFF_FFFF) as usize;
@@ -1107,6 +1142,13 @@ impl Nv2a {
         let face_size = face_bytes(code, w, h, pitch, fmt >> 16 & 15);
         let n = if faces == 6 { face_size * 6 } else { level_bytes(code, w, h, pitch) };
         let key = (a, fmt, rect, pitch, pal_a | pal & 0xC);
+        if let Some(g) = self.gpu.as_mut() {
+            // Texture prise dans une surface dessinée : ses octets reviennent d'abord.
+            g.need_mem(a as usize, n);
+            if code == 0x0B {
+                g.need_mem(pal_a as usize, 1024);
+            }
+        }
         let mut hash = hash_fast(self.slice(a, n));
         if code == 0x0B {
             hash ^= hash_fast(self.slice(pal_a, 1024)).rotate_left(7);
@@ -1139,8 +1181,8 @@ impl Nv2a {
         })
     }
 
-    /// Image affichée, en 0xAABBGGRR, ramenée à `w` × `h`.
-    pub fn scan_out(&self, out: &mut [u32], w: usize, h: usize) {
+    /// Image affichée : adresse, taille, pas de ligne, octets par pixel, format.
+    fn display(&self) -> (u32, usize, usize, usize, usize, u32) {
         let start = self.regs[PCRTC_START / 4] & 0x0FFF_FFFF;
         let fmt = self.regs[DISP_FORMAT / 4];
         let mode = self.regs[DISP_MODE / 4];
@@ -1157,6 +1199,35 @@ impl Nv2a {
         if pitch == 0 {
             pitch = sw * bpp;
         }
+        (start, sw, sh, pitch, bpp, fmt)
+    }
+
+    /// Fin d'image : avec une vue, l'image y reste (processeur graphique) ; sinon elle est rangée dans `out`
+    /// (0xAABBGGRR, `w` × `h`).
+    pub fn end_frame(&mut self, out: &mut [u32], w: usize, h: usize) {
+        self.counting = 0;
+        let (start, sw, sh, pitch, bpp, fmt) = self.display();
+        let ident = self.lut.iter().enumerate().all(|(k, c)| *c == [k as u8; 3]);
+        if let Some(g) = self.gpu.as_mut() {
+            let t0 = std::time::Instant::now();
+            let shown = g.present(start as usize, sw as u32, sh as u32, pitch, bpp, fmt == 0x10, if ident { None } else { Some(&self.lut) });
+            if !shown {
+                g.need_mem(start as usize, sh * pitch);
+            }
+            self.draw_ns += t0.elapsed().as_nanos() as u64;
+            if shown {
+                return;
+            }
+        }
+        self.scan_out(out, w, h);
+        if let Some(v) = self.gpu.as_ref().and_then(|g| g.has_view()) {
+            v.upload(out, w as u32, h as u32);
+        }
+    }
+
+    /// Image affichée, en 0xAABBGGRR, ramenée à `w` × `h`.
+    pub fn scan_out(&self, out: &mut [u32], w: usize, h: usize) {
+        let (start, sw, sh, pitch, bpp, fmt) = self.display();
         let ident = self.lut.iter().enumerate().all(|(k, c)| *c == [k as u8; 3]);
         for y in 0..h {
             let sy = y * sh / h;

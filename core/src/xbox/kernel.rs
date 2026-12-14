@@ -400,6 +400,7 @@ impl Sys<'_> {
             let v = virt + i * 4096;
             if self.cpu.mem.phys(v).is_none() {
                 let Some(p) = self.k.take_page() else { return false };
+                self.cpu.mem.touch_range(p, 4096);
                 self.cpu.mem.ram[p as usize..p as usize + 4096].fill(0);
                 self.cpu.mem.map(v, p, 1, true);
             }
