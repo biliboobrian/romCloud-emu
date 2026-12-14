@@ -71,6 +71,10 @@ pub struct MdBus {
     /// Même chose pour la mémoire du Z80 (son code y est chargé par le 68000).
     pub zcode_map: Vec<u8>,
     pub zcode_dirty: bool,
+    /// Octets de code du Z80 réécrits pendant qu'il tournait (valeurs et adresses que le pilote de son
+    /// change dans ses propres instructions) : traduits ensuite comme des opérandes relus à l'exécution,
+    /// pour ne pas tout retraduire à chaque écriture. Effacé quand le Z80 est remis à zéro (autre pilote).
+    pub zsmc: Vec<u8>,
 }
 
 impl MdBus {
@@ -158,6 +162,7 @@ impl MdBus {
     fn set_z80_reset(&mut self, on: bool) {
         if on && !self.z80_reset {
             self.ym.reset();
+            self.zsmc.fill(0);
         }
         self.z80_reset = on;
     }
@@ -167,6 +172,10 @@ impl MdBus {
         self.zram[i] = v;
         if self.zcode_map[i] != 0 {
             self.zcode_dirty = true;
+            // Pendant la remise à zéro, c'est le 68000 qui charge un programme : rien à retenir.
+            if !self.z80_reset {
+                self.zsmc[i] = 1;
+            }
         }
     }
 
@@ -457,6 +466,7 @@ impl MegaDrive {
             code_map: vec![0; 0x10000],
             code_dirty: false,
             zcode_map: vec![0; 0x2000],
+            zsmc: vec![0; 0x2000],
             zcode_dirty: false,
         };
         // Empreinte : le jeu et les sources du traducteur (un cache d'un autre traducteur est ignoré).
@@ -761,11 +771,13 @@ impl MegaDrive {
                 let built = {
                     let bus = &self.bus;
                     let code = |a: u16| bus.z80_code(a);
-                    z80_recomp::build(&*self.jit.isa, &code, pc, z80_recomp::MAX_INSTRUCTIONS)
+                    let dynamic = |a: u16| a < 0x4000 && bus.zsmc[(a & 0x1FFF) as usize] != 0;
+                    z80_recomp::build_dynamic(&*self.jit.isa, &code, pc, z80_recomp::MAX_INSTRUCTIONS, &dynamic)
                 };
                 let mut a = pc as u32;
                 while a < built.end.max(pc as u32 + 1) {
-                    if a < 0x4000 {
+                    // Un opérande relu à l'exécution peut changer sans que le bloc soit à refaire.
+                    if a < 0x4000 && !built.dynamic.contains(&(a as u16)) {
                         self.bus.zcode_map[(a & 0x1FFF) as usize] = 1;
                     }
                     a += 1;

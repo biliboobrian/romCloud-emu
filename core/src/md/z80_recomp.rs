@@ -63,6 +63,11 @@ pub fn build_opt(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limi
     build_with(isa, code, start, limit, opts, None, None)
 }
 
+/// Comme `build`, avec les opérandes réécrits par le programme relus à l'exécution (voir `build_stretched`).
+pub fn build_dynamic(isa: &dyn TargetIsa, code: &dyn Fn(u16) -> u8, start: u16, limit: usize, dynamic: &dyn Fn(u16) -> bool) -> Built {
+    build_with(isa, code, start, limit, Opts::default(), None, Some(dynamic))
+}
+
 /// Durées d'une machine qui étire les cycles du processeur (Amstrad : multiples d'une microseconde).
 #[derive(Clone, Copy)]
 pub struct Stretch {
