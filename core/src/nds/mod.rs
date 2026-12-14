@@ -26,6 +26,7 @@ mod cart;
 mod geom;
 mod gpu2d;
 mod mem;
+pub mod gpu3d;
 mod raster;
 mod spi;
 mod spu;

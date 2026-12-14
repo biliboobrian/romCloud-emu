@@ -9,8 +9,8 @@ use super::geom::{Geometry, Point, Poly, RenderRegs};
 use super::gpu2d::{H, W};
 use super::mem::Mem;
 
-const TEX: usize = 32 << 14;
-const PAL: usize = 8 << 14;
+pub(super) const TEX: usize = 32 << 14;
+pub(super) const PAL: usize = 8 << 14;
 /// Lignes prises à la fois par un fil.
 const CHUNK: usize = 8;
 
@@ -44,10 +44,12 @@ pub struct Raster {
     done_tx: Sender<()>,
     done: Receiver<()>,
     running: Option<(Arc<Job>, usize)>,
-    vram: Arc<Vec<u8>>,
-    polys: Arc<Vec<Poly>>,
+    pub(super) vram: Arc<Vec<u8>>,
+    pub(super) polys: Arc<Vec<Poly>>,
     lines: Option<Vec<Line>>,
-    regs: Option<RenderRegs>,
+    pub(super) regs: Option<RenderRegs>,
+    /// Pages de la copie de VRAM changées par le dernier `snapshot` (un bit par page de 16 Ko).
+    pub(super) dirty: u64,
     pub rendered: u64,
     threads: usize,
 }
@@ -59,12 +61,19 @@ impl Raster {
             let n = std::thread::available_parallelism().map_or(2, |n| n.get());
             (n / 2).clamp(1, 4)
         });
-        Raster { frame: vec![0; W * H], workers: Vec::new(), done_tx, done, running: None, vram: Arc::new(vec![0; TEX + PAL]), polys: Arc::new(Vec::new()), lines: None, regs: None, rendered: 0, threads }
+        Raster { frame: vec![0; W * H], workers: Vec::new(), done_tx, done, running: None, vram: Arc::new(vec![0; TEX + PAL]), polys: Arc::new(Vec::new()), lines: None, regs: None, dirty: 0, rendered: 0, threads }
     }
 
     /// Lance le rendu de la liste courante (rien à faire si rien n'a changé).
     pub fn start(&mut self, g: &Geometry, m: &Mem) {
         self.wait();
+        if self.snapshot(g, m) {
+            self.launch();
+        }
+    }
+
+    /// Copie de la scène (liste, réglages, VRAM de textures) ; faux si rien n'a changé depuis la dernière.
+    pub(super) fn snapshot(&mut self, g: &Geometry, m: &Mem) -> bool {
         let mut regs = g.regs.clone();
         regs.disp3dcnt = g.disp3dcnt;
         let mut changed = self.regs.as_ref() != Some(&regs);
@@ -76,20 +85,27 @@ impl Raster {
             changed = true;
         }
         let vram = Arc::make_mut(&mut self.vram);
+        self.dirty = 0;
         for (z, base) in [(&m.tex, 0), (&m.texpal, TEX)] {
             for (p, &at) in z.at.iter().enumerate() {
                 let src = &m.bytes()[at as usize..at as usize + 0x4000];
                 let dst = &mut vram[base + (p << 14)..base + ((p + 1) << 14)];
                 if src != dst {
                     dst.copy_from_slice(src);
+                    self.dirty |= 1 << ((base >> 14) + p);
                     changed = true;
                 }
             }
         }
-        if !changed {
-            return;
+        if changed {
+            self.rendered += 1;
         }
-        self.rendered += 1;
+        changed
+    }
+
+    /// Rendu de la scène copiée, par les fils du dessin logiciel.
+    pub(super) fn launch(&mut self) {
+        let Some(regs) = self.regs.clone() else { return };
         let job = Arc::new(Job {
             polys: self.polys.clone(),
             regs,
@@ -139,6 +155,21 @@ impl Raster {
             self.frame[y * W..(y + 1) * W].copy_from_slice(&l.color);
         }
         self.lines = Some(std::mem::take(lines));
+    }
+}
+
+#[cfg(test)]
+impl Raster {
+    /// Essais : rendu d'une scène donnée ; rend l'image, la profondeur et les attributs.
+    pub(super) fn render_scene(&mut self, polys: &[Poly], regs: &RenderRegs, vram: &[u8]) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        self.wait();
+        self.polys = Arc::new(polys.to_vec());
+        self.regs = Some(regs.clone());
+        self.vram = Arc::new(vram.to_vec());
+        self.launch();
+        self.wait();
+        let l = self.lines.as_ref().unwrap();
+        (self.frame.clone(), l.iter().flat_map(|l| l.depth).collect(), l.iter().flat_map(|l| l.attr).collect())
     }
 }
 
@@ -208,11 +239,11 @@ fn render_line(j: &Job, y: usize, l: &mut Line) {
 
 /// Bout d'une ligne de polygone : x, 1/w, et attributs divisés par w.
 #[derive(Clone, Copy)]
-struct End {
-    x: i32,
-    iw: f32,
-    z: f64,
-    a: [f32; 5],
+pub(super) struct End {
+    pub x: i32,
+    pub iw: f32,
+    pub z: f64,
+    pub a: [f32; 5],
 }
 
 fn edge_at(a: &Point, b: &Point, y: i32, wbuf: bool) -> End {
@@ -221,7 +252,7 @@ fn edge_at(a: &Point, b: &Point, y: i32, wbuf: bool) -> End {
     let t = if dy > 0 { (y - a.y) as f32 / dy as f32 } else { 0.0 };
     mix(a, b, t, x, wbuf)
 }
-fn mix(a: &Point, b: &Point, t: f32, x: i32, wbuf: bool) -> End {
+pub(super) fn mix(a: &Point, b: &Point, t: f32, x: i32, wbuf: bool) -> End {
     let (ia, ib) = (1.0 / a.w.max(1) as f32, 1.0 / b.w.max(1) as f32);
     let l = |p: f32, q: f32| p * ia + (q * ib - p * ia) * t;
     let z = if wbuf {
