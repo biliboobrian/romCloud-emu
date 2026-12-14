@@ -228,20 +228,6 @@ impl Vdp {
         ((self.vram[a & 0xFFFF] as u16) << 8) | self.vram[(a + 1) & 0xFFFF] as u16
     }
 
-    /// Pixel d'une tuile : index de couleur (0 transparent).
-    #[inline]
-    fn tile_pixel(&self, entry: u16, px: usize, py: usize) -> u8 {
-        let tile = (entry & 0x7FF) as usize;
-        let px = if entry & 0x0800 != 0 { 7 - px } else { px };
-        let py = if entry & 0x1000 != 0 { 7 - py } else { py };
-        let b = self.vram[(tile * 32 + py * 4 + px / 2) & 0xFFFF];
-        if px & 1 == 0 {
-            b >> 4
-        } else {
-            b & 0x0F
-        }
-    }
-
     /// Ligne visible `y` : rend aussi l'interruption H ; vrai si elle doit être levée.
     pub fn render_line(&mut self, y: usize) {
         let w = if self.h40() { 320 } else { 256 };
@@ -256,26 +242,41 @@ impl Vdp {
             self.frame[row..row + w].fill(0xFF00_0000);
             return;
         }
-        // Couleur et priorité de chaque plan : (index CRAM, priorité), index 0 transparent.
-        let mut plane_b = [(0u8, false); MAX_W];
-        let mut plane_a = [(0u8, false); MAX_W];
-        let mut sprites = [(0u8, false); MAX_W];
+        // Chaque plan : index CRAM (bits 0-5) et priorité (bit 6), 0 pour un point transparent.
+        let mut plane_b = [0u8; MAX_W];
+        let mut plane_a = [0u8; MAX_W];
+        let mut sprites = [0u8; MAX_W];
         self.render_plane(y, w, false, &mut plane_b);
         self.render_plane(y, w, true, &mut plane_a);
         self.render_sprites(y, w, &mut sprites);
+        let mut pal = [0u32; 64];
+        for (p, c) in pal.iter_mut().zip(self.cram.iter()) {
+            *p = color(*c);
+        }
+        let back = self.regs[7] & 0x3F;
+        let out = &mut self.frame[row..row + w];
         for x in 0..w {
-            let (s, sp) = sprites[x];
-            let (a, ap) = plane_a[x];
-            let (b, bp) = plane_b[x];
+            let (s, a, b) = (sprites[x], plane_a[x], plane_b[x]);
             // Ordre, de l'avant vers l'arrière : sprite haut, A haut, B haut, sprite bas, A bas, B bas, fond.
-            let c = [(s, sp, true), (a, ap, true), (b, bp, true), (s, sp, false), (a, ap, false), (b, bp, false)]
-                .iter()
-                .find(|(c, p, hi)| c & 0x0F != 0 && p == hi)
-                .map(|(c, _, _)| *c);
-            self.frame[row + x] = match c {
-                Some(c) => color(self.cram[(c & 0x3F) as usize]),
-                None => bg,
+            let low = if s != 0 {
+                s
+            } else if a != 0 {
+                a
+            } else if b != 0 {
+                b
+            } else {
+                back
             };
+            let c = if s & 0x40 != 0 {
+                s
+            } else if a & 0x40 != 0 {
+                a
+            } else if b & 0x40 != 0 {
+                b
+            } else {
+                low
+            };
+            out[x] = pal[(c & 0x3F) as usize];
         }
     }
 
@@ -304,7 +305,17 @@ impl Vdp {
         }
     }
 
-    fn render_plane(&self, y: usize, w: usize, a: bool, out: &mut [(u8, bool); MAX_W]) {
+    /// Rangée de huit points d'une tuile (quartets, le point de gauche en haut) et ses attributs
+    /// (palette et priorité, à poser sur chaque point opaque).
+    #[inline]
+    fn tile_row(&self, entry: u16, py: usize) -> (u32, bool, u8) {
+        let py = if entry & 0x1000 != 0 { 7 - py } else { py };
+        let a = (entry & 0x7FF) as usize * 32 + py * 4;
+        let row = u32::from_be_bytes([self.vram[a], self.vram[a + 1], self.vram[a + 2], self.vram[a + 3]]);
+        (row, entry & 0x0800 != 0, ((entry >> 13) & 3) as u8 * 16 | (entry >> 15) as u8 * 0x40)
+    }
+
+    fn render_plane(&self, y: usize, w: usize, a: bool, out: &mut [u8; MAX_W]) {
         let (pw, ph) = self.plane_size();
         let base = if a { ((self.regs[2] as usize >> 3) & 7) << 13 } else { (self.regs[4] as usize & 7) << 13 };
         let hs_base = (self.regs[13] as usize & 0x3F) << 10;
@@ -317,32 +328,35 @@ impl Vdp {
         let hscroll = self.word(hs_base + hs_line * 4 + if a { 0 } else { 2 }) & 0x3FF;
         let win_base = if self.h40() { (self.regs[3] as usize & 0x3E) << 10 } else { (self.regs[3] as usize & 0x3F) << 10 };
         let win_w = if self.h40() { 64 } else { 32 };
-        for x in 0..w {
-            if a && self.in_window(x, y) {
-                let entry = self.word(win_base + ((y / 8) * win_w + x / 8) * 2);
-                out[x] = (self.color_index(entry, x % 8, y % 8), entry & 0x8000 != 0);
-                continue;
+        // Par tronçons : la fenêtre et le défilement vertical ne changent que tous les seize points,
+        // la tuile tous les huit points de son plan.
+        let mut x = 0;
+        while x < w {
+            let (entry, px, py) = if a && self.in_window(x, y) {
+                (self.word(win_base + ((y / 8) * win_w + x / 8) * 2), x % 8, y % 8)
+            } else {
+                let vs_index = if self.regs[11] & 4 != 0 { ((x / 16) * 2).min(38) } else { 0 } + if a { 0 } else { 1 };
+                let vscroll = self.vsram[vs_index] as usize;
+                let px = (x.wrapping_sub(hscroll as usize)) & (pw * 8 - 1);
+                let py = (y + vscroll) & (ph * 8 - 1);
+                (self.word(base + ((py / 8) * pw + px / 8) * 2), px % 8, py % 8)
+            };
+            let n = (8 - px).min(16 - x % 16).min(w - x);
+            let (row, hflip, attr) = self.tile_row(entry, py);
+            if row == 0 {
+                out[x..x + n].fill(0);
+            } else {
+                for (i, o) in out[x..x + n].iter_mut().enumerate() {
+                    let p = px + i;
+                    let c = (row >> if hflip { p * 4 } else { 28 - p * 4 }) as u8 & 15;
+                    *o = if c == 0 { 0 } else { attr | c };
+                }
             }
-            let vs_index = if self.regs[11] & 4 != 0 { ((x / 16) * 2).min(38) } else { 0 } + if a { 0 } else { 1 };
-            let vscroll = self.vsram[vs_index] as usize;
-            let px = (x.wrapping_sub(hscroll as usize)) & (pw * 8 - 1);
-            let py = (y + vscroll) & (ph * 8 - 1);
-            let entry = self.word(base + ((py / 8) * pw + px / 8) * 2);
-            out[x] = (self.color_index(entry, px % 8, py % 8), entry & 0x8000 != 0);
+            x += n;
         }
     }
 
-    #[inline]
-    fn color_index(&self, entry: u16, px: usize, py: usize) -> u8 {
-        let c = self.tile_pixel(entry, px, py);
-        if c == 0 {
-            0
-        } else {
-            (((entry >> 13) & 3) as u8) << 4 | c
-        }
-    }
-
-    fn render_sprites(&mut self, y: usize, w: usize, out: &mut [(u8, bool); MAX_W]) {
+    fn render_sprites(&mut self, y: usize, w: usize, out: &mut [u8; MAX_W]) {
         let base = if self.h40() { (self.regs[5] as usize & 0x7E) << 9 } else { (self.regs[5] as usize & 0x7F) << 9 };
         let (max_sprites, max_line) = if self.h40() { (80, 20) } else { (64, 16) };
         let mut link = 0usize;
@@ -390,11 +404,11 @@ impl Vdp {
                             continue;
                         }
                         let x = x as usize;
-                        if out[x].0 != 0 {
+                        if out[x] != 0 {
                             self.sprite_collision = true;
                             continue;
                         }
-                        out[x] = ((((attr >> 13) & 3) as u8) << 4 | p, attr & 0x8000 != 0);
+                        out[x] = (((attr >> 13) & 3) as u8) << 4 | p | (attr >> 15) as u8 * 0x40;
                     }
                 }
             }
