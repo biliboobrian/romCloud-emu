@@ -337,16 +337,9 @@ impl GpuRaster {
         self.k = k;
         self.vram = Self::vram_buffer(&self.device, k);
         self.bg = None;
-        let (k, wide) = (k as usize, 1024 * k as usize);
-        let mut fine = vec![0u32; wide * 512 * k];
-        for (y, row) in fine.chunks_exact_mut(wide).enumerate() {
-            let src = &r.vram[(y / k) << 10..][..1024];
-            for (x, v) in row.iter_mut().enumerate() {
-                *v = src[x / k] as u32;
-            }
-        }
-        self.queue.write_buffer(&self.vram, 0, bytemuck::cast_slice(&fine));
-        self.queue.submit([]);
+        let v = std::mem::take(&mut r.vram);
+        self.load(&v);
+        r.vram = v;
     }
 
     /// VRAM entière remplacée (résolution 1 → pixels fins identiques).
