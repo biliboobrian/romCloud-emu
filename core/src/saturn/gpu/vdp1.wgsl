@@ -156,8 +156,13 @@ fn texel(h: u32, f: u32, i: u32, n: u32, jt: u32) -> u32 {
     if (f & F_FLIPY) != 0u {
         v = hh - 1u - v;
     }
+    // Échelle 1 : le pas à 16 bits de fraction du tracé logiciel ; au-delà, la division exacte (le pas
+    // tronqué décalerait les points du motif aux échelles qui ne sont pas des puissances de deux).
     let ustep = (w << 16u) / (line_n + 1u);
     var x = (ustep * jt) >> 16u;
+    if u.k > 1u {
+        x = jt * w / (line_n + 1u);
+    }
     if (f & F_FLIPX) != 0u {
         x = w - 1u - x;
     }

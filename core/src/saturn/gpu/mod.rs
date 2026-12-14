@@ -95,6 +95,8 @@ enum Job {
     Pack { fb: usize, uoff: u32 },
     Vdp2 { uoff: u32, nx: u32, ny: u32 },
     Copy { src: wgpu::Buffer, dst: wgpu::Buffer, bytes: u64 },
+    /// Morceau de mémoire vidéo (0 VDP1, 1 VDP2, 2 couleurs) pris dans les mots du travail.
+    Page { which: usize, src: u64, dst: u64, bytes: u64 },
 }
 
 #[derive(Default, Clone, Copy)]
@@ -109,6 +111,12 @@ pub struct Stats {
     pub flushes: u64,
     pub pages1: u64,
     pub pages2: u64,
+    /// Durées (s) : lecture des listes du VDP1, préparation des lignes du VDP2, envois, fin d'image.
+    pub t_draw: f64,
+    pub t_vdp2: f64,
+    pub t_submit: f64,
+    pub t_present: f64,
+    pub words: u64,
 }
 
 pub struct Gpu {
@@ -143,8 +151,6 @@ pub struct Gpu {
     ubytes: Vec<u8>,
     words: Vec<u32>,
     jobs: Vec<Job>,
-    uses_v1: bool,
-    uses_v2: bool,
     /// Entre `begin_draw` et `end_draw` : des lignes sont notées dans `words`.
     in_draw: bool,
     // VDP1.
@@ -158,12 +164,36 @@ pub struct Gpu {
     dirty_rows: [Option<(usize, usize)>; 2],
     cmds: Vec<u32>,
     boxes: Vec<[i32; 4]>,
+    /// Sommets des quadrilatères (None : toute la zone), pour un rangement par tuiles plus serré.
+    polys: Vec<Option<[Pt; 4]>>,
+    /// Numéro du dessin, dessin du dernier changement de chaque page, pages changées au dessin courant.
+    draw_no: u64,
+    stamp: [u64; 128],
+    changed: [bool; 128],
+    tex: std::collections::HashMap<(u32, u32, u32, u32), std::sync::Arc<Tex>>,
     // VDP2.
     first2: bool,
     /// Taille de l'image de sortie (points de la console) et rang de son tampon.
     pub size: (usize, usize),
     view: Option<Arc<GpuView>>,
     pub stats: Stats,
+}
+
+/// Motif examiné une fois (tant que ses pages ne changent pas) : suites de points visibles de chaque rang
+/// (début, fin exclue) et, si des rangs sont coupés par un deuxième code de fin, position de ce code.
+pub struct Tex {
+    built: u64,
+    pages: (usize, usize),
+    rows: Vec<(u32, u32)>,
+    runs: Vec<(u16, u16)>,
+    pub ends: Vec<u32>,
+}
+
+impl Tex {
+    pub fn row(&self, v: usize) -> &[(u16, u16)] {
+        let (a, n) = self.rows[v];
+        &self.runs[a as usize..(a + n) as usize]
+    }
 }
 
 fn grid(layout: u32) -> (u32, u32) {
@@ -280,8 +310,6 @@ impl Gpu {
             ubytes: Vec::new(),
             words: Vec::new(),
             jobs: Vec::new(),
-            uses_v1: false,
-            uses_v2: false,
             in_draw: false,
             shadow1: vec![0; 0x8_0000],
             first1: true,
@@ -291,6 +319,11 @@ impl Gpu {
             dirty_rows: [None; 2],
             cmds: Vec::new(),
             boxes: Vec::new(),
+            polys: Vec::new(),
+            draw_no: 0,
+            stamp: [0; 128],
+            changed: [false; 128],
+            tex: Default::default(),
             first2: true,
             size: (320, 224),
             view: None,
@@ -335,6 +368,8 @@ impl Gpu {
         if self.jobs.is_empty() {
             return;
         }
+        let t0 = std::time::Instant::now();
+        self.stats.words += self.words.len() as u64;
         if self.words.len() > self.data_cap {
             self.data_cap = self.words.len().next_power_of_two();
             self.data = self.buffer("travaux", self.data_cap as u64 * 4);
@@ -366,30 +401,26 @@ impl Gpu {
                     p.dispatch_workgroups(*nx, *ny, 1);
                 }
                 Job::Copy { src, dst, bytes } => enc.copy_buffer_to_buffer(src, 0, dst, 0, *bytes),
+                Job::Page { which, src, dst, bytes } => enc.copy_buffer_to_buffer(&self.data, *src, [&self.vram1, &self.vram2, &self.pal][*which], *dst, *bytes),
             }
         }
         self.queue.submit([enc.finish()]);
         self.stats.submits += 1;
+        self.stats.t_submit += t0.elapsed().as_secs_f64();
         self.jobs.clear();
         self.ubytes.clear();
         // Les lignes du dessin en cours restent à leur place.
         if !self.in_draw {
             self.words.clear();
         }
-        self.uses_v1 = false;
-        self.uses_v2 = false;
     }
 
-    /// Pages changées d'une mémoire vidéo, envoyées après les travaux qui lisaient l'ancien contenu.
+    /// Pages changées d'une mémoire vidéo : copiées à leur place dans l'ordre des travaux.
     fn pages(&mut self, which: usize, list: &[(usize, usize)], mem: &[u8]) {
-        if list.is_empty() {
-            return;
-        }
-        if if which == 0 { self.uses_v1 } else { self.uses_v2 } {
-            self.submit();
-        }
         for &(a, b) in list {
-            self.queue.write_buffer(if which == 0 { &self.vram1 } else { &self.vram2 }, a as u64 * 4096, &mem[a * 4096..b * 4096]);
+            let src = self.words.len() as u64 * 4;
+            self.words.extend(mem[a * 4096..b * 4096].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            self.jobs.push(Job::Page { which, src, dst: a as u64 * 4096, bytes: (b - a) as u64 * 4096 });
             if which == 0 {
                 self.stats.pages1 += (b - a) as u64;
             } else {
@@ -400,11 +431,97 @@ impl Gpu {
 
     // --- VDP1 ---
 
-    pub fn begin_draw(&mut self) {
+    pub fn begin_draw(&mut self, vram: &[u8]) {
         self.room();
         self.in_draw = true;
+        // Pages de la mémoire du VDP1 changées depuis le dessin précédent (envoyées à la fin du dessin).
+        self.draw_no += 1;
+        for p in 0..128 {
+            let r = p * 4096..(p + 1) * 4096;
+            if self.first1 || self.shadow1[r.clone()] != vram[r.clone()] {
+                self.shadow1[r.clone()].copy_from_slice(&vram[r]);
+                self.stamp[p] = self.draw_no;
+                // Gardée jusqu'au prochain dessin qui trace quelque chose.
+                self.changed[p] = true;
+            }
+        }
+        self.first1 = false;
         self.cmds.clear();
         self.boxes.clear();
+        self.polys.clear();
+    }
+
+    /// Motif d'une commande : `mode` de 0 à 7, points nuls visibles (`spd`), codes de fin ignorés (`ecd`).
+    pub fn texture(&mut self, vram: &[u8], src: usize, w: usize, h: usize, mode: u32, spd: bool, ecd: bool) -> std::sync::Arc<Tex> {
+        let key = (src as u32, (w | h << 16) as u32, mode, spd as u32 | (ecd as u32) << 1);
+        if let Some(t) = self.tex.get(&key) {
+            if self.stamp[t.pages.0..=t.pages.1].iter().all(|s| *s <= t.built) {
+                return t.clone();
+            }
+        }
+        let bytes = w * h * if mode < 2 { 1 } else if mode < 5 { 2 } else { 4 } / 2;
+        let pages = if src + bytes + 2 > 0x8_0000 { (0, 127) } else { (src >> 12, (src + bytes + 1) >> 12) };
+        let mut t = Tex { built: self.draw_no, pages, rows: Vec::with_capacity(h), runs: Vec::new(), ends: Vec::new() };
+        let mut any_cut = false;
+        for v in 0..h {
+            let off = w * v;
+            let first = t.runs.len();
+            let (mut seen, mut cut, mut start) = (0, w, None);
+            for x in 0..w {
+                let (zero, end) = match mode {
+                    0 | 1 => {
+                        let b = vram[src + off / 2 + x / 2 & 0x7FFFF];
+                        let t = if x & 1 == 0 { b >> 4 } else { b & 15 };
+                        (t == 0, t == 15)
+                    }
+                    2..=4 => {
+                        let b = vram[src + off + x & 0x7FFFF];
+                        (b == 0, b == 0xFF)
+                    }
+                    _ => {
+                        let a = src + off * 2 + x * 2 & 0x7FFFE;
+                        let b = (vram[a] as u32) << 8 | vram[a + 1] as u32;
+                        (b == 0, b == 0x7FFF)
+                    }
+                };
+                let mut on = !(zero && !spd);
+                if end && !ecd {
+                    on = false;
+                    seen += 1;
+                    if seen == 2 {
+                        cut = x;
+                    }
+                }
+                match (on, start) {
+                    (true, None) => start = Some(x),
+                    (false, Some(a)) => {
+                        t.runs.push((a as u16, x as u16));
+                        start = None;
+                    }
+                    _ => {}
+                }
+                if cut < w {
+                    break;
+                }
+            }
+            if let Some(a) = start {
+                t.runs.push((a as u16, w as u16));
+            }
+            t.rows.push((first as u32, (t.runs.len() - first) as u32));
+            if cut < w && !any_cut {
+                any_cut = true;
+                t.ends.resize(v, w as u32);
+            }
+            if any_cut {
+                t.ends.push(cut as u32);
+            }
+        }
+        if self.tex.len() > 4096 {
+            self.tex.clear();
+        }
+        let t = std::sync::Arc::new(t);
+        self.tex.insert(key, t.clone());
+        t
     }
 
     /// Quadrilatère A, B, C, D (sommets de la console) : lignes notées à l'échelle k.
@@ -499,6 +616,7 @@ impl Gpu {
         let user = [pack((d.user.0, d.user.1)), pack((d.user.2, d.user.3))];
         self.cmds.extend_from_slice(&[flags, d.colr | d.w << 16, d.src | d.h << 20, n as u32, lines, endbase, d.sys.0 as u32 | (d.sys.1 as u32) << 16, user[0], user[1], pack(a), pack(b), pack(c), pack(e), pack((x0, y0)), pack((x1, y1)), 0]);
         self.boxes.push([x0, fy0, x1, fy1]);
+        self.polys.push(if d.die { None } else { Some([a, b, c, e]) });
         self.stats.quads += 1;
     }
 
@@ -519,15 +637,45 @@ impl Gpu {
         }
         let (ntx, nty) = ((r[2] - r[0] + 1) as usize, (r[3] - r[1] + 1) as usize);
         let mut count = vec![0u32; ntx * nty];
-        let each = |b: &[i32; 4], f: &mut dyn FnMut(usize)| {
+        // Tuiles d'un quadrilatère : pour chaque rang de tuiles, l'étendue de son enveloppe (ses six
+        // segments) dans ce rang, à deux points près (arrondi des extrémités, point doublé).
+        let polys = &self.polys;
+        let each = |i: usize, b: &[i32; 4], f: &mut dyn FnMut(usize)| {
             for ty in b[1]..=b[3] {
-                for tx in b[0]..=b[2] {
+                let (mut tx0, mut tx1) = (b[0], b[2]);
+                if let Some(q) = polys.get(i).and_then(|p| p.as_ref()) {
+                    let (ya, yb) = ((ty * TILE - 2) as f64, (ty * TILE + TILE + 1) as f64);
+                    let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+                    for (m, n) in [(0, 1), (1, 2), (2, 3), (3, 0), (0, 2), (1, 3)] {
+                        let (p, q) = (q[m], q[n]);
+                        let (p, q) = if p.1 <= q.1 { (p, q) } else { (q, p) };
+                        let (y0, y1) = ((p.1 as f64).max(ya), (q.1 as f64).min(yb));
+                        if y0 > y1 {
+                            continue;
+                        }
+                        for y in [y0, y1] {
+                            let x = if q.1 == p.1 { p.0 as f64 } else { p.0 as f64 + (q.0 - p.0) as f64 * (y - p.1 as f64) / (q.1 - p.1) as f64 };
+                            lo = lo.min(x);
+                            hi = hi.max(x);
+                        }
+                        if q.1 == p.1 {
+                            lo = lo.min(q.0 as f64);
+                            hi = hi.max(q.0 as f64);
+                        }
+                    }
+                    if lo > hi {
+                        continue;
+                    }
+                    tx0 = tx0.max((lo.floor() as i32 - 2).div_euclid(TILE));
+                    tx1 = tx1.min((hi.ceil() as i32 + 2).div_euclid(TILE));
+                }
+                for tx in tx0..=tx1 {
                     f((ty - r[1]) as usize * ntx + (tx - r[0]) as usize);
                 }
             }
         };
-        for b in &self.boxes {
-            each(b, &mut |t| count[t] += 1);
+        for (i, b) in self.boxes.iter().enumerate() {
+            each(i, b, &mut |t| count[t] += 1);
         }
         let tile_base = self.words.len();
         let mut at = (tile_base + 2 * ntx * nty) as u32;
@@ -540,7 +688,7 @@ impl Gpu {
         let mut next: Vec<u32> = (0..ntx * nty).map(|t| self.words[tile_base + 2 * t]).collect();
         let words = &mut self.words;
         for (i, b) in self.boxes.iter().enumerate() {
-            each(b, &mut |t| {
+            each(i, b, &mut |t| {
                 words[next[t] as usize] = i as u32;
                 next[t] += 1;
             });
@@ -551,6 +699,7 @@ impl Gpu {
         self.jobs.push(Job::Draw { fb, uoff, nx: ntx as u32, ny: nty as u32 });
         self.cmds.clear();
         self.boxes.clear();
+        self.polys.clear();
     }
 
     /// Fin d'une liste de commandes dessinée dans l'image `fb`.
@@ -562,27 +711,22 @@ impl Gpu {
             }
             return;
         }
-        let (cmds, boxes) = (std::mem::take(&mut self.cmds), std::mem::take(&mut self.boxes));
+        let (cmds, boxes, polys) = (std::mem::take(&mut self.cmds), std::mem::take(&mut self.boxes), std::mem::take(&mut self.polys));
         self.set_layout(fb, layout, mem);
         self.sync_fb(fb, mem);
-        // Pages de la mémoire du VDP1 changées depuis le dessin précédent.
-        let mut list = Vec::new();
+        let mut list: Vec<(usize, usize)> = Vec::new();
         for p in 0..128 {
-            let r = p * 4096..(p + 1) * 4096;
-            if self.first1 || self.shadow1[r.clone()] != vram[r.clone()] {
-                self.shadow1[r.clone()].copy_from_slice(&vram[r]);
+            if std::mem::take(&mut self.changed[p]) {
                 match list.last_mut() {
                     Some((_, b)) if *b == p => *b = p + 1,
                     _ => list.push((p, p + 1)),
                 }
             }
         }
-        self.first1 = false;
         self.pages(0, &list, vram);
-        self.room();
         self.cmds = cmds;
         self.boxes = boxes;
-        self.uses_v1 = true;
+        self.polys = polys;
         self.job(fb);
         self.in_draw = false;
         self.cpu_valid[fb] = false;
@@ -603,6 +747,7 @@ impl Gpu {
         let b = if layout == 2 || rw != 512 { [0, 0, gw as i32 * k - 1, gh as i32 * k - 1] } else { [(x1 * e) as i32 * k, y1 as i32 * k, (x3 * e) as i32 * k - 1, (y3.min(255) as i32 + 1) * k - 1] };
         self.cmds.clear();
         self.boxes.clear();
+        self.polys.clear();
         self.cmds.extend_from_slice(&[1, v as u32, x1 as u32 | (x3 as u32) << 16, y1 as u32 | (y3 as u32) << 16, rw as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         self.boxes.push(b);
         self.job(fb);
@@ -623,7 +768,7 @@ impl Gpu {
     fn sync_fb(&mut self, fb: usize, mem: &[Vec<u16>; 2]) {
         let Some((a, b)) = self.dirty_rows[fb].take() else { return };
         self.room();
-        let saved = (std::mem::take(&mut self.cmds), std::mem::take(&mut self.boxes));
+        let saved = (std::mem::take(&mut self.cmds), std::mem::take(&mut self.boxes), std::mem::take(&mut self.polys));
         let base = self.words.len() as u32;
         for w in a * 512..(b + 1) * 512 {
             self.words.push(mem[fb][w] as u32 | (self.dirty[fb][w] as u32) << 16);
@@ -636,7 +781,7 @@ impl Gpu {
         self.cmds.extend_from_slice(&[2, base, a as u32, (b - a + 1) as u32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
         self.boxes.push([0, a as i32 * rows * k, gw as i32 * k - 1, (b as i32 + 1) * rows * k - 1]);
         self.job(fb);
-        (self.cmds, self.boxes) = saved;
+        (self.cmds, self.boxes, self.polys) = saved;
         self.stats.uploads += 1;
     }
 
@@ -701,6 +846,12 @@ impl Gpu {
     /// Lignes en attente du VDP2 (`n` lignes de `LW` mots) composées dans l'image de sortie.
     #[allow(clippy::too_many_arguments)]
     pub fn vdp2(&mut self, lines: &[u32], n: usize, size: (usize, usize), vram: &[u8], vdirty: &mut [u64; 2], pal: Option<(&[u32; 2048], &[u8])>, fb: usize, layout: u32, mem: &mut [Vec<u16>; 2]) {
+        let t0 = std::time::Instant::now();
+        self.vdp2_inner(lines, n, size, vram, vdirty, pal, fb, layout, mem);
+        self.stats.t_vdp2 += t0.elapsed().as_secs_f64();
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn vdp2_inner(&mut self, lines: &[u32], n: usize, size: (usize, usize), vram: &[u8], vdirty: &mut [u64; 2], pal: Option<(&[u32; 2048], &[u8])>, fb: usize, layout: u32, mem: &mut [Vec<u16>; 2]) {
         self.set_layout(fb, layout, mem);
         self.sync_fb(fb, mem);
         let mut list: Vec<(usize, usize)> = Vec::new();
@@ -713,13 +864,13 @@ impl Gpu {
             }
         }
         *vdirty = [0; 2];
+        self.room();
         self.pages(1, &list, vram);
         if let Some((colors, cram)) = pal {
-            if self.uses_v2 {
-                self.submit();
-            }
-            self.queue.write_buffer(&self.pal, 0, bytemuck::cast_slice(&colors[..]));
-            self.queue.write_buffer(&self.pal, 2048 * 4, &cram[..0x1000]);
+            let src = self.words.len() as u64 * 4;
+            self.words.extend_from_slice(&colors[..]);
+            self.words.extend(cram[..0x1000].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            self.jobs.push(Job::Page { which: 2, src, dst: 0, bytes: (2048 + 1024) * 4 });
         }
         self.first2 = false;
         let k = self.k as usize;
@@ -737,7 +888,6 @@ impl Gpu {
         let (gw, _) = grid(layout);
         let uoff = self.uniform([base, n as u32, size.0 as u32, self.k, (size.0 * k) as u32, (size.1 * k) as u32, gw, 0, 0, 0, 0, 0]);
         self.jobs.push(Job::Vdp2 { uoff, nx: (size.0 as u32).div_ceil(8), ny: (n as u32).div_ceil(8) });
-        self.uses_v2 = true;
         self.stats.flushes += 1;
     }
 
@@ -758,6 +908,12 @@ impl Gpu {
 
     /// Fin d'image : tout est envoyé. Avec une vue, l'image y est copiée (vrai) ; sinon elle est relue dans `shot`.
     pub fn present(&mut self, shot: &mut Vec<u32>) -> bool {
+        let t0 = std::time::Instant::now();
+        let r = self.present_inner(shot);
+        self.stats.t_present += t0.elapsed().as_secs_f64();
+        r
+    }
+    fn present_inner(&mut self, shot: &mut Vec<u32>) -> bool {
         let (w, h) = self.out_size();
         let bytes = (w * h * 4) as u64;
         if bytes > self.out_cap {
@@ -790,6 +946,9 @@ impl Gpu {
 
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
-        format!("{} ×{} : {} envois, VDP1 {} dessins {} quadrilatères {} lignes {} effacements, image relue {} fois, écrite {} fois, VDP2 {} passes, pages {} et {}", self.name, self.k, s.submits, s.draws, s.quads, s.lines, s.erases, s.downloads, s.uploads, s.flushes, s.pages1, s.pages2)
+        format!(
+            "{} ×{} : {} envois ({} Mmots), VDP1 {} dessins {} quadrilatères {} lignes {} effacements, image relue {} fois, écrite {} fois, VDP2 {} passes, pages {} et {} ; processeur : listes {:.2} s, lignes du VDP2 {:.2} s, envois {:.2} s, fin d'image {:.2} s",
+            self.name, self.k, s.submits, s.words >> 20, s.draws, s.quads, s.lines, s.erases, s.downloads, s.uploads, s.flushes, s.pages1, s.pages2, s.t_draw, s.t_vdp2, s.t_submit, s.t_present
+        )
     }
 }

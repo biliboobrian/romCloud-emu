@@ -232,8 +232,9 @@ impl Vdp1 {
         let mut at = 0usize;
         let mut ret = None;
         let mut n = 0;
+        let t0 = std::time::Instant::now();
         if let Some(g) = &mut self.gpu {
-            g.begin_draw();
+            g.begin_draw(&self.vram);
         }
         loop {
             let ctrl = self.rd(at);
@@ -266,6 +267,7 @@ impl Vdp1 {
         if let Some(g) = &mut self.gpu {
             let layout = if self.tvmr & 1 == 0 { 0 } else if self.tvmr & 7 == 3 { 2 } else { 1 };
             g.end_draw(self.shown ^ 1, layout, &self.vram, &mut self.fb);
+            g.stats.t_draw += t0.elapsed().as_secs_f64();
         }
         self.busy = Some(self.cycles + 16);
     }
@@ -413,7 +415,9 @@ impl Vdp1 {
         if d.w == 0 {
             self.solid(d);
         }
-        let gpu = self.gpu.is_some();
+        if self.gpu.is_some() {
+            return self.quad_gpu(d, q, g, n);
+        }
         let at = |p: i32, q: i32, i: i32| {
             if n == 0 {
                 p
@@ -438,25 +442,46 @@ impl Vdp1 {
                 if v != last_v {
                     self.fetch(d, v);
                     last_v = v;
-                    if gpu {
-                        self.row_opaque = self.row[..d.w as usize].iter().all(|c| c & NONE == 0);
-                    }
                 }
-            }
-            if gpu {
-                self.count(d, l, r);
-                continue;
             }
             let (gl, gr) = if d.gouraud { (mix(g[0], g[3], i), mix(g[1], g[2], i)) } else { (g[0], g[1]) };
             self.line(d, l, r, gl, gr);
         }
-        if gpu {
-            self.emit(d, q, g, false);
-        }
     }
 
-    /// Durée et nombre de points d'une ligne, comme `line`, sans la tracer.
-    fn count(&mut self, d: &Draw, a: Pt, b: Pt) {
+    /// Le même parcours sans tracé : durée et nombre de points comptés, lignes notées pour le processeur
+    /// graphique. Les motifs ne sont pas décodés : seules comptent les suites de points visibles.
+    fn quad_gpu(&mut self, d: &Draw, q: [Pt; 4], g: [Rgb; 4], n: i32) {
+        let [a, b, c, e] = q;
+        let tex = if d.w != 0 { Some(self.gpu.as_mut().unwrap().texture(&self.vram, d.src, d.w as usize, d.h as usize, d.pmod >> 3 & 7, d.pmod & 0x40 != 0, d.pmod & 0x80 != 0)) } else { None };
+        let at = |p: i32, q: i32, i: i32| if n == 0 { p } else { p + (2 * (q - p) as i64 * i as i64 + n as i64).div_euclid(2 * n as i64) as i32 };
+        let mut last_v = -1;
+        for i in 0..=n {
+            let l = (at(a.0, e.0, i), at(a.1, e.1, i));
+            let r = (at(b.0, c.0, i), at(b.1, c.1, i));
+            if l.1 < 0 && r.1 < 0 || l.1 > d.clip.3 && r.1 > d.clip.3 || l.0 < 0 && r.0 < 0 || l.0 > d.clip.2 && r.0 > d.clip.2 {
+                continue;
+            }
+            let mut runs = None;
+            if let Some(t) = &tex {
+                let mut v = (i as i64 * d.h as i64 / (n as i64 + 1)) as i32;
+                if d.flip & 2 != 0 {
+                    v = d.h - 1 - v;
+                }
+                if v != last_v {
+                    self.cycles += d.w as u32 / 4;
+                    last_v = v;
+                }
+                runs = Some(t.row(v as usize));
+            }
+            self.count(d, l, r, runs);
+        }
+        self.emit(d, q, g, false, tex.as_deref());
+    }
+
+    /// Durée et nombre de points d'une ligne, comme `line`, sans la tracer. `runs` : suites de points
+    /// visibles du rang de motif (None : couleur unie).
+    fn count(&mut self, d: &Draw, a: Pt, b: Pt, runs: Option<&[(u16, u16)]>) {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let n = dx.abs().max(dy.abs());
         if n > 4096 {
@@ -472,14 +497,24 @@ impl Vdp1 {
         }
         let mut drawn = 0;
         if i <= last {
-            if self.row_opaque {
-                drawn = last - i + 1;
-            } else if d.w != 0 {
-                let ustep = ((d.w as i64) << 16) / (n as i64 + 1);
-                let mut u = ustep * i as i64;
-                for _ in i..=last {
-                    drawn += (self.row[(u >> 16) as usize] & NONE == 0) as i32;
-                    u += ustep;
+            match runs {
+                None => {
+                    if self.row_opaque {
+                        drawn = last - i + 1;
+                    }
+                }
+                Some(runs) => {
+                    // Pas j dont le point de motif (pas × j, 16 bits de fraction) tombe dans chaque suite.
+                    let w = d.w as i64;
+                    let ustep = (w << 16) / (n as i64 + 1);
+                    for &(s, e) in runs {
+                        let (t0, t1) = if d.flip & 1 != 0 { (w - e as i64, w - s as i64) } else { (s as i64, e as i64) };
+                        let lo = (((t0 << 16) + ustep - 1) / ustep).max(i as i64);
+                        let hi = (((t1 << 16) + ustep - 1) / ustep - 1).min(last as i64);
+                        if lo <= hi {
+                            drawn += (hi - lo + 1) as i32;
+                        }
+                    }
                 }
             }
         }
@@ -488,7 +523,7 @@ impl Vdp1 {
     }
 
     /// Quadrilatère (ou ligne : A-B, B-A) noté pour le processeur graphique.
-    fn emit(&mut self, d: &Draw, q: [Pt; 4], g: [Rgb; 4], line: bool) {
+    fn emit(&mut self, d: &Draw, q: [Pt; 4], g: [Rgb; 4], line: bool, tex: Option<&super::gpu::Tex>) {
         use super::gpu as G;
         if d.w == 0 && self.row[0] & NONE != 0 {
             return;
@@ -501,45 +536,10 @@ impl Vdp1 {
                 flags |= f;
             }
         }
-        // Rangs du motif coupés par un deuxième code de fin : position de ce code.
-        let mut ends = Vec::new();
-        if d.w != 0 && !ecd {
-            let w = d.w as usize;
-            for v in 0..d.h as usize {
-                let off = w * v;
-                let mut seen = 0;
-                let mut cut = w;
-                for x in 0..w {
-                    let end = match mode {
-                        0 | 1 => {
-                            let b = self.vram[d.src + off / 2 + x / 2 & 0x7FFFF];
-                            (if x & 1 == 0 { b >> 4 } else { b & 15 }) == 15
-                        }
-                        2..=4 => self.vram[d.src + off + x & 0x7FFFF] == 0xFF,
-                        _ => {
-                            let a = d.src + off * 2 + x * 2 & 0x7FFFE;
-                            self.vram[a] == 0x7F && self.vram[a + 1] == 0xFF
-                        }
-                    };
-                    if end {
-                        seen += 1;
-                        if seen == 2 {
-                            cut = x;
-                            break;
-                        }
-                    }
-                }
-                if cut < w && ends.is_empty() {
-                    ends.resize(v, w as u32);
-                }
-                if !ends.is_empty() || cut < w {
-                    ends.push(cut as u32);
-                }
-            }
-        }
+        let ends = tex.map_or(&[][..], |t| &t.ends[..]);
         let quad = G::Quad { flags, colr: if d.w == 0 { self.row[0] } else { d.colr & 0xFFFF }, w: d.w as u32, h: d.h as u32, src: d.src as u32 & 0x7FFFF, sys: (d.clip.2, d.clip.3), user: self.user_clip, gouraud: d.gouraud, aa: d.aa, line, die: d.die };
         if let Some(gp) = &mut self.gpu {
-            gp.quad(&quad, q, g, if ends.is_empty() { None } else { Some(&ends) });
+            gp.quad(&quad, q, g, if ends.is_empty() { None } else { Some(ends) });
         }
     }
 
@@ -608,9 +608,9 @@ impl Vdp1 {
 
     fn line(&mut self, d: &Draw, a: Pt, b: Pt, ga: Rgb, gb: Rgb) {
         if self.gpu.is_some() {
-            self.count(d, a, b);
+            self.count(d, a, b, None);
             if (b.0 - a.0).abs().max((b.1 - a.1).abs()) <= 4096 {
-                self.emit(d, [a, b, b, a], [ga, gb, gb, ga], true);
+                self.emit(d, [a, b, b, a], [ga, gb, gb, ga], true, None);
             }
             return;
         }
