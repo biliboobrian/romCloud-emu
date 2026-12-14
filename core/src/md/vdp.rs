@@ -237,7 +237,6 @@ impl Vdp {
             return;
         }
         let row = y * MAX_W;
-        let bg = color(self.cram[(self.regs[7] & 0x3F) as usize]);
         if self.regs[1] & 0x40 == 0 {
             self.frame[row..row + w].fill(0xFF00_0000);
             return;
