@@ -38,6 +38,8 @@ object Native {
     @JvmStatic external fun precompile(handle: Long): Int
     /** Une image, copiée dans [frame] (ByteBuffer direct, RGBA). */
     @JvmStatic external fun runFrame(handle: Long, buttons: Int, frame: ByteBuffer?): Boolean
+    /** Dernière image de [runFrame] copiée droit dans [bitmap] (ARGB_8888 à la taille de l'image). */
+    @JvmStatic external fun blit(handle: Long, bitmap: android.graphics.Bitmap): Boolean
     /** Son accumulé copié dans [out] (ByteBuffer direct d'entiers 16 bits) ; rend le nombre d'échantillons. */
     @JvmStatic external fun audio(handle: Long, out: ByteBuffer): Int
     /** Code traduit et sauvegarde de la cartouche écrits dans le dossier du jeu. */

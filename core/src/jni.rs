@@ -62,6 +62,8 @@ struct Handle {
     filter: crate::filter::Filter,
     scaled: Vec<u32>,
     tmp: Vec<u32>,
+    /// La dernière image est dans `scaled` (filtre), sinon c'est celle de la machine.
+    shown_scaled: bool,
 }
 
 unsafe fn handle<'a>(h: i64) -> Option<&'a mut Handle> {
@@ -86,7 +88,7 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_open(env: Env, _: JOb
     guard(0, || {
         let dir = if dir.is_empty() { None } else { Some(Path::new(&dir)) };
         match system::open_path(&system, Path::new(&rom), dir, recompile != 0) {
-            Ok(machine) => Box::into_raw(Box::new(Handle { machine, audio: Vec::with_capacity(8192), filter: Default::default(), scaled: Vec::new(), tmp: Vec::new() })) as i64,
+            Ok(machine) => Box::into_raw(Box::new(Handle { machine, audio: Vec::with_capacity(8192), filter: Default::default(), scaled: Vec::new(), tmp: Vec::new(), shown_scaled: false })) as i64,
             Err(e) => {
                 set_error(e);
                 0
@@ -230,9 +232,58 @@ pub unsafe extern "system" fn Java_com_romcloud_emu_Native_runFrame(env: Env, _:
         if !dst.is_null() {
             std::ptr::copy_nonoverlapping(px.as_ptr() as *const u8, dst, bytes);
         }
+        h.shown_scaled = layered || h.filter != crate::filter::Filter::None;
         h.machine.take_audio(&mut h.audio);
         1
     })
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct BitmapInfo {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: i32,
+    flags: u32,
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "jnigraphics")]
+extern "C" {
+    fn AndroidBitmap_getInfo(env: Env, bitmap: JObject, info: *mut BitmapInfo) -> i32;
+    fn AndroidBitmap_lockPixels(env: Env, bitmap: JObject, addr: *mut *mut c_void) -> i32;
+    fn AndroidBitmap_unlockPixels(env: Env, bitmap: JObject) -> i32;
+}
+
+/// blit(handle, bitmap) : la dernière image de runFrame copiée droit dans `bitmap` (ARGB_8888 de la taille
+/// de l'image), sans tampon intermédiaire ; faux si la taille ne convient pas.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_romcloud_emu_Native_blit(env: Env, _: JObject, h: i64, bitmap: JObject) -> u8 {
+    let Some(h) = handle(h) else { return 0 };
+    let mut info = BitmapInfo { width: 0, height: 0, stride: 0, format: 0, flags: 0 };
+    // Format 1 : RGBA 8888.
+    if AndroidBitmap_getInfo(env, bitmap, &mut info) != 0 || info.format != 1 {
+        return 0;
+    }
+    let (w, rows) = (info.width as usize, info.height as usize);
+    let mut dst: *mut c_void = std::ptr::null_mut();
+    if AndroidBitmap_lockPixels(env, bitmap, &mut dst) != 0 || dst.is_null() {
+        return 0;
+    }
+    let ok = guard(0, || {
+        let px: &[u32] = if h.shown_scaled { &h.scaled } else { h.machine.frame() };
+        if px.len() < w * rows {
+            return 0;
+        }
+        for y in 0..rows {
+            std::ptr::copy_nonoverlapping(px.as_ptr().add(y * w) as *const u8, (dst as *mut u8).add(y * info.stride as usize), w * 4);
+        }
+        1
+    });
+    AndroidBitmap_unlockPixels(env, bitmap);
+    ok
 }
 
 /// audio(handle, out) : échantillons accumulés copiés dans `out` (ByteBuffer direct de i16) ; rend leur nombre.

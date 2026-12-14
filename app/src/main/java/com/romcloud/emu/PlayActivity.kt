@@ -421,7 +421,6 @@ class PlayActivity : Activity() {
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             val gpu = gpu
             var size = Native.size(handle)
-            var frame: ByteBuffer? = if (gpu != null) null else ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
             val rate = Native.sampleRate(handle)
             val audioBuf = ByteBuffer.allocateDirect(rate * 2 * 2 / 10).order(ByteOrder.nativeOrder())
             val shorts = ShortArray(audioBuf.capacity() / 2)
@@ -464,13 +463,12 @@ class PlayActivity : Activity() {
                     val now = Native.size(handle)
                     if (gpu == null && now != size) {
                         size = now
-                        frame = ByteBuffer.allocateDirect((size ushr 16) * (size and 0xFFFF) * 4).order(ByteOrder.nativeOrder())
                         screen.resize(size ushr 16, size and 0xFFFF)
                     }
                     val t0 = System.nanoTime()
-                    Native.runFrame(handle, buttons(), frame)
+                    // L'image reste dans le code natif : copiée plus bas droit dans l'image affichée.
+                    Native.runFrame(handle, buttons(), null)
                     val t1 = System.nanoTime()
-                    frame?.rewind()
                     // Son de l'image, puis image montrée quand ce son sera joué (images et son ensemble ;
                     // l'avance prise sur les images légères couvre les lourdes).
                     audioBuf.clear()
@@ -486,7 +484,7 @@ class PlayActivity : Activity() {
                     val lead = if (track != null) written - (track.playbackHeadPosition.toLong() and 0xFFFF_FFFFL) else 0L
                     val showAt = if (track != null) System.nanoTime() + lead.coerceAtLeast(0) * 1_000_000_000L / rate else next + period
                     // Image d'une autre taille que le tampon (changée pendant cette image) : pas montrée.
-                    if (gpu != null) gpu.submit(showAt) else if (Native.size(handle) == size) screen.submit(frame!!, showAt)
+                    if (gpu != null) gpu.submit(showAt) else if (Native.size(handle) == size) screen.submit(handle, showAt)
                     // Mesure (journal) : durée de l'émulation et de l'affichage, tampon du son vidé.
                     statFrames++
                     statEmu += t1 - t0
@@ -592,14 +590,14 @@ class GameScreen(context: Context, w: Int, h: Int, private val aspect: Float) : 
     var onLayoutGame: ((Float) -> Unit)? = null
 
     /** Nouvelle image (thread de l'émulation), à montrer à `at` (System.nanoTime) ; attend une place libre. */
-    fun submit(frame: ByteBuffer, at: Long) {
+    fun submit(handle: Long, at: Long) {
         synchronized(lock) {
             while (pending >= SLOTS - 1) {
                 lock.wait(50)
                 if (pending >= SLOTS - 1) pending-- // affichage arrêté (fenêtre cachée) : place reprise
             }
             val slot = (front + pending + 1) % SLOTS
-            bitmaps[slot].copyPixelsFromBuffer(frame)
+            Native.blit(handle, bitmaps[slot])
             showAt[slot] = at
             pending++
         }
