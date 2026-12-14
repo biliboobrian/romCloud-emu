@@ -103,6 +103,8 @@ pub struct Core {
     vram_sent: bool,
     fault: u32,
     view: Option<Arc<GpuView>>,
+    /// Échelle du dernier rendu fait pour l'affichage.
+    shown_k: u32,
     /// Mesures : rendus, temps de préparation, d'attente.
     pub stats: (u64, f64, f64),
 }
@@ -196,6 +198,7 @@ impl Core {
             vram_sent: false,
             fault: o.fault,
             view: None,
+            shown_k: 1,
             stats: (0, 0.0, 0.0),
             name,
             bgl,
@@ -255,7 +258,7 @@ impl Core {
             return;
         }
         let n = (W * H) as u64 * (k * k) as u64 * 4;
-        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST;
         let bufs = ["couleur", "profondeur", "attributs", "image"].map(|l| self.device.create_buffer(&wgpu::BufferDescriptor { label: Some(l), size: n, usage, mapped_at_creation: false }));
         let uni = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("échelle"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         self.queue.write_buffer(&uni, 0, bytemuck::cast_slice(&[W as u32 * k, H as u32 * k, k, 0, self.fault, 0, 0, 0]));
@@ -336,6 +339,13 @@ impl Core {
         Ok(Some(out))
     }
 
+    /// Image d'origine donnée telle quelle (dessin logiciel, essais).
+    pub fn put(&mut self, frame: &[u32]) {
+        self.target(1);
+        self.queue.write_buffer(&self.targets[&1].bufs[3], 0, bytemuck::cast_slice(&frame[..W * H]));
+        self.shown_k = 1;
+    }
+
     /// Essais : plan `i` (0 couleur avant contours, 1 profondeur, 2 attributs, 3 image) de l'échelle `k`.
     #[cfg(test)]
     pub fn plane(&self, k: u32, i: usize) -> Vec<u32> {
@@ -352,12 +362,12 @@ impl Core {
 
     /// Composition des deux écrans à l'échelle `k` dans l'image de l'affichage : `layers` décrit chaque pixel
     /// (voir `gpu2d::Layers`), la couche 3D vient du dernier rendu à cette échelle.
-    pub fn compose(&mut self, layers: &[u32], screen3d: u32, k: u32) {
+    pub fn compose(&mut self, layers: &[u32]) {
         let Some(view) = self.view.clone() else { return };
-        let k = k.clamp(1, MAX_K);
+        let k = self.shown_k;
         self.target(k);
         self.queue.write_buffer(&self.layers, 0, bytemuck::cast_slice(layers));
-        self.queue.write_buffer(&self.compose_uni, 0, bytemuck::cast_slice(&[W as u32 * k, H as u32 * 2 * k, k, 0, self.fault, screen3d, 0, 0]));
+        self.queue.write_buffer(&self.compose_uni, 0, bytemuck::cast_slice(&[W as u32 * k, H as u32 * 2 * k, k, 0, self.fault, 0, 0, 0]));
         let (ow, oh) = (W as u32 * k, H as u32 * 2 * k);
         let out = view.target(ow, oh);
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("ds composition"), layout: &self.compose_bgl, entries: &[entry(0, &self.compose_uni), entry(1, &self.targets[&k].bufs[3]), entry(2, &self.layers), entry(3, &out)] });
@@ -374,7 +384,8 @@ impl Core {
 
 enum Msg {
     Frame { polys: Arc<Vec<Poly>>, regs: RenderRegs, vram: Arc<Vec<u8>>, dirty: u64, k: u32 },
-    Compose { layers: Vec<u32>, screen3d: u32, k: u32, seq: u64 },
+    Compose { layers: Vec<u32>, seq: u64 },
+    Put(Vec<u32>),
     Save,
 }
 
@@ -411,19 +422,19 @@ impl Gpu3d {
                         Msg::Frame { polys, regs, vram, dirty, k } => {
                             core.upload_vram(&vram, dirty);
                             let out = core.render(&polys, &regs, 1, true).ok().flatten();
-                            if k > 1 && out.is_some() {
-                                let _ = core.render(&polys, &regs, k, false);
-                            }
+                            // Rendu fin pour l'affichage ; refusé (trop de segments) : l'image d'origine sert.
+                            core.shown_k = if k > 1 && out.is_some() && core.render(&polys, &regs, k, false).is_ok() { k } else { 1 };
                             drop((polys, vram));
                             let _ = done.send(out);
                         }
-                        Msg::Compose { layers, screen3d, k, seq } => {
-                            core.compose(&layers, screen3d, k);
+                        Msg::Compose { layers, seq } => {
+                            core.compose(&layers);
                             if let Some(v) = &core.view {
                                 v.presented(seq);
                             }
                             let _ = spare_tx.send(layers);
                         }
+                        Msg::Put(frame) => core.put(&frame),
                         Msg::Save => core.save(),
                     }
                 }
@@ -442,12 +453,19 @@ impl Gpu3d {
         self.pending
     }
 
-    /// Image du rendu en cours (None : rien en cours, ou scène refusée : au dessin logiciel de la faire).
-    pub fn wait(&mut self) -> Option<Vec<u32>> {
+    /// Image du rendu en cours (None : rien en cours ; Err : scène refusée, au dessin logiciel de la faire).
+    pub fn wait(&mut self) -> Option<Result<Vec<u32>, ()>> {
         if !std::mem::take(&mut self.pending) {
             return None;
         }
-        self.rx.recv().ok().flatten()
+        Some(self.rx.recv().ok().flatten().ok_or(()))
+    }
+
+    /// Image faite par le dessin logiciel (scène refusée) : elle sert à la composition.
+    pub fn put(&mut self, frame: &[u32]) {
+        if self.viewing() {
+            let _ = self.tx.send(Msg::Put(frame.to_vec()));
+        }
     }
 
     pub fn view(&mut self) -> Arc<GpuView> {
@@ -469,10 +487,17 @@ impl Gpu3d {
     }
 
     /// Fin d'image : composition des deux écrans dans l'image de l'affichage.
-    pub fn compose(&mut self, layers: Vec<u32>, screen3d: u32) {
+    pub fn compose(&mut self, layers: Vec<u32>) {
         let Some(v) = self.view.lock().unwrap().clone() else { return };
         let seq = v.request();
-        let _ = self.tx.send(Msg::Compose { layers, screen3d, k: self.k, seq });
+        let _ = self.tx.send(Msg::Compose { layers, seq });
+    }
+
+    /// Image des deux écrans faite par le processeur, montrée telle quelle (échelle 1).
+    pub fn upload(&mut self, frame: &[u32]) {
+        if let Some(v) = self.view.lock().unwrap().as_ref() {
+            v.upload(frame, W as u32, H as u32 * 2);
+        }
     }
 
     pub fn save(&self) {

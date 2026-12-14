@@ -85,6 +85,8 @@ pub struct Nds {
     cpu: [Arm; 2],
     sys: Sys,
     raster: raster::Raster,
+    /// Moteur 3D sur le processeur graphique (None : dessin logiciel).
+    gpu3d: Option<gpu3d::Gpu3d>,
     jit: Jit,
     slots: [Vec<Slot>; 2],
     gen: u32,
@@ -270,6 +272,7 @@ impl Nds {
             cpu: [Arm::new(true), Arm::new(false)],
             sys: Sys::new(rom),
             raster: raster::Raster::new(),
+            gpu3d: None,
             jit,
             slots: [(); 2].map(|_| vec![Slot { key: 1, gen: 0, f: None }; TABLE]),
             gen: 1,
@@ -319,6 +322,11 @@ impl Nds {
                 recomp::h_psr as *const () as usize,
                 recomp::h_user as *const () as usize,
             ];
+        }
+        if !cfg!(test) && std::env::var("NDS_GPU").as_deref() != Ok("0") {
+            if let Err(e) = m.enable_gpu(&gpu3d::Opts::from_env()) {
+                gpu3d::log(&format!("[ds] dessin logiciel de la 3D : {e}"));
+            }
         }
         m.load_bios();
         m.load_code();
@@ -781,7 +789,18 @@ impl Nds {
         match v {
             0 => {
                 let t = self.prof.map(|_| std::time::Instant::now());
-                self.raster.wait();
+                match self.gpu3d.as_mut().and_then(|g| g.wait()) {
+                    Some(Ok(frame)) => self.raster.frame.copy_from_slice(&frame),
+                    // Scène refusée par le processeur graphique : dessin logiciel.
+                    Some(Err(())) => {
+                        self.raster.launch();
+                        self.raster.wait();
+                        if let Some(g) = self.gpu3d.as_mut() {
+                            g.put(&self.raster.frame);
+                        }
+                    }
+                    None => self.raster.wait(),
+                }
                 self.profile(1, t);
                 self.sys.gpu.frame_start();
             }
@@ -793,6 +812,7 @@ impl Nds {
                     }
                 }
                 self.sys.gpu.capture_end();
+                self.present();
                 if self.sys.gx.vblank() {
                     self.sys.gx_resume();
                 }
@@ -802,7 +822,14 @@ impl Nds {
             }
             215 => {
                 let t = self.prof.map(|_| std::time::Instant::now());
-                self.raster.start(&self.sys.gx, &self.sys.mem);
+                match self.gpu3d.as_mut() {
+                    Some(g) => {
+                        if self.raster.snapshot(&self.sys.gx, &self.sys.mem) {
+                            g.start(&self.raster.polys, self.raster.regs.as_ref().unwrap(), &self.raster.vram, self.raster.dirty);
+                        }
+                    }
+                    None => self.raster.start(&self.sys.gx, &self.sys.mem),
+                }
                 self.profile(3, t);
             }
             262 => {
@@ -836,6 +863,32 @@ impl Nds {
         }
         if v < 192 {
             self.sys.dma_trigger(0, 2);
+        }
+    }
+
+    /// Dessin du moteur 3D sur le processeur graphique (Err : aucun utilisable, le dessin logiciel reste).
+    pub fn enable_gpu(&mut self, o: &gpu3d::Opts) -> Result<(), String> {
+        let g = gpu3d::Gpu3d::new(self.dir.as_deref(), o)?;
+        gpu3d::log(&format!("[ds] 3D sur le processeur graphique : {}", g.name));
+        self.gpu3d = Some(g);
+        Ok(())
+    }
+
+    /// Fin d'image avec affichage sur le processeur graphique : image du processeur à l'échelle 1, composition
+    /// refaite avec la couche 3D fine au-delà.
+    fn present(&mut self) {
+        let Some(g) = self.gpu3d.as_mut().filter(|g| g.viewing()) else { return };
+        if g.k == 1 {
+            g.upload(&self.sys.gpu.frame);
+            return;
+        }
+        let n = 256 * 192 * 4 + 192 * 2;
+        let mut next = g.layers_buf();
+        next.resize(n, 0);
+        match self.sys.gpu.layers.replace(next) {
+            Some(l) => g.compose(l),
+            // Première image à cette échelle : celle du processeur.
+            None => g.upload(&self.sys.gpu.frame),
         }
     }
 
@@ -898,6 +951,24 @@ impl Machine for Nds {
     fn flush(&mut self) {
         self.write_save();
         self.save_code();
+        if let Some(g) = &self.gpu3d {
+            g.save();
+        }
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        if let Some(g) = self.gpu3d.as_mut() {
+            g.k = k.clamp(1, gpu3d::MAX_K);
+            self.sys.gpu.layers = None;
+            // Image suivante refaite à la nouvelle échelle.
+            self.raster.regs = None;
+        }
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        let v = self.gpu3d.as_mut().map(|g| g.view());
+        if v.is_some() {
+            self.raster.regs = None;
+        }
+        v
     }
     fn stats(&self) -> String {
         let a = &self.cpu;

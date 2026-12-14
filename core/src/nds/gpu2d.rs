@@ -24,6 +24,14 @@ pub struct Gpu {
     obj: Box<ObjLine>,
     bg: Vec<[u32; W]>,
     pub fifo: Vec<u16>,
+    /// Composition sur le processeur graphique (couche 3D plus fine que l'écran) : par pixel des deux écrans
+    /// (haut puis bas), la couleur finale sans la 3D, puis le rôle de la 3D si elle y est opaque (bits 28-31 :
+    /// 1 seule, 2 mêlée par son opacité à la couleur donnée, 3 éclaircie, 4 assombrie, 5 seconde cible sous la
+    /// couleur donnée, 6 couleur donnée ; bits 0-17 : couleur, 18-22 et 23-27 : coefficients) ; puis par ligne :
+    /// BG0HOFS, luminosité générale (bits 16-17 : sens, 18-22 : force).
+    pub layers: Option<Vec<u32>>,
+    /// Ligne du moteur A sans la 3D, et rôles de la 3D.
+    l3d: Option<([u32; W], [u32; W])>,
     capture: bool,
     /// Palettes converties (512 couleurs par moteur, bit d'opacité posé).
     colors: Vec<u32>,
@@ -62,6 +70,8 @@ impl Gpu {
             obj: Box::new(ObjLine { color: [0; W], prio: [4; W], alpha: [0; W], window: [false; W], from: 0, to: 0, blends: false }),
             bg: vec![[0; W]; 4],
             fifo: Vec::new(),
+            layers: None,
+            l3d: None,
             capture: false,
             colors: vec![OPAQUE; 1024],
             mosaic_y: [[0; 2]; 2],
@@ -121,6 +131,7 @@ impl Gpu {
 
     /// Une ligne des deux écrans ; `gx` : ligne de 3D (6 bits par composante, opacité 0-31 en 24-28).
     pub fn line(&mut self, y: usize, m: &mut Mem, pal: &[u8], pal_dirty: bool, oam: &[u8], gx: &[u32]) {
+        self.l3d = None;
         if pal_dirty {
             for (c, b) in self.colors.iter_mut().zip(pal.chunks_exact(2)) {
                 *c = rgb6(u16::from_le_bytes([b[0], b[1]])) | OPAQUE;
@@ -165,6 +176,7 @@ impl Gpu {
             let f = (mb as u32 & 31).min(16);
             let top = (self.powcnt & 0x8000 != 0) == (e == 0);
             let start = if top { 0 } else { W * H } + y * W;
+            let hofs = self.reg16(0, 0x10) as u32 & 0x1FF;
             let dst = &mut self.frame[start..start + W];
             match mb >> 14 {
                 1 if f > 0 && on => {
@@ -182,6 +194,32 @@ impl Gpu {
                         *d = rgb8(c);
                     }
                 }
+            }
+            if let Some(l) = &mut self.layers {
+                let bright = match mb >> 14 {
+                    1 if f > 0 && on => 1,
+                    2 if f > 0 && on => 2,
+                    _ => 0,
+                };
+                let px = &mut l[start * 2..(start + W) * 2];
+                for (x, p) in px.chunks_exact_mut(2).enumerate() {
+                    p[0] = dst[x];
+                    p[1] = 0;
+                }
+                // Lignes du moteur A montrées telles quelles : rôle de la 3D dans chaque pixel.
+                if let (Some((without, kinds)), true) = (&self.l3d, e == 0 && on && mode == 1) {
+                    for (x, p) in px.chunks_exact_mut(2).enumerate() {
+                        if kinds[x] != 0 {
+                            p[0] = rgb8(match bright {
+                                1 => bright_up(without[x], f),
+                                2 => bright_down(without[x], f),
+                                _ => without[x],
+                            });
+                            p[1] = kinds[x];
+                        }
+                    }
+                }
+                l[W * H * 4 + start / W] = hofs | bright << 16 | f << 18;
             }
         }
         self.colors = colors;
@@ -287,6 +325,26 @@ impl Gpu {
         self.bg = bg;
         let win = self.windows(e, y, dispcnt, has_obj);
         let backdrop = pal[0] & 0x3F3F3F | 5 << LAYER;
+        self.lines[e] = self.mix(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx, None);
+        // Composition refaite sur le processeur graphique (couche 3D plus fine) : la ligne sans la 3D, puis ce
+        // que devient chaque pixel là où la 3D est opaque.
+        if use3d && enabled[0] && self.layers.is_some() {
+            let h = self.reg16(0, 0x10) as usize & 0x1FF;
+            self.bg[0] = [0; W];
+            let without = self.mix(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx, None);
+            for (x, o) in self.bg[0].iter_mut().enumerate() {
+                *o = if (x + h) & 0x1FF < W { OPAQUE } else { 0 };
+            }
+            let mut kinds = [0u32; W];
+            self.mix(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx, Some((&without, &mut kinds)));
+            self.l3d = Some((without, kinds));
+        }
+    }
+
+    /// Plans superposés puis mélanges : la ligne du moteur. Avec `classify` (ligne sans la 3D, mots à remplir),
+    /// la 3D étant tenue pour opaque partout : le rôle de la 3D dans chaque pixel (voir `layers`).
+    #[allow(clippy::too_many_arguments)]
+    fn mix(&self, e: usize, dispcnt: u32, enabled: [bool; 4], win: &[u8; W], backdrop: u32, has_obj: bool, use3d: bool, gx: &[u32], mut classify: Option<(&[u32; W], &mut [u32; W])>) -> [u32; W] {
         let mut top = [backdrop; W];
         let mut second = [backdrop; W];
         let effects = self.reg16(e, 0x50) >> 6 & 3 != 0 || use3d || (has_obj && self.obj.blends);
@@ -331,44 +389,76 @@ impl Gpu {
         let evy = (self.reg16(e, 0x54) as u32 & 31).min(16);
         let mode = cnt >> 6 & 3;
         let h3 = self.reg16(0, 0x10) as usize & 0x1FF;
-        let out = &mut self.lines[e];
+        let mut out = [0u32; W];
         if mode == 0 && !use3d && !(has_obj && self.obj.blends) {
             for x in 0..W {
                 out[x] = top[x] & 0x3F3F3F;
             }
-            return;
+            return out;
         }
         for x in 0..W {
             let (a, b) = (top[x], second[x]);
+            // Rôle de la 3D (types de `compose.wgsl`) : type, couleur de l'autre couche, coefficients.
+            let mut role = (0u32, 0u32, 0u32, 0u32);
             // Pixel ordinaire : ni objet translucide, ni 3D, ni première cible.
             if cnt >> (a >> LAYER & 7) & 1 == 0 && a & (4 << LAYER) != 0 && (a & SEMI == 0 && self.obj.alpha[x] == 0) {
                 out[x] = a & 0x3F3F3F;
-                continue;
-            }
-            let (la, lb) = (a >> LAYER & 7, b >> LAYER & 7);
-            let target2 = cnt >> (8 + lb) & 1 != 0;
-            out[x] = if la == 4 && (a & SEMI != 0 || self.obj.alpha[x] != 0) && target2 {
-                let al = self.obj.alpha[x] as u32;
-                if al != 0 {
-                    blend(a, b, al, 16 - al)
-                } else {
-                    blend(a, b, eva, evb)
-                }
-            } else if la == 0 && use3d && target2 {
-                // La 3D se mélange selon son opacité, jamais selon EVA et EVB.
-                let al = (gx[(x + h3) & 0xFF] >> 24 & 31) + 1;
-                blend5(a, b, al, 32 - al)
-            } else if cnt >> la & 1 != 0 && win[x] & 32 != 0 {
-                match mode {
-                    1 if target2 => blend(a, b, eva, evb),
-                    2 => bright_up(a, evy),
-                    3 => bright_down(a, evy),
-                    _ => a,
-                }
             } else {
-                a
-            } & 0x3F3F3F;
+                let (la, lb) = (a >> LAYER & 7, b >> LAYER & 7);
+                let target2 = cnt >> (8 + lb) & 1 != 0;
+                out[x] = if la == 4 && (a & SEMI != 0 || self.obj.alpha[x] != 0) && target2 {
+                    let al = self.obj.alpha[x] as u32;
+                    let (ea, eb) = if al != 0 { (al, 16 - al) } else { (eva, evb) };
+                    if lb == 0 {
+                        role = (5, a, ea, eb);
+                    }
+                    blend(a, b, ea, eb)
+                } else if la == 0 && use3d && target2 {
+                    // La 3D se mélange selon son opacité, jamais selon EVA et EVB.
+                    let al = (gx[(x + h3) & 0xFF] >> 24 & 31) + 1;
+                    role = (2, b, 0, 0);
+                    blend5(a, b, al, 32 - al)
+                } else if cnt >> la & 1 != 0 && win[x] & 32 != 0 {
+                    match mode {
+                        1 if target2 => {
+                            if lb == 0 {
+                                role = (5, a, eva, evb);
+                            }
+                            blend(a, b, eva, evb)
+                        }
+                        2 => {
+                            role = (3, 0, evy, 0);
+                            bright_up(a, evy)
+                        }
+                        3 => {
+                            role = (4, 0, evy, 0);
+                            bright_down(a, evy)
+                        }
+                        _ => {
+                            role = (1, 0, 0, 0);
+                            a
+                        }
+                    }
+                } else {
+                    role = (1, 0, 0, 0);
+                    a
+                } & 0x3F3F3F;
+                // Types 1 à 4 : seulement si la 3D est la couche du dessus.
+                if la != 0 && role.0 != 5 {
+                    role.0 = 0;
+                }
+            }
+            if let Some((without, kinds)) = &mut classify {
+                let pack = |c: u32| c & 63 | (c >> 8 & 63) << 6 | (c >> 16 & 63) << 12;
+                kinds[x] = match role.0 {
+                    // La 3D ne colore pas le pixel : rien à dire s'il est le même sans elle.
+                    0 if out[x] == without[x] => 0,
+                    0 => 6 << 28 | pack(out[x]),
+                    k => k << 28 | pack(role.1) | role.2 << 18 | role.3 << 23,
+                };
+            }
         }
+        out
     }
 
     /// Couches permises par pixel : bits 0-3 fonds, 4 objets, 5 effets.
