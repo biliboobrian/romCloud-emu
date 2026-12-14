@@ -14,6 +14,7 @@ pub mod disc;
 mod gauss;
 pub mod gpu;
 pub mod gte;
+pub mod hw;
 pub mod mdec;
 pub mod pad;
 pub mod r3000;
@@ -134,6 +135,13 @@ impl Psx {
         if let Some(n) = std::env::var("PSX_TRACE").ok().and_then(|v| v.parse().ok()) {
             m.trace = true;
             m.trace_step = n;
+        }
+        // Dessin sur le processeur graphique, sauf PSX_GPU=0 ou s'il n'y en a pas d'utilisable.
+        if !cfg!(test) && std::env::var("PSX_GPU").as_deref() != Ok("0") {
+            match m.run.mem.gpu.raster.enable_gpu(dir) {
+                Ok(name) => hw::log(&format!("[psx] dessin sur le processeur graphique : {name}")),
+                Err(e) => hw::log(&format!("[psx] dessin logiciel : {e}")),
+            }
         }
         for i in 0..2 {
             if let Some(d) = m.card_path(i).and_then(|p| std::fs::read(p).ok()) {
@@ -461,6 +469,13 @@ impl Machine for Psx {
             }
         }
         self.tr.save();
+        self.run.mem.gpu.raster.save();
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        self.run.mem.gpu.raster.set_scale(k);
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.run.mem.gpu.raster.view()
     }
     fn stats(&self) -> String {
         let t = &self.tr;
@@ -476,6 +491,9 @@ impl Machine for Psx {
             self.run.cpu.pc
         );
         s.push_str(&self.run.mem.state());
+        if let Some(g) = self.run.mem.gpu.raster.gpu_stats() {
+            s.push_str(&format!("\n  processeur graphique : {} primitives, {} transferts, {} suites, {} tuiles, {} entrées de liste, {} dessins en logiciel, {} relectures", g.prims, g.uploads, g.flushes, g.tiles, g.entries, g.fallbacks, g.reads));
+        }
         if let Some(m) = &self.samples {
             let mut v: Vec<_> = m.iter().collect();
             let total: u32 = m.values().sum();

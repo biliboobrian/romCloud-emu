@@ -313,7 +313,7 @@ impl Gpu {
                 let (ww, h) = (((w[2] & 0xFFFF).wrapping_sub(1) & 1023) + 1, ((w[2] >> 16).wrapping_sub(1) & 511) + 1);
                 self.read = (w[1] & 1023, w[1] >> 16 & 511, ww, h, 0);
                 self.read_left = (ww * h).div_ceil(2);
-                let r = self.raster.sync();
+                let r = self.raster.sync_rect(w[1] & 1023, w[1] >> 16 & 511, ww, h);
                 self.read_buf.clear();
                 for i in 0..ww * h {
                     self.read_buf.push(r.vram[(((((w[1] >> 16) + i / ww) & 511) << 10) | ((w[1] + i % ww) & 1023)) as usize]);
@@ -429,6 +429,11 @@ impl Gpu {
     /// Image affichée (0xAABBGGRR).
     pub fn scan_out(&mut self, out: &mut Vec<u32>) -> (usize, usize) {
         let (w, h) = self.display_size();
+        if self.raster.is_gpu() {
+            // Image faite (et gardée, s'il y a un affichage) sur le processeur graphique.
+            let mode = if self.stat & (1 << 23) != 0 { 2 } else { self.stat >> 21 & 1 };
+            return self.raster.present(mode, self.start, w, h, out);
+        }
         out.clear();
         if self.stat & (1 << 23) != 0 {
             out.resize(w * h, 0xFF00_0000);

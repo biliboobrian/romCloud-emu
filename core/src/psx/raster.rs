@@ -10,12 +10,12 @@ pub struct Raster {
     pub vram: Vec<u16>,
     /// Page de texture (E1 : bits 0-11 comme GPUSTAT, 12-13 miroirs).
     pub page: u32,
-    win_mask: (u32, u32),
-    win_off: (u32, u32),
-    clip: (i32, i32, i32, i32),
-    off: (i32, i32),
-    set_mask: u16,
-    check_mask: bool,
+    pub(super) win_mask: (u32, u32),
+    pub(super) win_off: (u32, u32),
+    pub(super) clip: (i32, i32, i32, i32),
+    pub(super) off: (i32, i32),
+    pub(super) set_mask: u16,
+    pub(super) check_mask: bool,
     /// Lignes à ne pas dessiner (entrelacé) : parité, −1 aucune.
     pub skip: i32,
     /// Transfert processeur → VRAM en cours.
@@ -23,7 +23,7 @@ pub struct Raster {
     lut: Box<[[u8; 512]; 17]>,
     /// Palette de la dernière primitive texturée.
     clut: [u16; 256],
-    clut_key: u32,
+    pub(super) clut_key: u32,
     /// Palette utilisée par les lignes : couleur (modulée ou non), bit 16 : pas transparente.
     pal: [u32; 256],
     /// Palette et couleur de modulation de `pal`.
@@ -32,20 +32,20 @@ pub struct Raster {
 
 #[derive(Clone, Copy, Default)]
 pub struct Xfer {
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-    at: u32,
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) w: u32,
+    pub(super) h: u32,
+    pub(super) at: u32,
 }
 
 #[derive(Clone, Copy, Default)]
-struct Vert {
-    x: i32,
-    y: i32,
-    c: u32,
-    u: u32,
-    v: u32,
+pub(super) struct Vert {
+    pub(super) x: i32,
+    pub(super) y: i32,
+    pub(super) c: u32,
+    pub(super) u: u32,
+    pub(super) v: u32,
 }
 
 /// Valeurs interpolées (bits 24-31 : partie entière).
@@ -71,7 +71,7 @@ impl Grad {
 
 const DITHER: [[i32; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
 
-fn sext11(v: i32) -> i32 {
+pub(super) fn sext11(v: i32) -> i32 {
     (v << 21) >> 21
 }
 
@@ -286,7 +286,7 @@ impl Raster {
         }
     }
 
-    fn vertex(&self, w: u32) -> (i32, i32) {
+    pub(super) fn vertex(&self, w: u32) -> (i32, i32) {
         (sext11(w as i32) + self.off.0, sext11((w >> 16) as i32) + self.off.1)
     }
 
