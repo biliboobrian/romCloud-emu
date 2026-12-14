@@ -317,6 +317,27 @@ impl Bus {
         }
     }
 
+    /// Lecture de `n` octets de code à la suite : le temps de chacun, le dernier reste sur le bus.
+    pub fn fetch(&mut self, first: u32, n: u32) {
+        let a = first & 0xFFFF;
+        // Même vitesse pour tous (cartouche ou mémoire), sans passer de repère de la ligne : un seul pas.
+        if (a >= 0x8000 || first & 0x40_0000 != 0) && a + n <= 0x1_0000 {
+            let t = self.speed(first) * n;
+            let (h, to) = (self.hpos, self.hpos + t);
+            if to < LINE_CYCLES && (h < HBLANK_START) == (to < HBLANK_START) {
+                self.tick(t);
+                self.open_bus = self.peek(first + n - 1);
+                return;
+            }
+        }
+        for i in 0..n {
+            let a = (first & 0xFF_0000) | (first.wrapping_add(i) & 0xFFFF);
+            let s = self.speed(a);
+            self.tick(s);
+            self.open_bus = self.peek(a);
+        }
+    }
+
     /// Lecture sans effet sur le temps (DMA, recompilateur).
     pub fn peek(&mut self, addr: u32) -> u8 {
         let bank = (addr >> 16) as u8;

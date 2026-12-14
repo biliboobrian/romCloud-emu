@@ -96,10 +96,7 @@ extern "C" fn h_idle(s: *mut Snes) -> u32 {
     0
 }
 extern "C" fn h_fetch(s: *mut Snes, first: u32, n: u32) -> u32 {
-    let bus = &mut snes(s).bus;
-    for i in 0..n {
-        bus.read((first & 0xFF_0000) | (first.wrapping_add(i) & 0xFFFF));
-    }
+    snes(s).bus.fetch(first, n);
     0
 }
 extern "C" fn h_adc_sbc(a: u32, p: u32, v: u32, sbc: u32) -> u32 {

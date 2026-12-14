@@ -88,7 +88,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u8, pb: u8, pc: u16, fla
     let sig2 = mk(&mut b, &[I64, I32, I32]);
     let sig_adc = mk(&mut b, &[I32, I32, I32, I32]);
     let vars: [Variable; 7] = std::array::from_fn(|_| b.declare_var(I32));
-    let mut e = Emitter { b, code, ctx, vars, sig0, sig1, sig2, sig_adc, pb, pc, f: flags, start_e: flags.e, sync_offset, successors: Vec::new() };
+    let mut e = Emitter { b, code, ctx, vars, sig0, sig1, sig2, sig_adc, pb, pc, f: flags, start_e: flags.e, sync_offset, successors: Vec::new(), pending: None };
     e.load_state();
     let start = ((pb as u32) << 16) | pc as u32;
     let mut end = start;
@@ -102,6 +102,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u8, pb: u8, pc: u16, fla
         }
         count += 1;
         let open = e.instr();
+        e.flush();
         end = end.max(e.addr24(e.pc));
         if !open {
             break;
@@ -137,6 +138,8 @@ struct Emitter<'a, 'c> {
     start_e: bool,
     sync_offset: i32,
     successors: Vec<(u32, Flags)>,
+    /// Lecture de code pas encore émise (premier octet, nombre) : les octets voisins partent en un appel.
+    pending: Option<(u32, u32)>,
 }
 
 impl Emitter<'_, '_> {
@@ -228,6 +231,7 @@ impl Emitter<'_, '_> {
     }
     /// Sortie vers `pc` (banque `pb` si donnée, sinon celle du bloc).
     fn exit(&mut self, pc: Value, pb: Option<Value>) {
+        self.flush();
         self.store_state();
         let fl = MemFlagsData::trusted();
         self.b.ins().istore16(fl, pc, self.ctx, o::PC);
@@ -244,6 +248,7 @@ impl Emitter<'_, '_> {
     }
     /// Après une instruction : sortie si le bus demande la main (interruption, code réécrit).
     fn check_sync(&mut self) {
+        self.flush();
         let s = self.b.ins().uload8(I32, MemFlagsData::trusted(), self.ctx, self.sync_offset);
         let out = self.b.create_block();
         let cont = self.b.create_block();
@@ -257,7 +262,16 @@ impl Emitter<'_, '_> {
 
     // --- Bus ---
 
+    /// Émet la lecture de code en attente : avant tout autre accès au bus et tout branchement.
+    fn flush(&mut self) {
+        if let Some((first, n)) = self.pending.take() {
+            let (first, count) = (self.k(first), self.k(n));
+            let p = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::HELPERS + 8 * H_FETCH as i32);
+            self.b.ins().call_indirect(self.sig2, p, &[self.ctx, first, count]);
+        }
+    }
     fn call(&mut self, sig: SigRef, index: usize, args: &[Value]) -> Value {
+        self.flush();
         let p = self.b.ins().load(I64, MemFlagsData::trusted(), self.ctx, o::HELPERS + 8 * index as i32);
         let call = self.b.ins().call_indirect(sig, p, args);
         self.b.inst_results(call)[0]
@@ -281,6 +295,7 @@ impl Emitter<'_, '_> {
     fn idle_if(&mut self, c: Value) {
         let yes = self.b.create_block();
         let cont = self.b.create_block();
+        self.flush();
         self.b.ins().brif(c, yes, &[], cont, &[]);
         self.b.switch_to_block(yes);
         self.idle();
@@ -293,10 +308,15 @@ impl Emitter<'_, '_> {
             let a = self.addr24(self.pc.wrapping_add(i as u16));
             v |= ((self.code)(a) as u32) << (8 * i);
         }
-        let first = self.k(self.addr24(self.pc));
-        let count = self.k(n);
-        let (ctx, s) = (self.ctx, self.sig2);
-        self.call(s, H_FETCH, &[ctx, first, count]);
+        let first = self.addr24(self.pc);
+        self.pending = match self.pending {
+            // À la suite de la lecture en attente (même banque, compteur sur 16 bits).
+            Some((f, m)) if first == (f & 0xFF_0000) | (f.wrapping_add(m) & 0xFFFF) => Some((f, m + n)),
+            _ => {
+                self.flush();
+                Some((first, n))
+            }
+        };
         self.pc = self.pc.wrapping_add(n as u16);
         v
     }
@@ -756,6 +776,7 @@ impl Emitter<'_, '_> {
             Some(t) => {
                 let yes = self.b.create_block();
                 let no = self.b.create_block();
+                self.flush();
                 self.b.ins().brif(t, yes, &[], no, &[]);
                 self.b.switch_to_block(yes);
                 self.idle();
@@ -1142,6 +1163,7 @@ impl Emitter<'_, '_> {
                 self.b.ins().istore8(fl, c, self.ctx, o::E);
                 let em = self.b.create_block();
                 let nat = self.b.create_block();
+                self.flush();
                 self.b.ins().brif(c, em, &[], nat, &[]);
                 // Devenu émulation : pile en page 1, M et X à 1, index sur 8 bits.
                 self.b.switch_to_block(em);
@@ -1367,6 +1389,7 @@ impl Emitter<'_, '_> {
                 let again = self.pc.wrapping_sub(3);
                 let lp = self.b.create_block();
                 let done = self.b.create_block();
+                self.flush();
                 self.b.ins().brif(more, lp, &[], done, &[]);
                 self.b.switch_to_block(lp);
                 self.exit_const(again);
