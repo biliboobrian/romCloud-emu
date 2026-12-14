@@ -240,6 +240,9 @@ impl GpuRaster {
 
     /// Commande dessinée par raster.rs sur la VRAM ramenée, zone `rect` renvoyée.
     fn fallback(&mut self, r: &mut Raster, w: &[u32], rect: Wrap) {
+        if self.verbose {
+            super::log(&format!("[psx] en logiciel : {} (page {:04x}, zone {rect:?})", w.iter().map(|x| format!("{x:08x}")).collect::<Vec<_>>().join(" "), r.page));
+        }
         self.flush(r);
         self.download(r, 0, 0, 1024, 512);
         r.clut_key = u32::MAX;
@@ -287,6 +290,12 @@ impl GpuRaster {
         let (ww, h) = (((w[3] & 0xFFFF).wrapping_sub(1) & 1023) + 1, ((w[3] >> 16).wrapping_sub(1) & 511) + 1);
         let src = (w[1] & 1023, w[1] >> 16 & 511, ww, h);
         let dst = (w[2] & 1023, w[2] >> 16 & 511, ww, h);
+        if (src.0, src.1) == (dst.0, dst.1) {
+            // Sur place (pose ou essai du bit de masque) : chaque pixel ne lit que lui-même.
+            self.claim(r, &[], dst);
+            self.emit(COPY, dst, Self::mask_flags(r) | F_SEMI, &[0], false, None);
+            return;
+        }
         if !self.claim(r, &[src], dst) {
             // Source et destination se recouvrent : ordre de recopie de la console, en logiciel.
             self.fallback(r, w, dst);

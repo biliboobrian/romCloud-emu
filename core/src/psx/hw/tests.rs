@@ -139,7 +139,7 @@ fn scene(r: &mut Rng, f: &Fam) -> Vec<Step> {
         s.push(Step::Cmd(vec![0xE200_0000 | win]));
         s.push(Step::Cmd(vec![0xE300_0000 | c.0 as u32 | (c.1 as u32) << 10]));
         s.push(Step::Cmd(vec![0xE400_0000 | c.2 as u32 | (c.3 as u32) << 10]));
-        let off = match r.below(if f.wild { 6 } else { 3 }) {
+        let off = match r.below(if f.wild { 4 } else { 3 }) {
             0 => (0, 0),
             1 | 2 => (r.below(32) as i32 - 8, r.below(32) as i32 - 8),
             _ => (r.below(2048) as i32 - 1024, r.below(2048) as i32 - 1024),
@@ -228,7 +228,9 @@ fn scene(r: &mut Rng, f: &Fam) -> Vec<Step> {
             let (ww, h) = if r.below(10) == 0 { (r.below(1025), r.below(513)) } else { (1 + r.below(150), 1 + r.below(90)) };
             let src = (r.below(1024), r.below(512));
             // Destination quelconque, ou proche de la source (recouvrement : ordre de recopie de la console).
-            let dst = if r.below(4) == 0 { ((src.0 + r.below(60)).wrapping_sub(30) & 1023, (src.1 + r.below(40)).wrapping_sub(20) & 511) } else { (r.below(1024), r.below(512)) };
+            let dst = if r.below(8) == 0 {
+                src
+            } else if r.below(4) == 0 { ((src.0 + r.below(60)).wrapping_sub(30) & 1023, (src.1 + r.below(40)).wrapping_sub(20) & 511) } else { (r.below(1024), r.below(512)) };
             s.push(Step::Cmd(vec![0x8000_0000, src.0 | src.1 << 16, dst.0 | dst.1 << 16, ww | h << 16]));
         } else {
             let (ww, h) = (1 + r.below(70), 1 + r.below(40));

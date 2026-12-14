@@ -61,6 +61,8 @@ pub struct GpuRaster {
     /// Transfert en cours pas encore rangé : premier pixel et place de ses données (en pixels).
     pend: Option<(u32, u32)>,
     pub st: Stats,
+    /// Essais (PSX_GPU_LOG) : commandes dessinées en logiciel.
+    verbose: bool,
     cache: Option<(wgpu::PipelineCache, std::path::PathBuf)>,
 }
 
@@ -182,6 +184,7 @@ impl GpuRaster {
             lists: Vec::new(),
             pend: None,
             st: Stats::default(),
+            verbose: std::env::var_os("PSX_GPU_LOG").is_some(),
             cache: cache.map(|c| (c.0, c.1)),
             device,
             queue,

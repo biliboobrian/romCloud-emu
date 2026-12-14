@@ -112,7 +112,10 @@ fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
                 continue;
             }
             var v = 0u;
-            if kind == 4u {
+            if kind == 4u && (fl & 1u) != 0u {
+                // Copie sur place.
+                v = px;
+            } else if kind == 4u {
                 let s = prims[p + 2u];
                 let sx = ((s & 1023u) + cx) & 1023u;
                 let sy = (((s >> 10u) & 511u) + cy) & 511u;
