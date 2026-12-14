@@ -592,7 +592,7 @@ impl Bus {
         } else if (0x60..0x70).contains(&bank) {
             return bitmap(self, addr as usize & 0xF_FFFF);
         }
-        self.chip().rom_offset(bank, a).map_or(0, |o| self.rom[o % self.rom.len()])
+        self.chip().rom_offset(bank, a).map_or(0, |o| self.rom[if o < self.rom.len() { o } else { o % self.rom.len() }])
     }
 
     pub fn sa1_poke(&mut self, addr: u32, v: u8) {
@@ -673,6 +673,16 @@ impl Bus {
 pub struct Sa1Bus<'a>(pub &'a mut Bus);
 
 impl Sa1Bus<'_> {
+    /// Temps de `n` lectures de code dans la cartouche.
+    #[inline]
+    pub fn rom_time(&mut self, n: u32) {
+        self.0.sa1.as_mut().unwrap().clock += 2 * n as u64;
+    }
+    /// Temps d'une lecture de code, sans la lecture.
+    #[inline]
+    pub fn fetch_time(&mut self, addr: u32) {
+        self.tick(addr);
+    }
     #[inline]
     fn tick(&mut self, addr: u32) {
         let slow = if addr & 0x40_0000 != 0 { addr < 0x70_0000 } else { addr & 0xE000 == 0x6000 };

@@ -188,7 +188,7 @@ impl Bus {
     fn rom_offset(&self, bank: u8, a: u16) -> Option<usize> {
         let len = self.rom.len();
         if let Some(s) = &self.sa1 {
-            return s.rom_offset(bank, a).map(|o| o % len);
+            return s.rom_offset(bank, a).map(|o| if o < len { o } else { o % len });
         }
         if let Some(s) = &self.sdd1 {
             if bank >= 0xC0 {
@@ -204,7 +204,7 @@ impl Bus {
             Mapping::LoRom => {
                 if a >= 0x8000 || (bank & 0x7F >= 0x40 && bank & 0x7F < 0x70 && bank < 0x7E) || bank >= 0xC0 {
                     let o = ((bank as usize & 0x7F) << 15) | (a as usize & 0x7FFF);
-                    Some(o % len)
+                    Some(if o < len { o } else { o % len })
                 } else {
                     None
                 }
@@ -212,7 +212,7 @@ impl Bus {
             Mapping::HiRom => {
                 if bank & 0x7F >= 0x40 || a >= 0x8000 {
                     let o = ((bank as usize & 0x3F) << 16) | a as usize;
-                    Some(o % len)
+                    Some(if o < len { o } else { o % len })
                 } else {
                     None
                 }

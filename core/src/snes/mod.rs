@@ -132,8 +132,20 @@ extern "C" fn h1_idle(c: *mut Cpu) -> u32 {
 }
 extern "C" fn h1_fetch(c: *mut Cpu, first: u32, n: u32) -> u32 {
     let mut bus = Sa1Bus(&mut sa1m(c).bus);
+    let a = first & 0xFFFF;
+    // Cartouche, sans passer la fin de la banque : deux cycles par octet.
+    if (first >= 0xC0_0000 || (first & 0x40_0000 == 0 && a >= 0x8000)) && a + n <= 0x1_0000 {
+        bus.rom_time(n);
+        return 0;
+    }
     for i in 0..n {
-        bus.read((first & 0xFF_0000) | (first.wrapping_add(i) & 0xFFFF));
+        let a = (first & 0xFF_0000) | (first.wrapping_add(i) & 0xFFFF);
+        // Seul le temps compte, sauf sur les registres, dont la lecture a des effets.
+        if a & 0x40_0000 == 0 && a & 0xFE00 == 0x2200 {
+            bus.read(a);
+        } else {
+            bus.fetch_time(a);
+        }
     }
     0
 }
