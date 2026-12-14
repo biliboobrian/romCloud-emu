@@ -1,7 +1,12 @@
 //! Essais du dessin par le processeur graphique : les mêmes scènes passent par le dessin logiciel et par lui,
 //! et les surfaces relues se comparent. Sans adaptateur utilisable, les essais passent sans rien faire.
-//! WIIU_GPU_FAUTE=n : faute volontaire (1 composantes permutées, 2 sens des faces, 3 découpe décalée,
-//! 4 référence de gabarit, 5 constantes du dessin précédent).
+//! WIIU_GPU_FAUTE=n : faute volontaire, et essais qui la voient :
+//! 1 rouge et bleu permutés (tous sauf `reproductible`), 2 sens des faces (`profondeur_et_gabarit`,
+//! `melange_des_deux_dessins` : gabarit à deux faces), 3 découpe décalée (tous sauf `reproductible`),
+//! 4 référence de gabarit (`essais_de_la_chaine`, `profondeur_et_gabarit`, `melange_des_deux_dessins`),
+//! 5 constantes du dessin précédent (`unies`, `degrades`, `melanges`, `formats`, `profondeur_et_gabarit`,
+//! `melange_des_deux_dessins`).
+//! WIIU_DIAG=famille,scène : détail d'une scène (essai `diag`).
 use super::{Hw, Opts};
 use crate::wiiu::gpu::Gpu;
 use crate::wiiu::mem::Mem;
@@ -549,6 +554,31 @@ fn echelles() {
             let (n, d) = diff((26, 0), &a.c, &b.c, false);
             assert!(n == 0 && b.hw > 0, "échelle {k}, scène {seed} : {n} éléments différents, écart {d}");
         }
+    }
+}
+
+/// Changement d'échelle en cours de route : les surfaces repassent par l'hôte et le dessin continue par-dessus.
+#[test]
+fn changement_d_echelle() {
+    let Some(h) = hw() else { return };
+    if h.max_k < 2 {
+        return;
+    }
+    let f = Fam { tex: 1, ..Default::default() };
+    let (mut sa, mut sb) = (side(None), side(Some(h)));
+    for seed in 0..40 {
+        let go = |g: &mut Gpu, m: &Mem| {
+            g.set_scale(1);
+            scene(g, m, seed, &f);
+            g.set_scale(2);
+            scene(g, m, seed + 1000, &f);
+            g.set_scale(1);
+            scene(g, m, seed + 2000, &f);
+        };
+        let a = run(&mut sa, &f, &go);
+        let b = run(&mut sb, &f, &go);
+        let (n, d) = diff((26, 0), &a.c, &b.c, false);
+        assert!(n == 0 && b.hw > 0, "scène {seed} : {n} éléments différents, écart {d}");
     }
 }
 
