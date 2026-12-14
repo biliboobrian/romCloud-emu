@@ -20,7 +20,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use self::pipes::{Pipes, COLOR, Z16, Z24};
+use self::pipes::{Pipes, COLOR, Z16};
 use self::shader::*;
 use super::raster::{swizzle, Draw, Surface, Tex, Vertex};
 use crate::gpu_view::GpuView;
@@ -33,10 +33,12 @@ pub struct Opts {
     pub api: u8,
     /// Sans profondeur bornée par le matériel (essai du repli : profondeur écrite par le programme).
     pub no_clamp: bool,
+    /// Sans profondeur en flottants avec stencil (essai du repli : 24 bits du matériel).
+    pub no_float: bool,
 }
 
 impl Opts {
-    /// XBOX_GPU_API (vulkan, dx12), XBOX_GPU_OPTS (noclamp).
+    /// XBOX_GPU_API (vulkan, dx12), XBOX_GPU_OPTS (noclamp, nofloat).
     pub fn from_env() -> Opts {
         let mut o = Opts::default();
         match std::env::var("XBOX_GPU_API").as_deref() {
@@ -44,7 +46,9 @@ impl Opts {
             Ok("dx12") => o.api = 2,
             _ => {}
         }
-        o.no_clamp = std::env::var("XBOX_GPU_OPTS").is_ok_and(|v| v.split(',').any(|w| w == "noclamp"));
+        let has = |n: &str| std::env::var("XBOX_GPU_OPTS").is_ok_and(|v| v.split(',').any(|w| w == n));
+        o.no_clamp = has("noclamp");
+        o.no_float = has("nofloat");
         o
     }
 }
@@ -166,6 +170,8 @@ pub struct Gpu {
     k: u32,
     max_dim: u32,
     clamp_ok: bool,
+    /// Format de la profondeur sur 24 bits avec stencil.
+    z24: wgpu::TextureFormat,
     ualign: usize,
     enc: Option<wgpu::CommandEncoder>,
     verts: Vec<u8>,
@@ -268,7 +274,7 @@ impl Gpu {
         }
         let f = adapter.features();
         let want = |x: wgpu::Features| if f.contains(x) { x } else { wgpu::Features::empty() };
-        let features = want(wgpu::Features::PIPELINE_CACHE) | if o.no_clamp { wgpu::Features::empty() } else { want(wgpu::Features::DEPTH_CLIP_CONTROL) };
+        let features = want(wgpu::Features::PIPELINE_CACHE) | if o.no_float { wgpu::Features::empty() } else { want(wgpu::Features::DEPTH32FLOAT_STENCIL8) } | if o.no_clamp { wgpu::Features::empty() } else { want(wgpu::Features::DEPTH_CLIP_CONTROL) };
         let limits = adapter.limits();
         if limits.max_texture_dimension_2d < 2048 {
             return Err("processeur graphique trop limité".into());
@@ -317,7 +323,8 @@ impl Gpu {
         let dummy_z = tex2d(d, 1, 1, 1, Z16, tb).create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
         let dummy_u = tex2d(d, 1, 1, 1, wgpu::TextureFormat::R32Uint, tb).create_view(&Default::default());
         let clamp_ok = features.contains(wgpu::Features::DEPTH_CLIP_CONTROL);
-        let pipes = Pipes::new(d, &info, layout, features.contains(wgpu::Features::PIPELINE_CACHE), dir, clamp_ok as u32);
+        let z24 = if features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) { wgpu::TextureFormat::Depth32FloatStencil8 } else { wgpu::TextureFormat::Depth24PlusStencil8 };
+        let pipes = Pipes::new(d, &info, layout, features.contains(wgpu::Features::PIPELINE_CACHE), dir, clamp_ok as u32 | (o.no_float as u32) << 1, z24);
         Ok(Box::new(Gpu {
             name: format!("{} ({:?})", info.name, info.backend),
             instance,
@@ -327,6 +334,7 @@ impl Gpu {
             k: 1,
             max_dim,
             clamp_ok,
+            z24,
             ualign,
             enc: None,
             verts: Vec::new(),
@@ -503,12 +511,6 @@ impl Gpu {
         if let Some(i) = self.surfs.iter().position(|q| q.depth == depth && q.addr == addr && q.pitch == pitch && q.fmt == fmt && q.w == w && q.h == h && q.swizzled == s.swizzled && (!s.swizzled || (q.log_w == s.log_w && q.log_h == s.log_h))) {
             return i;
         }
-        // Mémoire bornée : les surfaces les plus anciennes repartent en mémoire.
-        while self.surfs.len() >= 12 {
-            let cur = self.pass.as_ref().map(|p| (p.c, p.z));
-            let Some(old) = (0..self.surfs.len()).filter(|&i| cur.is_none_or(|(c, z)| i != c && Some(i) != z)).min_by_key(|&i| self.surfs[i].used) else { break };
-            self.drop_surf(old);
-        }
         let k = self.k;
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
         let format = if !depth {
@@ -516,7 +518,7 @@ impl Gpu {
         } else if fmt == 1 {
             Z16
         } else {
-            Z24
+            self.z24
         };
         let tex = tex2d(&self.device, w * k, h * k, 1, format, if depth { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING } else { usage });
         let view = tex.create_view(&Default::default());
@@ -575,7 +577,7 @@ impl Gpu {
                 self.download(j);
             }
         }
-        if !overwrite && (!self.surfs[i].valid || self.zone_hash(i) != self.surfs[i].mem_hash) {
+        if !overwrite && (!self.surfs[i].valid || self.zone_hash(i) != self.surfs[i].mem_hash) && self.fault != 4 {
             self.upload(i);
         }
         self.surfs[i].gpu_new = true;
@@ -590,7 +592,8 @@ impl Gpu {
         use wgpu::{CompareFunction as C, StencilOperation as S};
         let none = wgpu::StencilFaceState::IGNORE;
         let ds = |format, write: bool, stencil: wgpu::StencilState| Some(wgpu::DepthStencilState { format, depth_write_enabled: Some(write), depth_compare: Some(C::Always), stencil, bias: Default::default() });
-        let zf = |kind: u32| if kind == 1 { Z16 } else { Z24 };
+        let z24 = self.z24;
+        let zf = move |kind: u32| if kind == 1 { Z16 } else { z24 };
         // 0 relecture de l'image, 1 de la profondeur, 2 renvoi de l'image, 3-4 de la profondeur (16, 24 bits),
         // 8-15 d'un bit du stencil ; 0x100 | masque | profondeur << 4 | écritures << 6 : effacement.
         let (module, layout, fs, color, depth): (_, _, &str, Option<wgpu::ColorWrites>, Option<wgpu::DepthStencilState>) = match id {
@@ -600,7 +603,7 @@ impl Gpu {
             3 | 4 => (&self.util_mod, &self.util_layout, "up_z", None, ds(zf(id - 2), true, Default::default())),
             8..=15 => {
                 let face = wgpu::StencilFaceState { compare: C::Always, fail_op: S::Keep, depth_fail_op: S::Keep, pass_op: S::Replace };
-                (&self.util_mod, &self.util_layout, "up_s", None, ds(Z24, false, wgpu::StencilState { front: face, back: face, read_mask: 0xFF, write_mask: 1 << (id - 8) }))
+                (&self.util_mod, &self.util_layout, "up_s", None, ds(self.z24, false, wgpu::StencilState { front: face, back: face, read_mask: 0xFF, write_mask: 1 << (id - 8) }))
             }
             _ => {
                 let mut w = wgpu::ColorWrites::empty();
@@ -901,10 +904,14 @@ impl Gpu {
 
     /// Passe sur cette surface (la passe en cours si c'est la même).
     fn target(&mut self, s: &Surface, zeta: bool, use_z: bool, over_c: bool, over_z: bool) {
+        // Mémoire bornée : les surfaces les plus anciennes repartent en mémoire.
+        while self.surfs.len() >= 12 {
+            let cur = self.pass.as_ref().map(|p| (p.c, p.z));
+            let Some(old) = (0..self.surfs.len()).filter(|&i| cur.is_none_or(|(c, z)| i != c && Some(i) != z)).min_by_key(|&i| self.surfs[i].used) else { break };
+            self.drop_surf(old);
+        }
         let c = self.surf_index(false, s);
         let z = zeta.then(|| self.surf_index(true, s));
-        // `surf_index` peut avoir retiré des surfaces : numéros relus.
-        let c = if zeta { self.surf_index(false, s) } else { c };
         if !self.pass.as_ref().is_some_and(|p| p.c == c && p.z == z) {
             self.end_pass();
         }
@@ -987,6 +994,7 @@ impl Gpu {
                 0x800B | 0xF005 => 4,
                 _ => 0,
             };
+            let (sf, df) = if self.fault == 3 && sf == 4 { (5, df) } else { (sf, df) };
             b |= B_ON | sf << B_SF_SHIFT | df << B_DF_SHIFT | eq << B_EQ_SHIFT;
             flags |= 3 << F_QUANT_SHIFT;
         } else {
@@ -1018,6 +1026,9 @@ impl Gpu {
         if has_zeta {
             if d.depth_test {
                 dk = d.depth_func & 7;
+                if self.fault == 1 && dk == 1 {
+                    dk = 3;
+                }
                 if d.depth_write {
                     dk |= D_WRITE;
                 }
@@ -1036,6 +1047,7 @@ impl Gpu {
                 if (discard && (ops[0] != 0 || ops[1] != 0)) || d.st_ref & d.st_mask & !0xFF != 0 {
                     return None;
                 }
+                let ops = if self.fault == 5 { [ops[0], ops[2], ops[1]] } else { ops };
                 dk |= D_STENCIL | (d.st_func & 7) << D_SFUNC_SHIFT | ops[0] << D_OPS_SHIFT | ops[1] << (D_OPS_SHIFT + 3) | ops[2] << (D_OPS_SHIFT + 6);
                 k[K_SMASK] = d.st_mask & 0xFF | (d.st_wmask & 0xFF) << 8;
             }
@@ -1064,7 +1076,8 @@ impl Gpu {
         let mut u = [0u8; UNI];
         let f = |u: &mut [u8; UNI], at: usize, v: &[f32]| u[at..at + 4 * v.len()].copy_from_slice(bytemuck::cast_slice(v));
         let w = |u: &mut [u8; UNI], at: usize, v: &[u32]| u[at..at + 4 * v.len()].copy_from_slice(bytemuck::cast_slice(v));
-        let zmax = if s.zeta_fmt == 1 { 65535.0 } else { 16_777_215.0 };
+        // Profondeur divisée par une puissance de deux : exacte en flottants, relue de même.
+        let zmax: f32 = if s.zeta_fmt == 1 { 1.0 / 65536.0 } else { 1.0 / 16_777_216.0 };
         let zmode = if !(use_z && d.depth_test) {
             1.0
         } else if key[K_FLAGS] & F_ZFRAG != 0 {
@@ -1088,10 +1101,11 @@ impl Gpu {
             f(&mut u, 320 + 16 * st, &t.border);
             let (tw, th) = (t.tex.w as f32, t.tex.h as f32);
             f(&mut u, 512 + 16 * st, &if t.tex.linear_coord { [1.0, 1.0, tw, th] } else { [tw, th, tw, th] });
-            w(&mut u, 576 + 16 * st, &[t.wrap[0], t.wrap[1], t.smooth as u32, t.alpha_kill as u32 | t.tex.faces << 8]);
+            w(&mut u, 576 + 16 * st, &[if self.fault == 2 { t.wrap[1] } else { t.wrap[0] }, t.wrap[1], t.smooth as u32, t.alpha_kill as u32 | t.tex.faces << 8]);
             ids[st] = self.tex_view(&t.tex);
         }
         let func = if d.alpha_test { d.alpha_func & 7 } else { 7 };
+        let func = if self.fault == 6 && func == 4 { 1 } else { func };
         w(&mut u, 640, &[func, (d.alpha_ref * 255.0 + 0.5) as u32, d.fog as u32, d.clips.len() as u32 | (d.clip_exclude as u32) << 8]);
         w(&mut u, 656, &[self.k, 0, 0, 0]);
         let mut sc = [0, 0, s.w as u32, s.h as u32];
@@ -1174,7 +1188,7 @@ impl Gpu {
         self.room(0);
         self.target(s, zok, do_z, over_c, over_z);
         let px = pixel_to(s.color_fmt, color);
-        let zf = if z16 { (zeta & 0xFFFF) as f32 / 65535.0 } else { (zeta >> 8) as f32 / 16_777_215.0 };
+        let zf = if z16 { (zeta & 0xFFFF) as f32 / 65536.0 } else { (zeta >> 8) as f32 / 16_777_216.0 };
         let (zw, sw) = (do_z && v & 1 != 0, do_z && !z16 && v & 2 != 0);
         let p = self.pass.as_mut().unwrap();
         if full && p.cmds.is_empty() && (cmask == 15 || cmask == 0) {
@@ -1281,6 +1295,14 @@ impl Gpu {
         self.pass = None;
         self.surfs.clear();
         self.k = k;
+    }
+    /// Essais : surfaces et textures oubliées sans revenir en mémoire.
+    pub fn forget(&mut self) {
+        self.flush();
+        self.surfs.clear();
+        self.texs.clear();
+        self.tex_bgs.clear();
+        self.guards.clear();
     }
     pub fn scale(&self) -> u32 {
         self.k

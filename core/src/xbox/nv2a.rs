@@ -424,7 +424,7 @@ impl Nv2a {
         }
     }
 
-    fn kelvin(&mut self, m: u32, v: u32) {
+    pub(in crate::xbox) fn kelvin(&mut self, m: u32, v: u32) {
         let i = (m / 4) as usize;
         match m {
             0x100 => {

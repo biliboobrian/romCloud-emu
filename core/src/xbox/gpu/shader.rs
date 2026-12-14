@@ -198,11 +198,11 @@ fn vs(v: VIn) -> VOut {
     let w = v.pos.w;
     var z = 0.5;
     if u.vp.w == 0.0 {
-        z = v.pos.z / u.vp.z;
+        z = v.pos.z * u.vp.z;
     }
     o.zf = z;
     if u.vp.w == 2.0 {
-        o.zf = v.pos.z / u.vp.z;
+        o.zf = v.pos.z * u.vp.z;
     }
     o.pos = vec4<f32>((v.pos.x * u.vp.x - 1.0) * w, (1.0 - v.pos.y * u.vp.y) * w, z * w, w);
     o.d = v.d;
@@ -508,10 +508,10 @@ fn read_z(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let at = vec2<i32>(pos.xy) * k + vec2<i32>(k / 2);
     let d = textureLoad(dep, at, 0);
     if p.b.y == 1u {
-        let v = u32(round(d * 65535.0));
+        let v = min(u32(round(d * 65536.0)), 65535u);
         return vec4<f32>(f32(v & 255u), f32(v >> 8u), 0.0, 0.0) / 255.0;
     }
-    let v = u32(round(d * 16777215.0));
+    let v = min(u32(round(d * 16777216.0)), 16777215u);
     let s = textureLoad(sten, at, 0).x;
     return vec4<f32>(f32(s & 255u), f32(v & 255u), f32((v >> 8u) & 255u), f32(v >> 16u)) / 255.0;
 }
@@ -526,9 +526,9 @@ fn up_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
     let k = i32(p.b.x);
     let v = textureLoad(srcu, vec2<i32>(pos.xy) / k, 0).x;
     if p.b.y == 1u {
-        return f32(v & 0xFFFFu) / 65535.0;
+        return f32(v & 0xFFFFu) * (1.0 / 65536.0);
     }
-    return f32(v >> 8u) / 16777215.0;
+    return f32(v >> 8u) * (1.0 / 16777216.0);
 }
 @fragment
 fn up_s(@builtin(position) pos: vec4<f32>) {
