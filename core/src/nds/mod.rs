@@ -973,7 +973,7 @@ impl Machine for Nds {
     fn stats(&self) -> String {
         let a = &self.cpu;
         format!(
-            "DS « {} » : {} images, BIOS {} ; blocs exécutés ARM9 {} ARM7 {}, {} traduits, {} relus ; cycles ARM9 {:.1} M, ARM7 {:.1} M ; PC {:08X} / {:08X} ; 3D : {} échanges, {} images, {} polygones ; DISPCNT {:02X?} {:02X?}{}{}",
+            "DS « {} » : {} images, BIOS {} ; blocs exécutés ARM9 {} ARM7 {}, {} traduits, {} relus ; cycles ARM9 {:.1} M, ARM7 {:.1} M ; PC {:08X} / {:08X} ; 3D : {} échanges, {} images, {} polygones{} ; DISPCNT {:02X?} {:02X?}{}{}",
             self.title,
             self.frames,
             if self.hle[0] || self.hle[1] { "remplacé" } else { "de la console" },
@@ -988,6 +988,7 @@ impl Machine for Nds {
             self.sys.gx.swaps,
             self.raster.rendered,
             self.sys.gx.ready.len(),
+            self.gpu3d.as_ref().map_or(String::new(), |g| format!(", dessin par {}{}", g.name, if self.prof.is_some() { format!(" ({})", g.stats()) } else { String::new() })),
             &self.sys.gpu.regs[0][..4],
             &self.sys.gpu.regs[1][..4],
             if self.sys.cart_ready != NEVER { " (carte occupée)" } else { "" },

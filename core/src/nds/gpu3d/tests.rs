@@ -37,6 +37,14 @@ impl Rng {
     }
 }
 
+/// NDS_GPU_SOAK=n : n fois plus de scènes, d'autres graines (essai long, à la demande).
+fn soak(seed: u64, count: usize) -> (u64, usize) {
+    match std::env::var("NDS_GPU_SOAK").ok().and_then(|v| v.parse::<u64>().ok()) {
+        Some(n) if n > 1 => (seed.wrapping_mul(0x9E37_79B9_7F4A_7C15 ^ n) | 1, count * n as usize),
+        _ => (seed, count),
+    }
+}
+
 fn opts() -> Opts {
     let mut o = Opts::from_env();
     o.fault = std::env::var("NDS_GPU_FAULT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -174,6 +182,7 @@ fn compare(c: &mut Core, sw: &mut Raster, polys: &[Poly], regs: &RenderRegs, vra
 }
 
 fn random_scenes(seed: u64, count: usize, max_polys: u32) {
+    let (seed, count) = soak(seed, count);
     let mut r = Rng(seed);
     let mut vram = vec![0u8; TEX + PAL];
     let mut drawn = 0;
@@ -281,6 +290,7 @@ fn geometry_scene(r: &mut Rng, wbuffer: bool, kind: u32) -> (Vec<Poly>, RenderRe
 }
 
 fn geometry_scenes(seed: u64, count: usize, kind: u32) {
+    let (seed, count) = soak(seed, count);
     let mut r = Rng(seed);
     let mut vram = vec![0u8; TEX + PAL];
     let mut drawn = 0;
@@ -411,5 +421,91 @@ fn echelles() {
             }
             let _ = base;
         }
+    });
+}
+
+// --- Composition ---
+
+/// État au hasard des deux moteurs 2D (fonds, objets, fenêtres, mélanges, luminosité) avec la 3D en BG0 du
+/// moteur A : la composition refaite par le processeur graphique doit rendre l'image du moteur 2D au bit
+/// près, à l'échelle 1 comme aux échelles 2 et 4 quand la couche 3D fine est l'agrandissement de l'originale.
+#[test]
+fn composition() {
+    use super::super::gpu2d::Gpu;
+    use super::super::mem::{Mem, ZERO};
+    let mut r = Rng(0xC0_3905E);
+    let mut roles = [0usize; 7];
+    with_core(|c, _| {
+        let view = c.view();
+        for n in 0..60 {
+            let mut m = Mem::new();
+            r.bytes(m.bytes_mut());
+            m.bytes_mut()[ZERO as usize..ZERO as usize + 0x4000].fill(0);
+            // Banques A-D : fonds et objets du moteur A, fonds et objets du moteur B.
+            for (bank, v) in [(0, 0x81), (1, 0x82), (2, 0x84), (3, 0x84)] {
+                m.set_vramcnt(bank, v);
+            }
+            let mut g = Gpu::new();
+            g.layers = Some(vec![0; W * H * 4 + H * 2]);
+            for e in 0..2 {
+                for reg in (0..0x58).step_by(2) {
+                    g.write_reg(e, reg, r.next() as u16, 0xFFFF);
+                }
+                // Mélanges et fenêtres : souvent utiles plutôt que quelconques.
+                if r.below(3) != 0 {
+                    g.write_reg(e, 0x50, r.next() as u16 | 1 << (8 + r.below(6)), 0xFFFF);
+                    g.write_reg(e, 0x52, (r.below(17) | r.below(17) << 8) as u16, 0xFFFF);
+                    g.write_reg(e, 0x54, r.below(17) as u16, 0xFFFF);
+                }
+                let wins = if r.below(2) == 0 { 0 } else { r.next() & 0xE000 };
+                g.write_reg(e, 0, (r.next() & 0x1F00 | r.below(6) | wins) as u16 | if e == 0 { 8 } else { 0 }, 0xFFFF);
+                g.write_reg(e, 2, 1 | (r.next() & 0x4000) as u16, 0xFFFF);
+                g.write_reg(e, 0x6C, if r.below(3) == 0 { r.next() as u16 } else { 0 }, 0xFFFF);
+            }
+            // Décalage de la 3D : nul, petit ou quelconque.
+            g.write_reg(0, 0x10, [0, r.below(40) as u16, r.next() as u16][r.below(3) as usize], 0xFFFF);
+            if r.below(3) == 0 {
+                g.powcnt ^= 0x8000;
+            }
+            let mut pal = vec![0u8; 0x800];
+            let mut oam = vec![0u8; 0x800];
+            r.bytes(&mut pal);
+            r.bytes(&mut oam);
+            // Couche 3D : pavés transparents, opaques ou translucides.
+            let mut gx = vec![0u32; W * H];
+            let mut blocks = [0u32; 32 * 24];
+            blocks.iter_mut().for_each(|b| *b = r.below(4));
+            for (i, p) in gx.iter_mut().enumerate() {
+                let alpha = match blocks[i / W / 8 * 32 + i % W / 8] {
+                    0 => 0,
+                    1 | 2 => 31,
+                    _ => r.below(32),
+                };
+                *p = r.next() & 0x3F3F3F | alpha << 24;
+            }
+            g.frame_start();
+            for y in 0..H {
+                g.line(y, &mut m, &pal, y == 0, &oam, &gx[y * W..(y + 1) * W]);
+            }
+            let layers = g.layers.take().unwrap();
+            for w in layers[..W * H * 4].chunks_exact(2) {
+                roles[(w[1] >> 28) as usize] += 1;
+            }
+            for k in [1usize, 2, 4] {
+                let fine: Vec<u32> = (0..W * H * k * k).map(|i| gx[i / (W * k) / k * W + i % (W * k) / k]).collect();
+                c.put_at(k as u32, &fine);
+                c.compose(&layers);
+                view.capture(0);
+                let (out, w, h) = view.read(0).unwrap();
+                assert_eq!((w as usize, h as usize), (W * k, H * 2 * k));
+                let bad: Vec<usize> = (0..out.len()).filter(|&i| out[i] != g.frame[i / (W * k) / k * W + i % (W * k) / k]).collect();
+                if let Some(&i) = bad.first() {
+                    let (x, y) = (i % (W * k) / k, i / (W * k) / k);
+                    panic!("composition {n}, échelle {k} : {} pixels différents ; premier en ({x}, {y}) : moteur 2D {:08X}, processeur graphique {:08X}, rôle {:08X}", bad.len(), g.frame[y * W + x], out[i], layers[(y * W + x) * 2 + 1]);
+                }
+            }
+        }
+        // Chaque rôle de la 3D doit avoir été rencontré.
+        assert!(roles[1..].iter().all(|&n| n > 500), "rôles trop rares : {roles:?}");
     });
 }

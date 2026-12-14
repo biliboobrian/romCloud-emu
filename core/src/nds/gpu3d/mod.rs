@@ -346,6 +346,14 @@ impl Core {
         self.shown_k = 1;
     }
 
+    /// Essais : couche 3D donnée à l'échelle `k`.
+    #[cfg(test)]
+    pub fn put_at(&mut self, k: u32, frame: &[u32]) {
+        self.target(k);
+        self.queue.write_buffer(&self.targets[&k].bufs[3], 0, bytemuck::cast_slice(frame));
+        self.shown_k = k;
+    }
+
     /// Essais : plan `i` (0 couleur avant contours, 1 profondeur, 2 attributs, 3 image) de l'échelle `k`.
     #[cfg(test)]
     pub fn plane(&self, k: u32, i: usize) -> Vec<u32> {
@@ -498,6 +506,12 @@ impl Gpu3d {
         if let Some(v) = self.view.lock().unwrap().as_ref() {
             v.upload(frame, W as u32, H as u32 * 2);
         }
+    }
+
+    /// Mesures : rendus, préparation (segments, envoi), attente de la relecture.
+    pub fn stats(&self) -> String {
+        let s = self.core.lock().unwrap().stats;
+        format!("{} rendus, préparation {:.0} ms, relecture {:.0} ms", s.0, s.1 * 1e3, s.2 * 1e3)
     }
 
     pub fn save(&self) {
