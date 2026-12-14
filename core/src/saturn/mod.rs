@@ -127,6 +127,16 @@ impl Sys {
             Ok("1") => s.cart_id = 0x5A,
             _ => {}
         }
+        // Dessin : processeur graphique s'il y en a un (SATURN_GPU=0 : logiciel) ; les essais restent en logiciel.
+        if !cfg!(test) && std::env::var("SATURN_GPU").as_deref() != Ok("0") {
+            match gpu::Gpu::new(&gpu::Opts::from_env()) {
+                Ok(g) => {
+                    gpu::log(&format!("[saturn] dessin sur le processeur graphique : {}", g.name));
+                    s.vdp1.gpu = Some(g);
+                }
+                Err(e) => gpu::log(&format!("[saturn] dessin logiciel : {e}")),
+            }
+        }
         s.format_backup();
         let p = &mut *s as *mut Sys;
         for c in &mut s.cpus {
@@ -404,8 +414,8 @@ impl Sys {
                 }
                 _ => {}
             },
-            0x5E => self.vdp2.write_vram(p, v, n, &self.vdp1.fb),
-            0x5F if p < 0x5F8_0000 => self.vdp2.write_cram(p, v, n, &self.vdp1.fb),
+            0x5E => self.vdp2.write_vram(p, v, n, &mut self.vdp1),
+            0x5F if p < 0x5F8_0000 => self.vdp2.write_cram(p, v, n, &mut self.vdp1),
             0x5F if p < 0x5FE_0000 => {
                 let o = (p & 0x1FF) as usize;
                 match n {
@@ -578,7 +588,7 @@ impl Sys {
             self.line_start = self.time;
             if y == 0 {
                 self.vblank = false;
-                self.vdp2.flush(&self.vdp1.fb);
+                self.vdp2.flush(&mut self.vdp1);
                 self.vdp1.start_display();
                 self.vdp1_started();
                 self.scu.t0 = 0;
@@ -586,7 +596,7 @@ impl Sys {
             }
             if y == h {
                 self.vblank = true;
-                self.vdp2.flush(&self.vdp1.fb);
+                self.vdp2.flush(&mut self.vdp1);
                 self.vdp1.end_display();
                 self.cpus[1].onchip.vint = true;
                 self.cpus[1].recalc();
@@ -608,7 +618,7 @@ impl Sys {
         }
         self.cpus[1].onchip.vint = false;
         self.cpus[1].recalc();
-        self.vdp2.flush(&self.vdp1.fb);
+        self.vdp2.flush(&mut self.vdp1);
         self.vdp2.field = if self.vdp2.interlaced() { self.vdp2.field ^ 1 } else { 0 };
         self.frames += 1;
     }
@@ -709,6 +719,13 @@ impl Machine for Saturn {
     fn run_frame(&mut self, buttons: u32) {
         self.sys.smpc.buttons = buttons;
         self.sys.frame();
+        if let Some(g) = &mut self.sys.vdp1.gpu {
+            // L'image reste sur le processeur graphique (vue) ou en est relue.
+            g.present(&mut self.shot);
+            self.size = g.out_size();
+            self.shot.resize(self.size.0 * self.size.1, 0xFF00_0000);
+            return;
+        }
         let (w, h) = self.sys.vdp2.size;
         self.size = (w, h);
         self.shot.clear();
@@ -759,7 +776,7 @@ impl Machine for Saturn {
             println!("SCU IMS {:08X} IST {:08X} DMA {:X?} T0 {} T1 {} mode {:X}", s.scu.ims, s.scu.ist, s.scu.dma, s.scu.t0c, s.scu.t1s, s.scu.t1md);
         }
         format!(
-            "{} : SH-2 {} et {} blocs exécutés, {} traduits, {} relus, {} oublis ; maître {:08X}, esclave {:08X} ({}), 68000 {:06X} {} ; VDP1 {} dessins {} commandes {} points ; VDP2 {} lignes en {} fois ; DMA {} ; {} secteurs",
+            "{} : SH-2 {} et {} blocs exécutés, {} traduits, {} relus, {} oublis ; maître {:08X}, esclave {:08X} ({}), 68000 {:06X} {} ; VDP1 {} dessins {} commandes {} points ; VDP2 {} lignes en {} fois ; DMA {} ; {} secteurs{}",
             self.title,
             s.cpus[0].blocks_run,
             s.cpus[1].blocks_run,
@@ -777,8 +794,21 @@ impl Machine for Saturn {
             s.vdp2.line_count,
             s.vdp2.flushes,
             s.scu.dmas,
-            s.cd.sectors
+            s.cd.sectors,
+            match &s.vdp1.gpu {
+                Some(g) => format!(" ; {}", g.stats_line()),
+                None => String::new(),
+            }
         )
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        let v = &mut self.sys.vdp1;
+        if let Some(g) = &mut v.gpu {
+            g.set_scale(k, &mut v.fb);
+        }
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.sys.vdp1.gpu.as_mut().map(|g| g.view())
     }
     fn set_verify(&mut self, on: bool) {
         self.sys.verify = on;

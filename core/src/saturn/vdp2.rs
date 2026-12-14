@@ -2,6 +2,7 @@
 //! registres sont pris au début de chaque ligne ; les lignes en attente sont dessinées ensemble, sur plusieurs
 //! fils, avant tout changement de la mémoire qu'elles lisent.
 use super::pool::Pool;
+use super::vdp1::Vdp1;
 
 pub const MAX_W: usize = 704;
 pub const MAX_H: usize = 512;
@@ -53,6 +54,10 @@ pub struct Vdp2 {
     pub flushes: u64,
     pub vcnt_latch: u16,
     pub hcnt_latch: u16,
+    /// Processeur graphique : pages de la mémoire écrites et couleurs changées depuis le dernier envoi.
+    vdirty: [u64; 2],
+    pal_dirty: bool,
+    packed: Vec<u32>,
 }
 
 const TRANSPARENT: u32 = 0;
@@ -82,6 +87,9 @@ impl Vdp2 {
             flushes: 0,
             vcnt_latch: 0,
             hcnt_latch: 0,
+            vdirty: [0; 2],
+            pal_dirty: true,
+            packed: Vec::new(),
         }
     }
     pub fn reg(&self, o: usize) -> u16 {
@@ -108,11 +116,14 @@ impl Vdp2 {
 
     // --- Mémoire ---
 
-    pub fn write_vram(&mut self, a: u32, v: u32, n: u32, fb: &[Vec<u16>; 2]) {
+    pub fn write_vram(&mut self, a: u32, v: u32, n: u32, v1: &mut Vdp1) {
         if !self.pending.is_empty() {
-            self.flush(fb);
+            self.flush(v1);
         }
         let a = (a & 0x7FFFF) as usize;
+        for p in [a >> 12, (a + n as usize - 1 & 0x7FFFF) >> 12] {
+            self.vdirty[p >> 6] |= 1 << (p & 63);
+        }
         match n {
             1 => self.vram[a] = v as u8,
             2 => self.vram[a..a + 2].copy_from_slice(&(v as u16).to_be_bytes()),
@@ -122,9 +133,9 @@ impl Vdp2 {
     pub fn read_cram(&self, a: u32, n: u32) -> u32 {
         (0..n).fold(0, |v, i| v << 8 | self.cram[(a + i & 0xFFF) as usize] as u32)
     }
-    pub fn write_cram(&mut self, a: u32, v: u32, n: u32, fb: &[Vec<u16>; 2]) {
+    pub fn write_cram(&mut self, a: u32, v: u32, n: u32, v1: &mut Vdp1) {
         if !self.pending.is_empty() {
-            self.flush(fb);
+            self.flush(v1);
         }
         for i in 0..n {
             let b = (v >> (8 * (n - 1 - i))) as u8;
@@ -148,6 +159,7 @@ impl Vdp2 {
     }
     fn update_colors(&mut self) {
         self.colors_dirty = false;
+        self.pal_dirty = true;
         let mode = self.r[7] >> 12 & 3;
         for i in 0..2048usize {
             self.colors[i] = if mode >= 2 {
@@ -232,7 +244,7 @@ impl Vdp2 {
         self.pending.push(Line { r: self.r, y, out, double, field: self.field, rot, fb, tvm, die });
     }
     /// Dessine les lignes en attente.
-    pub fn flush(&mut self, fb: &[Vec<u16>; 2]) {
+    pub fn flush(&mut self, v1: &mut Vdp1) {
         if self.pending.is_empty() {
             return;
         }
@@ -240,6 +252,31 @@ impl Vdp2 {
             self.update_colors();
         }
         self.flushes += 1;
+        if let Some(g) = &mut v1.gpu {
+            // Processeur graphique : registres et paramètres de chaque ligne (voir gpu/vdp2.wgsl).
+            let out = &mut self.packed;
+            out.clear();
+            for l in &self.pending {
+                out.extend((0..72).map(|i| l.r[2 * i] as u32 | (l.r[2 * i + 1] as u32) << 16));
+                out.extend_from_slice(&[l.y as u32, l.out as u32, l.double as u32 | (l.field as u32) << 1 | (l.die as u32) << 2 | (l.fb as u32) << 3 | (l.tvm as u32 & 7) << 4, 0]);
+                for r in &l.rot {
+                    for v in [r.x, r.y, r.dx, r.dy, r.xp, r.yp, r.kx, r.ky, r.ka, r.dka] {
+                        out.extend_from_slice(&[v as u32, (v >> 32) as u32]);
+                    }
+                }
+            }
+            let first = &self.pending[0];
+            let layout = match first.tvm & 7 {
+                1 => 1,
+                3 => 2,
+                _ => 0,
+            };
+            let pal = if std::mem::take(&mut self.pal_dirty) { Some((&*self.colors, &self.cram[..])) } else { None };
+            g.vdp2(out, self.pending.len(), self.size, &self.vram, &mut self.vdirty, pal, first.fb, layout, &mut v1.fb);
+            self.pending.clear();
+            return;
+        }
+        let fb = &v1.fb;
         let lines = std::mem::take(&mut self.pending);
         let out = self.frame.as_mut_ptr() as usize;
         let v = View { vram: &self.vram, cram: &self.cram, colors: &self.colors, fb };
