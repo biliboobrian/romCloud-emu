@@ -503,6 +503,14 @@ impl Gpu {
         }
     }
 
+    /// Fond affine sans rotation, zoom ni mosaïque (le cas courant) : coordonnées entières du premier point
+    /// de la ligne, les suivants étant à u + 1, même v.
+    fn straight(&self, e: usize, n: usize, cnt: u32) -> Option<(i32, i32)> {
+        let b = n - 2;
+        let (pa, pc) = (self.reg16(e, 0x20 + b * 0x10) as i16 as i32, self.reg16(e, 0x24 + b * 0x10) as i16 as i32);
+        (pa == 0x100 && pc == 0 && cnt & 0x40 == 0).then(|| (self.affine[e][b * 2] >> 8, self.affine[e][b * 2 + 1] >> 8))
+    }
+
     fn affine_bg(&self, e: usize, n: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
         let (z, _) = self.zones(e, m);
         let cnt = self.reg16(e, 8 + 2 * n) as u32;
@@ -536,6 +544,47 @@ impl Gpu {
             let map = sb + (cnt >> 8 & 31) * 0x800;
             let size = 128i32 << (cnt >> 14 & 3);
             let extpal = dispcnt & 1 << 30 != 0;
+            if let Some((u0, v)) = self.straight(e, n, cnt) {
+                // Ligne droite : la carte et la ligne de la tuile lues une fois par tuile.
+                if !wrap && (v < 0 || v >= size) {
+                    out.fill(0);
+                    return;
+                }
+                let v = (v & (size - 1)) as u32;
+                let row = map + (v >> 3) * (size as u32 >> 3) * 2;
+                let mut x = 0usize;
+                while x < W {
+                    let u = u0 + x as i32;
+                    if !wrap && (u < 0 || u >= size) {
+                        out[x] = 0;
+                        x += 1;
+                        continue;
+                    }
+                    let um = (u & (size - 1)) as u32;
+                    let t = m.r16(z.off(row + (um >> 3) * 2)) as u32;
+                    let py = if t & 0x800 != 0 { 7 - (v & 7) } else { v & 7 };
+                    let at = z.off(chars + (t & 0x3FF) * 64 + py * 8);
+                    let d = m.r32(at) as u64 | (m.r32(at + 4) as u64) << 32;
+                    let flip = t & 0x400 != 0;
+                    let base = if extpal { ext.off(n as u32 * 0x2000 + (t >> 12) * 512) } else { 0 };
+                    // Jusqu'à la fin de la tuile (ou de la ligne).
+                    let first = (um & 7) as usize;
+                    let count = (8 - first).min(W - x);
+                    for k in 0..count {
+                        let px = first + k;
+                        let c = (d >> (8 * if flip { 7 - px } else { px })) as u8 as usize;
+                        out[x + k] = if c == 0 {
+                            0
+                        } else if extpal {
+                            rgb6(m.r16(base + c * 2)) | OPAQUE
+                        } else {
+                            pal[c]
+                        };
+                    }
+                    x += count;
+                }
+                return;
+            }
             self.walk(e, n, cnt, out, |u, v| {
                 if !wrap && (u < 0 || v < 0 || u >= size || v >= size) {
                     return 0;
@@ -558,6 +607,35 @@ impl Gpu {
         let (w, h) = [(128i32, 128i32), (256, 256), (512, 256), (512, 512)][(cnt >> 14 & 3) as usize];
         let base = (cnt >> 8 & 31) * 0x4000;
         let direct = cnt & 4 != 0;
+        if let Some((u0, v)) = self.straight(e, n, cnt) {
+            // Ligne droite : une rangée de l'image, sans calcul de coordonnées par point.
+            if !wrap && (v < 0 || v >= h) {
+                out.fill(0);
+                return;
+            }
+            let row = ((v & (h - 1)) * w) as u32;
+            for (x, o) in out.iter_mut().enumerate() {
+                let u = u0 + x as i32;
+                *o = if !wrap && (u < 0 || u >= w) {
+                    0
+                } else if direct {
+                    let c = m.r16(z.off(base + (row + (u & (w - 1)) as u32) * 2));
+                    if c & 0x8000 != 0 {
+                        rgb6(c) | OPAQUE
+                    } else {
+                        0
+                    }
+                } else {
+                    let c = m.r8(z.off(base + row + (u & (w - 1)) as u32)) as usize;
+                    if c == 0 {
+                        0
+                    } else {
+                        pal[c]
+                    }
+                };
+            }
+            return;
+        }
         self.walk(e, n, cnt, out, |u, v| {
             if !wrap && (u < 0 || v < 0 || u >= w || v >= h) {
                 return 0;
