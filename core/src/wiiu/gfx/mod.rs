@@ -179,6 +179,10 @@ pub struct Stats {
     pub textures: u64,
     pub uni_bytes: u64,
     pub vert_bytes: u64,
+    /// Temps : envois, relectures, image montrée.
+    pub t_submit: f64,
+    pub t_read: f64,
+    pub t_show: f64,
 }
 
 struct Util {
@@ -524,7 +528,12 @@ impl Hw {
 
     /// Surface → copie de l'hôte.
     pub fn download(&mut self, s: &Arc<SurfTex>, t: &Target) {
+        let t0 = std::time::Instant::now();
         self.ready(s.id);
+        self.download_now(s, t);
+        self.stats.t_read += t0.elapsed().as_secs_f64();
+    }
+    fn download_now(&mut self, s: &Arc<SurfTex>, t: &Target) {
         self.stats.downloads += 1;
         let (w, h) = (s.w, s.h);
         if s.depth {
@@ -766,6 +775,7 @@ impl Hw {
         if self.passes.is_empty() {
             return;
         }
+        let t0 = std::time::Instant::now();
         self.stats.submits += 1;
         self.stats.uni_bytes += self.unis.len() as u64 * 4;
         self.stats.vert_bytes += self.verts.len() as u64 * 4;
@@ -817,6 +827,7 @@ impl Hw {
         self.verts.clear();
         self.unis.clear();
         self.last_uni = None;
+        self.stats.t_submit += t0.elapsed().as_secs_f64();
     }
 
     // --- Sorties ---
@@ -864,6 +875,11 @@ impl Hw {
     /// proche. Avec une vue elle y reste, à la résolution interne ; sinon elle est rendue dans `out`.
     pub fn compose(&mut self, items: &[(Src, [u32; 4])], w: u32, h: u32, out: &mut [u32]) {
         self.submit();
+        let t0 = std::time::Instant::now();
+        self.compose_now(items, w, h, out);
+        self.stats.t_show += t0.elapsed().as_secs_f64();
+    }
+    fn compose_now(&mut self, items: &[(Src, [u32; 4])], w: u32, h: u32, out: &mut [u32]) {
         let k = if self.view.is_some() { self.k } else { 1 };
         let (fw, fh) = (w * k, h * k);
         if self.frame.as_ref().is_none_or(|f| f.w != fw || f.h != fh) {
@@ -904,6 +920,6 @@ impl Hw {
 
     pub fn describe(&self) -> String {
         let s = &self.stats;
-        format!("{} : {} dessins en {} passes, {} envois ({} Mo de sommets, {} Mo de constantes), {} textures, {} surfaces envoyées, {} relues ; {}", self.name, s.draws, s.passes, s.submits, s.vert_bytes >> 20, s.uni_bytes >> 20, s.textures, s.uploads, s.downloads, self.pipes.stats())
+        format!("{} : {} dessins en {} passes, {} envois ({} Mo de sommets, {} Mo de constantes), {} textures, {} surfaces envoyées, {} relues ; envois {:.2} s, relectures {:.2} s, image montrée {:.2} s ; {}", self.name, s.draws, s.passes, s.submits, s.vert_bytes >> 20, s.uni_bytes >> 20, s.textures, s.uploads, s.downloads, s.t_submit, s.t_read, s.t_show, self.pipes.stats())
     }
 }
