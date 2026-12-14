@@ -29,6 +29,10 @@ pub struct Vdp1 {
     user_clip: (i32, i32, i32, i32),
     local: (i32, i32),
     row: Box<[u32; 520]>,
+    /// Dessin par le processeur graphique (voir gpu/mod.rs) : le tracé y est noté au lieu d'être fait ici.
+    pub gpu: Option<Box<super::gpu::Gpu>>,
+    /// Le rang de motif courant n'a aucun point transparent.
+    row_opaque: bool,
     cycles: u32,
     pub draws: u64,
     pub commands: u64,
@@ -88,6 +92,8 @@ impl Vdp1 {
             user_clip: (0, 0, 319, 223),
             local: (0, 0),
             row: Box::new([0; 520]),
+            gpu: None,
+            row_opaque: false,
             cycles: 0,
             draws: 0,
             commands: 0,
@@ -129,7 +135,14 @@ impl Vdp1 {
             _ => {}
         }
     }
-    pub fn fb_read(&self, a: u32) -> u8 {
+    pub fn fb_read(&mut self, a: u32) -> u8 {
+        if let Some(g) = &mut self.gpu {
+            g.cpu(self.shown ^ 1, &mut self.fb);
+        }
+        self.fb_peek(a)
+    }
+    /// Lecture sans effet : la copie en mémoire, telle qu'elle est.
+    pub fn fb_peek(&self, a: u32) -> u8 {
         let w = self.fb[self.shown ^ 1][(a >> 1) as usize & (FB_PIXELS - 1)];
         if a & 1 == 0 {
             (w >> 8) as u8
@@ -138,6 +151,10 @@ impl Vdp1 {
         }
     }
     pub fn fb_write(&mut self, a: u32, v: u8) {
+        if let Some(g) = &mut self.gpu {
+            g.cpu(self.shown ^ 1, &mut self.fb);
+            g.wrote(self.shown ^ 1, (a >> 1) as usize & (FB_PIXELS - 1));
+        }
         let w = &mut self.fb[self.shown ^ 1][(a >> 1) as usize & (FB_PIXELS - 1)];
         *w = if a & 1 == 0 { *w & 0xFF | (v as u16) << 8 } else { *w & 0xFF00 | v as u16 };
     }
@@ -155,6 +172,13 @@ impl Vdp1 {
         let x1 = (self.ewlr as usize >> 9 & 63) * 8;
         let x3 = (self.ewrr as usize >> 9 & 127) * 8;
         let (y1, y3) = (self.ewlr as usize & 0x1FF, self.ewrr as usize & 0x1FF);
+        if let Some(g) = &mut self.gpu {
+            g.erase(self.shown, self.ewdr, x1.min(512), x3.min(512), y1, y3, if rot8 { 256 } else { 512 }, &mut self.fb);
+            // La copie en mémoire suit tant qu'elle est exacte.
+            if !g.cpu_valid[self.shown] {
+                return;
+            }
+        }
         let (v, fb) = (self.ewdr, &mut self.fb[self.shown]);
         for y in y1..=y3 {
             if y * 512 >= FB_PIXELS && !rot8 {
@@ -208,6 +232,9 @@ impl Vdp1 {
         let mut at = 0usize;
         let mut ret = None;
         let mut n = 0;
+        if let Some(g) = &mut self.gpu {
+            g.begin_draw();
+        }
         loop {
             let ctrl = self.rd(at);
             self.copr = (at >> 3) as u16;
@@ -235,6 +262,10 @@ impl Vdp1 {
                 }
                 _ => ret.take().unwrap_or(next),
             };
+        }
+        if let Some(g) = &mut self.gpu {
+            let layout = if self.tvmr & 1 == 0 { 0 } else if self.tvmr & 7 == 3 { 2 } else { 1 };
+            g.end_draw(self.shown ^ 1, layout, &self.vram, &mut self.fb);
         }
         self.busy = Some(self.cycles + 16);
     }
@@ -365,6 +396,7 @@ impl Vdp1 {
     fn solid(&mut self, d: &Draw) {
         // Couleur unie ; la couleur 0 sans SPD est transparente comme un motif nul.
         self.row[0] = if d.pmod & 0x40 == 0 && d.colr == 0 { NONE } else { d.colr & 0xFFFF };
+        self.row_opaque = self.row[0] & NONE == 0;
     }
 
     /// Quadrilatère A, B, C, D : une ligne de AD à BC par pas du plus long des deux côtés.
@@ -381,6 +413,7 @@ impl Vdp1 {
         if d.w == 0 {
             self.solid(d);
         }
+        let gpu = self.gpu.is_some();
         let at = |p: i32, q: i32, i: i32| {
             if n == 0 {
                 p
@@ -405,10 +438,108 @@ impl Vdp1 {
                 if v != last_v {
                     self.fetch(d, v);
                     last_v = v;
+                    if gpu {
+                        self.row_opaque = self.row[..d.w as usize].iter().all(|c| c & NONE == 0);
+                    }
                 }
+            }
+            if gpu {
+                self.count(d, l, r);
+                continue;
             }
             let (gl, gr) = if d.gouraud { (mix(g[0], g[3], i), mix(g[1], g[2], i)) } else { (g[0], g[1]) };
             self.line(d, l, r, gl, gr);
+        }
+        if gpu {
+            self.emit(d, q, g, false);
+        }
+    }
+
+    /// Durée et nombre de points d'une ligne, comme `line`, sans la tracer.
+    fn count(&mut self, d: &Draw, a: Pt, b: Pt) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let n = dx.abs().max(dy.abs());
+        if n > 4096 {
+            return;
+        }
+        let (mut i, mut last) = (0, n);
+        if dy == 0 && dx != 0 {
+            let (first, end) = if dx > 0 { (-a.0, d.clip.2 - a.0) } else { (a.0 - d.clip.2, a.0) };
+            if first > 0 {
+                i = first.min(n + 1);
+            }
+            last = last.min(end);
+        }
+        let mut drawn = 0;
+        if i <= last {
+            if self.row_opaque {
+                drawn = last - i + 1;
+            } else if d.w != 0 {
+                let ustep = ((d.w as i64) << 16) / (n as i64 + 1);
+                let mut u = ustep * i as i64;
+                for _ in i..=last {
+                    drawn += (self.row[(u >> 16) as usize] & NONE == 0) as i32;
+                    u += ustep;
+                }
+            }
+        }
+        self.cycles += 8 + drawn as u32 * if d.calc & 1 != 0 { 4 } else { 1 };
+        self.pixels += drawn as u64;
+    }
+
+    /// Quadrilatère (ou ligne : A-B, B-A) noté pour le processeur graphique.
+    fn emit(&mut self, d: &Draw, q: [Pt; 4], g: [Rgb; 4], line: bool) {
+        use super::gpu as G;
+        if d.w == 0 && self.row[0] & NONE != 0 {
+            return;
+        }
+        let mode = d.pmod >> 3 & 7;
+        let (spd, ecd) = (d.pmod & 0x40 != 0, d.pmod & 0x80 != 0);
+        let mut flags = d.calc << G::F_CALC | d.user << G::F_USER | mode << G::F_MODE | (d.dil as u32) << G::F_DIL;
+        for (on, f) in [(d.gouraud, G::F_GOURAUD), (d.mesh, G::F_MESH), (d.mon, G::F_MON), (d.die, G::F_DIE), (d.aa, G::F_AA), (d.w != 0, G::F_TEX), (spd, G::F_SPD), (ecd, G::F_ECD), (d.flip & 1 != 0, G::F_FLIPX), (d.flip & 2 != 0, G::F_FLIPY)] {
+            if on {
+                flags |= f;
+            }
+        }
+        // Rangs du motif coupés par un deuxième code de fin : position de ce code.
+        let mut ends = Vec::new();
+        if d.w != 0 && !ecd {
+            let w = d.w as usize;
+            for v in 0..d.h as usize {
+                let off = w * v;
+                let mut seen = 0;
+                let mut cut = w;
+                for x in 0..w {
+                    let end = match mode {
+                        0 | 1 => {
+                            let b = self.vram[d.src + off / 2 + x / 2 & 0x7FFFF];
+                            (if x & 1 == 0 { b >> 4 } else { b & 15 }) == 15
+                        }
+                        2..=4 => self.vram[d.src + off + x & 0x7FFFF] == 0xFF,
+                        _ => {
+                            let a = d.src + off * 2 + x * 2 & 0x7FFFE;
+                            self.vram[a] == 0x7F && self.vram[a + 1] == 0xFF
+                        }
+                    };
+                    if end {
+                        seen += 1;
+                        if seen == 2 {
+                            cut = x;
+                            break;
+                        }
+                    }
+                }
+                if cut < w && ends.is_empty() {
+                    ends.resize(v, w as u32);
+                }
+                if !ends.is_empty() || cut < w {
+                    ends.push(cut as u32);
+                }
+            }
+        }
+        let quad = G::Quad { flags, colr: if d.w == 0 { self.row[0] } else { d.colr & 0xFFFF }, w: d.w as u32, h: d.h as u32, src: d.src as u32 & 0x7FFFF, sys: (d.clip.2, d.clip.3), user: self.user_clip, gouraud: d.gouraud, aa: d.aa, line, die: d.die };
+        if let Some(gp) = &mut self.gpu {
+            gp.quad(&quad, q, g, if ends.is_empty() { None } else { Some(&ends) });
         }
     }
 
@@ -476,6 +607,13 @@ impl Vdp1 {
     }
 
     fn line(&mut self, d: &Draw, a: Pt, b: Pt, ga: Rgb, gb: Rgb) {
+        if self.gpu.is_some() {
+            self.count(d, a, b);
+            if (b.0 - a.0).abs().max((b.1 - a.1).abs()) <= 4096 {
+                self.emit(d, [a, b, b, a], [ga, gb, gb, ga], true);
+            }
+            return;
+        }
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
         let (ax, ay) = (dx.abs(), dy.abs());
         let n = ax.max(ay);

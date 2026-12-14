@@ -10,6 +10,7 @@ use crate::system::{Machine, SystemInfo};
 
 pub mod cdb;
 pub mod code;
+pub mod gpu;
 pub mod pool;
 pub mod scsp;
 pub mod scsp_dsp;
@@ -195,7 +196,7 @@ impl Sys {
             2 => self.lwram[(p & 0xF_FFFF) as usize],
             0x60..=0x7F => self.hwram[(p & 0xF_FFFF) as usize],
             0x5C if p < 0x5C8_0000 => self.vdp1.vram[(p & 0x7_FFFF) as usize],
-            0x5C => self.vdp1.fb_read(p & 0x3_FFFF),
+            0x5C => self.vdp1.fb_peek(p & 0x3_FFFF),
             _ => 0xFF,
         }
     }
