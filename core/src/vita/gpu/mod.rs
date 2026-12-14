@@ -98,6 +98,8 @@ struct Surf {
     shadow: Vec<u8>,
     version: u64,
     used: u64,
+    /// Dernier vidage où la mémoire a été comparée.
+    seen: u64,
 }
 
 /// Octets occupés par une image (voir `raster::Target::addr`).
@@ -185,10 +187,13 @@ pub struct Stats {
     pub downloads: u64,
     pub uploads: u64,
     pub merges: u64,
+    pub patches: u64,
     pub copies: u64,
     pub textures: u64,
     pub direct: u64,
     pub shows: u64,
+    /// Parts du temps des vidages : programmes, préparation, tracés, envoi.
+    pub t_parts: [f64; 4],
     pub time: f64,
     pub t_wait: f64,
 }
@@ -242,6 +247,8 @@ pub struct Gpu {
     view: Option<Arc<GpuView>>,
     shown: Option<(u32, u64)>,
     frame_no: u64,
+    /// Numéro du vidage (ou de l'affichage) en cours : la mémoire ne change pas pendant ce temps.
+    tick: u64,
     pub stats: Stats,
     /// Raisons des replis logiciels (une fois chacune).
     pub notes: Vec<String>,
@@ -422,6 +429,7 @@ impl Gpu {
             view: None,
             shown: None,
             frame_no: 0,
+            tick: 0,
             stats: Stats::default(),
             notes: Vec::new(),
         }))
@@ -475,7 +483,7 @@ impl Gpu {
         let (tex, view) = self.alloc(w, h);
         let id = self.next_id;
         self.next_id += 1;
-        self.surfs.push(Surf { id, addr: t.color, fmt: t.format, layout: t.layout, stride: t.stride, w, h, tex, view, copy: None, valid: false, newer: false, hash: 0, shadow: Vec::new(), version: 0, used: self.frame_no });
+        self.surfs.push(Surf { id, addr: t.color, fmt: t.format, layout: t.layout, stride: t.stride, w, h, tex, view, copy: None, valid: false, newer: false, hash: 0, shadow: Vec::new(), version: 0, used: self.frame_no, seen: 0 });
         self.surfs.len() - 1
     }
 
@@ -539,14 +547,23 @@ impl Gpu {
     }
 
     /// Mémoire envoyée à la texture de la surface.
-    fn upload(&mut self, i: usize) {
+    fn upload(&mut self, i: usize, rects: Option<&[[u32; 4]]>) {
         self.stats.uploads += 1;
         let px = self.pixels_of(i);
         let s = &self.surfs[i];
         let size = wgpu::Extent3d { width: s.w, height: s.h, depth_or_array_layers: 1 };
         let lay = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * s.w), rows_per_image: None };
         if self.k == 1 {
-            self.queue.write_texture(s.tex.as_image_copy(), &px, lay, size);
+            match rects {
+                None => self.queue.write_texture(s.tex.as_image_copy(), &px, lay, size),
+                Some(l) => {
+                    for r in l {
+                        let dst = wgpu::TexelCopyTextureInfo { texture: &s.tex, mip_level: 0, origin: wgpu::Origin3d { x: r[0], y: r[1], z: 0 }, aspect: wgpu::TextureAspect::All };
+                        let lay = wgpu::TexelCopyBufferLayout { offset: (r[1] * s.w + r[0]) as u64 * 4, ..lay };
+                        self.queue.write_texture(dst, &px, lay, wgpu::Extent3d { width: r[2], height: r[3], depth_or_array_layers: 1 });
+                    }
+                }
+            }
         } else {
             // Agrandie au plus proche voisin.
             let t = texture(&self.device, s.w, s.h, 1, COLOR, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[]);
@@ -557,7 +574,7 @@ impl Gpu {
             {
                 let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &s.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &s.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: if rects.is_some() { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) }, store: wgpu::StoreOp::Store } })],
                     depth_stencil_attachment: None,
                     timestamp_writes: None,
                     occlusion_query_set: None,
@@ -565,7 +582,16 @@ impl Gpu {
                 });
                 p.set_pipeline(&self.blit);
                 p.set_bind_group(0, &bg, &[]);
-                p.draw(0..3, 0..1);
+                let k = self.k;
+                match rects {
+                    None => p.draw(0..3, 0..1),
+                    Some(l) => {
+                        for r in l {
+                            p.set_scissor_rect(r[0] * k, r[1] * k, r[2] * k, r[3] * k);
+                            p.draw(0..3, 0..1);
+                        }
+                    }
+                }
             }
             self.queue.submit([enc.finish()]);
         }
@@ -658,6 +684,10 @@ impl Gpu {
 
     /// Avant de se servir de la surface : texture mise d'accord avec la mémoire si le programme y a écrit.
     fn sync_in(&mut self, i: usize) {
+        if self.surfs[i].seen == self.tick && self.surfs[i].valid {
+            return;
+        }
+        self.surfs[i].seen = self.tick;
         let (a, n) = Self::surf_span(&self.surfs[i]);
         let h = hash(self.mem.slice(a, n));
         let s = &self.surfs[i];
@@ -665,13 +695,72 @@ impl Gpu {
             return;
         }
         if s.valid && s.newer {
+            if self.patch(i) {
+                return;
+            }
             self.materialize(i);
         }
-        self.upload(i);
+        self.upload(i, None);
         let s = &mut self.surfs[i];
         s.hash = hash(self.mem.slice(a, n));
         s.newer = false;
         s.shadow = Vec::new();
+    }
+
+    /// Le programme a écrit dans une image plus récente ici : ses pixels seuls (ceux qui ont changé depuis qu'elle
+    /// l'est) sont envoyés à la texture, sans rien relire. Faux : trop de morceaux, à faire par la mémoire.
+    fn patch(&mut self, i: usize) -> bool {
+        let s = &self.surfs[i];
+        let (a, n) = Self::surf_span(s);
+        let m = self.mem.slice(a, n);
+        if s.shadow.len() != m.len() || self.fault(6) {
+            return false;
+        }
+        // Morceaux de lignes changés, réunis en rectangles quand ils se suivent d'une ligne à l'autre.
+        let mut rects: Vec<[u32; 4]> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        for y in 0..s.h {
+            let mut now: Vec<usize> = Vec::new();
+            if s.layout != 0 || m[(y * s.stride * 4) as usize..][..s.w as usize * 4] != s.shadow[(y * s.stride * 4) as usize..][..s.w as usize * 4] {
+                let mut x = 0;
+                while x < s.w {
+                    let diff = |x: u32| {
+                        let o = index(s.layout, s.stride, x, y) as usize * 4;
+                        m[o..o + 4] != s.shadow[o..o + 4]
+                    };
+                    if !diff(x) {
+                        x += 1;
+                        continue;
+                    }
+                    let x0 = x;
+                    while x < s.w && diff(x) {
+                        x += 1;
+                    }
+                    match open.iter().find(|&&r| rects[r][0] == x0 && rects[r][2] == x - x0) {
+                        Some(&r) => {
+                            rects[r][3] += 1;
+                            now.push(r);
+                        }
+                        None => {
+                            now.push(rects.len());
+                            rects.push([x0, y, x - x0, 1]);
+                        }
+                    }
+                }
+            }
+            open = now;
+            if rects.len() > 2048 {
+                return false;
+            }
+        }
+        self.stats.patches += 1;
+        if !rects.is_empty() {
+            self.upload(i, Some(&rects));
+        }
+        let s = &mut self.surfs[i];
+        s.shadow = m.to_vec();
+        s.hash = hash(m);
+        true
     }
 
     /// On vient d'y dessiner.
@@ -797,6 +886,7 @@ impl Gpu {
     /// de l'image est alors à demander par `need`).
     pub fn flush(&mut self, t: &Target, draws: &[Draw], ds: &DepthSpec) -> bool {
         let t0 = std::time::Instant::now();
+        self.tick += 1;
         let (w, h) = (t.w as u32, t.h as u32);
         let color = t.color != 0;
         if color && (t.format & 0xFF80_0000 != 0 || t.layout > 2 || t.stride < w || !self.mem.ok(t.color, span(t.layout, t.stride, w, h))) {
@@ -828,6 +918,8 @@ impl Gpu {
                 }
             }
         }
+        let t1 = std::time::Instant::now();
+        self.stats.t_parts[0] += (t1 - t0).as_secs_f64();
         let si = color.then(|| self.surface(t));
         if let Some(i) = si {
             self.sync_in(i);
@@ -876,6 +968,7 @@ impl Gpu {
         let mut list: Vec<Item> = Vec::with_capacity(items.len());
         let mut need_copy = false;
         let mut last_bg: Option<(Vec<(usize, u32, u64)>, wgpu::BindGroup)> = None;
+        let mut prev_uni: Option<usize> = None;
         for (d, r) in &items {
             let b = &r.prog.built;
             let (cx0, cy0) = (d.clip[0].clamp(0, t.w) as u32, d.clip[1].clamp(0, t.h) as u32);
@@ -967,13 +1060,17 @@ impl Gpu {
             unis.resize(unis.len().next_multiple_of(self.ualign), 0);
             need_copy |= b.native && color;
             // Liaisons des textures (reprises du dessin précédent si ce sont les mêmes).
+            let mut same_bg = r.prog.bgl.is_none();
             let bg = match &r.prog.bgl {
                 None => None,
                 Some(bgl) => {
                     let copy_use = ids.iter().any(|x| x.0 == usize::MAX) || b.native;
                     ids.push((Arc::as_ptr(&r.prog) as usize, 0, 0));
                     match &last_bg {
-                        Some((l, g)) if *l == ids && !copy_use => Some(g.clone()),
+                        Some((l, g)) if *l == ids && !copy_use => {
+                            same_bg = true;
+                            Some(g.clone())
+                        }
                         _ => {
                             if copy_use {
                                 if let Some(i) = si {
@@ -1000,7 +1097,20 @@ impl Gpu {
                     }
                 }
             };
-            list.push(Item { pipe: r.pipe.clone(), bg, uoff: uoff as u32, voff, n, sc, sref: d.stencil.reference as u32, native: b.native && color });
+            // Mêmes réglages que le dessin d'avant : mêmes octets, et un seul tracé si tout le reste est pareil.
+            let mut uoff = uoff;
+            if let Some(p) = prev_uni {
+                if unis[p..uoff] == unis[uoff..] {
+                    unis.truncate(uoff);
+                    uoff = p;
+                }
+            }
+            prev_uni = Some(uoff);
+            let (sref, native) = (d.stencil.reference as u32, b.native && color);
+            match list.last_mut() {
+                Some(l) if same_bg && !native && l.pipe == r.pipe && l.uoff == uoff as u32 && l.sc == sc && l.sref == sref => l.n += n,
+                _ => list.push(Item { pipe: r.pipe.clone(), bg, uoff: uoff as u32, voff, n, sc, sref, native }),
+            }
         }
         self.stats.draws += list.len() as u64;
         // Tampons assez grands (les réglages liés débordent du dernier dessin).
@@ -1015,6 +1125,8 @@ impl Gpu {
             self.queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&verts));
             self.queue.write_buffer(&self.ubuf, 0, &unis);
         }
+        let t2 = std::time::Instant::now();
+        self.stats.t_parts[1] += (t2 - t1).as_secs_f64();
         let mut enc = self.device.create_command_encoder(&Default::default());
         let copy = |enc: &mut wgpu::CommandEncoder, s: &Surf, st: &mut Stats| {
             if let Some(c) = &s.copy {
@@ -1062,7 +1174,10 @@ impl Gpu {
             }
             first = false;
         }
+        let t3 = std::time::Instant::now();
         self.queue.submit([enc.finish()]);
+        self.stats.t_parts[3] += t3.elapsed().as_secs_f64();
+        self.stats.t_parts[2] += (t3 - t2).as_secs_f64();
         if let Some(i) = si {
             if !list.is_empty() {
                 self.drawn(i);
@@ -1090,6 +1205,7 @@ impl Gpu {
     /// est ici (vrai) ; sinon elle est mise à jour en mémoire, où l'appelant la lit (faux).
     pub fn present(&mut self, base: u32, pitch: u32, w: u32, h: u32) -> bool {
         self.frame_no += 1;
+        self.tick += 1;
         if self.frame_no % 64 == 0 {
             let frame = self.frame_no;
             self.texs.retain(|_, t| t.used + 300 >= frame);
@@ -1155,8 +1271,8 @@ impl Gpu {
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} ×{} : {} vidages ({} en logiciel), {} tracés ({} triangles), {} relectures ({:.2} s d'attente), {} envois de mémoire, {} fusions, {} copies, {} textures ({} prises d'une image), {} affichages, {:.2} s ; {}",
-            self.name, self.k, s.flushes, s.soft, s.draws, s.tris, s.downloads, s.t_wait, s.uploads, s.merges, s.copies, s.textures, s.direct, s.shows, s.time, self.pipes.stats()
+            "{} ×{} : {} vidages ({} en logiciel), {} tracés ({} triangles), {} relectures ({:.2} s d'attente), {} envois de mémoire, {} fusions, {} retouches, {} copies, {} textures ({} prises d'une image), {} affichages, {:.2} s (programmes {:.2}, préparation {:.2}, tracés {:.2}, envoi {:.2}) ; {}",
+            self.name, self.k, s.flushes, s.soft, s.draws, s.tris, s.downloads, s.t_wait, s.uploads, s.merges, s.patches, s.copies, s.textures, s.direct, s.shows, s.time, s.t_parts[0], s.t_parts[1], s.t_parts[2], s.t_parts[3], self.pipes.stats()
         )
     }
 }
