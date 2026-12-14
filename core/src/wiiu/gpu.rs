@@ -327,7 +327,7 @@ impl Gpu {
                     let t = self.surfs[k].t.clone();
                     let (zs, ss) = t.zs();
                     if flags & 1 != 0 {
-                        zs.fill(f(*z));
+                        zs.fill(raster::quant_z(t.format, f(*z)));
                     }
                     if flags & 2 != 0 {
                         ss.fill(*s as u8);
@@ -1319,8 +1319,9 @@ impl Gpu {
                 return Err("cibles de tailles différentes".into());
             }
             colors.push((fmt, b, st.masks[i] as u8 & 15));
-            // Sans mélange, l'arrondi sur 8 bits se fait dans le nuanceur, au demi supérieur comme le dessin logiciel.
-            outs.push((st.out[i] as u8, (quant && b == 0) as u8));
+            // L'arrondi sur 8 bits se fait dans le nuanceur, au demi supérieur comme le dessin logiciel (avant le mélange s'il y en a un).
+            // Sur 10 bits sans mélange : arrondi dans le nuanceur aussi (celui du matériel a une tolérance).
+            outs.push((st.out[i] as u8, if quant { 1 } else if fmt == wgpu::TextureFormat::Rgb10a2Unorm && b == 0 { 2 } else { 0 }));
         }
         let mut depth = None;
         let mut sref = 0;

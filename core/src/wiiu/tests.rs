@@ -4,34 +4,48 @@ use super::gpu::Gpu;
 use super::mem::{Mem, MEM2};
 use super::{tex, tile};
 
-const VS: u32 = MEM2;
-const PS: u32 = MEM2 + 0x1000;
-const FS: u32 = MEM2 + 0x2000;
-const VB: u32 = MEM2 + 0x3000;
-const RT: u32 = MEM2 + 0x10_0000;
-const ZB: u32 = MEM2 + 0x20_0000;
-const TX: u32 = MEM2 + 0x30_0000;
+pub(crate) const VS: u32 = MEM2;
+pub(crate) const PS: u32 = MEM2 + 0x1000;
+pub(crate) const FS: u32 = MEM2 + 0x2000;
+pub(crate) const VB: u32 = MEM2 + 0x3000;
+pub(crate) const RT: u32 = MEM2 + 0x10_0000;
+pub(crate) const ZB: u32 = MEM2 + 0x20_0000;
+pub(crate) const TX: u32 = MEM2 + 0x30_0000;
 
-fn code(m: &Mem, a: u32, w: &[u32]) -> u32 {
+thread_local! {
+    /// Essais du dessin par le processeur graphique : `setup` l'active (valeur : faute volontaire).
+    pub(crate) static MATERIEL: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn code(m: &Mem, a: u32, w: &[u32]) -> u32 {
     for (i, v) in w.iter().enumerate() {
         m.w32(a + 4 * i as u32, v.swap_bytes());
     }
     4 * w.len() as u32
 }
-fn ctx(g: &mut Gpu, m: &Mem, a: u32, v: &[u32]) {
+pub(crate) fn ctx(g: &mut Gpu, m: &Mem, a: u32, v: &[u32]) {
     let mut w = vec![0xC000_0000 | (v.len() as u32) << 16 | 0x69 << 8, (a - 0x2_8000) / 4];
     w.extend_from_slice(v);
     g.run(m, &w);
 }
-fn res(g: &mut Gpu, m: &Mem, i: u32, v: &[u32]) {
+pub(crate) fn res(g: &mut Gpu, m: &Mem, i: u32, v: &[u32]) {
     let mut w = vec![0xC000_0000 | (v.len() as u32) << 16 | 0x6D << 8, i * 7];
     w.extend_from_slice(v);
     g.run(m, &w);
 }
 /// Nuanceurs « position et couleur » de wiiu-examples, cible de 64 × 64, deux attributs de quatre flottants.
-fn setup() -> (Gpu, Mem) {
+pub(crate) fn setup() -> (Gpu, Mem) {
     let m = Mem::new();
     let mut g = Gpu::new(None);
+    if let Some(fault) = MATERIEL.get() {
+        g.enable_hw(None, &super::gfx::Opts { api: 0, fault }).expect("processeur graphique");
+    }
+    init(&mut g, &m);
+    (g, m)
+}
+/// Réglages de départ (registres à zéro avant).
+pub(crate) fn init(g: &mut Gpu, m: &Mem) {
+    let (mut g, m) = (g, m);
     let n = code(&m, VS, &[0, 0x0980_0000, 0x0001_203C, 0x9400_0688, 0x0000_C000, 0x1420_0688]);
     ctx(&mut g, &m, 0x2_8858, &[VS >> 8, n >> 3]);
     let n = code(&m, PS, &[0, 0x9420_0688]);
@@ -56,25 +70,24 @@ fn setup() -> (Gpu, Mem) {
     ctx(&mut g, &m, 0x2_82D0, &[0, 1f32.to_bits()]);
     ctx(&mut g, &m, 0x2_8854, &[2]);
     res(&mut g, &m, 0x140, &[VB, 0xFFF, 32 << 8, 0, 0, 0, 3 << 30]);
-    (g, m)
 }
-fn target(g: &mut Gpu, m: &Mem, mode: u32, fmt: u32, num: u32) {
+pub(crate) fn target(g: &mut Gpu, m: &Mem, mode: u32, fmt: u32, num: u32) {
     ctx(g, m, 0x2_8040, &[RT >> 8]);
     ctx(g, m, 0x2_8060, &[7 | 63 << 10]);
     ctx(g, m, 0x2_80A0, &[fmt << 2 | mode << 8 | num << 12]);
     ctx(g, m, 0x2_8080, &[0]);
 }
-fn verts(m: &Mem, v: &[[f32; 8]]) {
+pub(crate) fn verts(m: &Mem, v: &[[f32; 8]]) {
     for (i, v) in v.iter().enumerate() {
         for (k, x) in v.iter().enumerate() {
             m.wf(VB + 32 * i as u32 + 4 * k as u32, *x);
         }
     }
 }
-fn draw(g: &mut Gpu, m: &Mem, prim: u32, n: u32) {
+pub(crate) fn draw(g: &mut Gpu, m: &Mem, prim: u32, n: u32) {
     g.run(m, &[0xC001_6800, (0x8958 - 0x8000) / 4, prim, 0xC000_2F00, 1, 0xC000_2D00, n]);
 }
-fn pixels(g: &mut Gpu, m: &Mem, mode: u32, bpp: u32) -> Vec<u8> {
+pub(crate) fn pixels(g: &mut Gpu, m: &Mem, mode: u32, bpp: u32) -> Vec<u8> {
     g.flush();
     g.sync(m, RT, 64 * 64 * bpp / 8);
     let l = tile::Layout { mode, bpp, pitch: 64, height: 64, depth: false, swizzle: 0 };
@@ -82,19 +95,19 @@ fn pixels(g: &mut Gpu, m: &Mem, mode: u32, bpp: u32) -> Vec<u8> {
     tile::copy(m.ptr(RT, 1).unwrap(), m.room(RT), &l, 0, 64, 64, &mut v, false);
     v
 }
-fn at(v: &[u8], x: usize, y: usize) -> [u8; 4] {
+pub(crate) fn at(v: &[u8], x: usize, y: usize) -> [u8; 4] {
     let i = 4 * (y * 64 + x);
     [v[i], v[i + 1], v[i + 2], v[i + 3]]
 }
 /// Attribut 0 : couleur ; attribut 1 : position.
-fn vx(x: f32, y: f32, z: f32, w: f32, c: [f32; 4]) -> [f32; 8] {
+pub(crate) fn vx(x: f32, y: f32, z: f32, w: f32, c: [f32; 4]) -> [f32; 8] {
     [c[0], c[1], c[2], c[3], x, y, z, w]
 }
-const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
+pub(crate) const RED: [f32; 4] = [1.0, 0.0, 0.0, 1.0];
 
 /// Triangle dont les couleurs interpolées se calculent à la main ; chaque mode de rangement donne la même image.
 #[test]
-fn triangle_et_rangements() {
+pub(crate) fn triangle_et_rangements() {
     let mut first = Vec::new();
     for mode in [1, 2, 4, 5, 6, 8, 12] {
         let (mut g, m) = setup();
@@ -116,7 +129,7 @@ fn triangle_et_rangements() {
 
 /// Interpolation en perspective : couleur au milieu d'une arête entre w = 1 et w = 3, et découpe au plan proche.
 #[test]
-fn perspective_et_decoupe() {
+pub(crate) fn perspective_et_decoupe() {
     let (mut g, m) = setup();
     verts(&m, &[vx(-1.0, 1.0, 0.0, 1.0, [1.0, 0.0, 0.0, 1.0]), vx(3.0, 3.0, 0.0, 3.0, [0.0, 1.0, 0.0, 1.0]), vx(-1.0, -1.0, 0.0, 1.0, [1.0, 0.0, 0.0, 1.0])]);
     draw(&mut g, &m, 4, 3);
@@ -138,7 +151,7 @@ fn perspective_et_decoupe() {
 
 /// Profondeur, gabarit, découpe, faces, mélange, masques : effet sur des rectangles.
 #[test]
-fn etats() {
+pub(crate) fn etats() {
     let quad = |z: f32, c: [f32; 4]| [vx(-1.0, 1.0, z, 1.0, c), vx(1.0, 1.0, z, 1.0, c), vx(1.0, -1.0, z, 1.0, c), vx(-1.0, -1.0, z, 1.0, c)];
     let half = |z: f32, c: [f32; 4]| [vx(-1.0, 1.0, z, 1.0, c), vx(0.0, 1.0, z, 1.0, c), vx(0.0, -1.0, z, 1.0, c), vx(-1.0, -1.0, z, 1.0, c)];
     for (info, name) in [(3, "D24S8"), (6, "D32F"), (1, "D16")] {
@@ -220,7 +233,7 @@ fn etats() {
 
 /// Bandes, éventails, quadrilatères, rectangles, points et lignes : surfaces couvertes.
 #[test]
-fn primitives() {
+pub(crate) fn primitives() {
     let c = [1.0; 4];
     let p = [(-0.5, 0.5), (0.5, 0.5), (-0.5, -0.5), (0.5, -0.5)].map(|(x, y)| vx(x, y, 0.0, 1.0, c));
     let full = 32 * 32;
@@ -239,7 +252,7 @@ fn primitives() {
 
 /// Formats de cible : valeur écrite puis relue.
 #[test]
-fn formats_de_cible() {
+pub(crate) fn formats_de_cible() {
     for (fmt, num, want) in [(26, tex::UNORM, 0xBF40_80FFu32 as u64), (8, tex::UNORM, 0x3C1F | 0), (32, tex::FLOAT, 0), (25, tex::UNORM, 0), (14, tex::FLOAT, 1f32.to_bits() as u64)] {
         let (mut g, m) = setup();
         target(&mut g, &m, 2, fmt, num);
@@ -263,7 +276,7 @@ fn formats_de_cible() {
 
 /// Texture (linéaire, tuiles, BC1, mipmaps) par un nuanceur écrit à la main : SAMPLE R0, R0.xy puis export.
 #[test]
-fn textures() {
+pub(crate) fn textures() {
     let sample = |op: u32| vec![2u32, 1 << 23 | 0x8000_0000, 0, 0x9420_0688, op, 1 << 12 | 2 << 15 | 3 << 18 | 0xF000_0000, 1 << 23 | 2 << 26 | 3 << 29, 0];
     let tri = |u: f32, v: f32| [vx(-1.0, 1.0, 0.0, 1.0, [0.0, 0.0, 0.0, 0.0]), vx(1.0, 1.0, 0.0, 1.0, [u, 0.0, 0.0, 0.0]), vx(1.0, -1.0, 0.0, 1.0, [u, v, 0.0, 0.0]), vx(-1.0, -1.0, 0.0, 1.0, [0.0, v, 0.0, 0.0])];
     for mode in [1, 2, 4] {
@@ -323,7 +336,7 @@ fn textures() {
 
 /// Nuanceur de géométrie recopieur (écrit à la main : lecture de l'anneau, écritures, EMIT) : même image que sans lui.
 #[test]
-fn geometrie() {
+pub(crate) fn geometrie() {
     let v = [vx(-1.0, 1.0, 0.0, 1.0, [1.0, 0.0, 0.0, 1.0]), vx(1.0, 1.0, 0.0, 1.0, [0.0, 1.0, 0.0, 1.0]), vx(-1.0, -1.0, 0.0, 1.0, [0.0, 0.0, 1.0, 1.0])];
     let (mut g, m) = setup();
     verts(&m, &v);

@@ -593,7 +593,7 @@ fn quad(st: &State, t: &Tri, ctx: &mut Ctx, x: i32, y: i32, mut cov: u32, par: &
             if simple && st.rop == 0xCC {
                 let old: [f32; 4] = std::array::from_fn(|j| e[j] as f32 * (1.0 / 255.0));
                 if b.on {
-                    c = blend(b, c.map(|v| v.clamp(0.0, 1.0)), color[1][l], old, st.blend_const);
+                    c = blend(b, c.map(quant8), color[1][l], old, st.blend_const);
                 }
                 for j in 0..4 {
                     if mask >> j & 1 != 0 {
@@ -614,7 +614,9 @@ fn quad(st: &State, t: &Tri, ctx: &mut Ctx, x: i32, y: i32, mut cov: u32, par: &
                 continue;
             }
             if b.on && !int {
-                if matches!(tg.num, tex::UNORM | tex::SRGB) {
+                if tg.num == tex::UNORM && matches!(tg.format, 1 | 7 | 26) {
+                    c = c.map(quant8);
+                } else if matches!(tg.num, tex::UNORM | tex::SRGB) {
                     c = c.map(|v| v.clamp(0.0, 1.0));
                 }
                 c = blend(b, c, color[1][l], old, st.blend_const);
@@ -630,6 +632,13 @@ fn quad(st: &State, t: &Tri, ctx: &mut Ctx, x: i32, y: i32, mut cov: u32, par: &
     cov.count_ones() as u64
 }
 
+/// Source d'un mélange vers une cible de 8 bits par composante : arrondie à cette précision avant le mélange,
+/// comme le font les mélangeurs en virgule fixe (même résultat par le processeur graphique).
+#[inline]
+fn quant8(v: f32) -> f32 {
+    ((v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)
+}
+
 /// Opération logique sur les octets (code ROP3 de source et destination).
 fn rop(r: u32, s: u8, d: u8) -> u8 {
     let mut o = 0;
@@ -641,6 +650,15 @@ fn rop(r: u32, s: u8, d: u8) -> u8 {
     o
 }
 
+/// Profondeur à la précision du tampon (24 ou 16 bits, flottante sinon).
+#[inline]
+pub fn quant_z(format: u32, z: f32) -> f32 {
+    match format {
+        17 | 18 => (((z as f64 * 16_777_215.0 + 0.5) as u32) as f64 / 16_777_215.0) as f32,
+        5 => (z * 65535.0 + 0.5).floor() / 65535.0,
+        _ => z,
+    }
+}
 fn depth_test(st: &State, t: &Tri, x: i32, y: i32, mut cov: u32, z: [f32; 4]) -> u32 {
     let Some(tg) = &st.depth else { return cov };
     if !st.z_test && st.stencil.is_none() {
@@ -656,7 +674,9 @@ fn depth_test(st: &State, t: &Tri, x: i32, y: i32, mut cov: u32, z: [f32; 4]) ->
             continue;
         }
         let i = py * tg.w + px;
-        let zok = !st.z_test || tex::compare(st.z_func, z[l], zs[i]);
+        // Comparaison à la précision du tampon, comme la valeur rangée.
+        let zq = quant_z(tg.format, z[l]);
+        let zok = !st.z_test || tex::compare(st.z_func, zq, zs[i]);
         if let Some(sides) = &st.stencil {
             let s = &sides[!t.front as usize];
             let old = ss[i];
@@ -674,12 +694,7 @@ fn depth_test(st: &State, t: &Tri, x: i32, y: i32, mut cov: u32, z: [f32; 4]) ->
             continue;
         }
         if st.z_test && st.z_write {
-            zs[i] = match tg.format {
-                // Profondeur rangée sur 24 ou 16 bits.
-                17 | 18 => (((z[l] as f64 * 16_777_215.0 + 0.5) as u32) as f64 / 16_777_215.0) as f32,
-                5 => (z[l] * 65535.0 + 0.5).floor() / 65535.0,
-                _ => z[l],
-            };
+            zs[i] = zq;
         }
     }
     cov

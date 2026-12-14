@@ -265,6 +265,8 @@ pub struct Hw {
     frame: Option<Arc<Shot>>,
     shots: Vec<Arc<Shot>>,
     pub stats: Stats,
+    /// Essais : faute volontaire (3 découpe décalée, 4 référence de gabarit, 5 constantes du dessin précédent).
+    fault: u32,
 }
 
 const WINDOW: u64 = 65536;
@@ -359,6 +361,7 @@ impl Hw {
             frame: None,
             shots: Vec::new(),
             stats: Stats::default(),
+            fault: o.fault,
         }))
     }
 
@@ -445,7 +448,10 @@ impl Hw {
         let v = match s.fmt {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::R8Unorm | wgpu::TextureFormat::Rg8Unorm => [b(0), b(1), b(2), b(3)],
             wgpu::TextureFormat::Rgba8UnormSrgb => [tex::srgb_to_linear(b(0) as f32) as f64, tex::srgb_to_linear(b(1) as f32) as f64, tex::srgb_to_linear(b(2) as f32) as f64, b(3)],
-            wgpu::TextureFormat::Rgb10a2Unorm => c.map(|v| v.clamp(0.0, 1.0) as f64),
+            wgpu::TextureFormat::Rgb10a2Unorm => {
+                let w = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+                [(w & 1023) as f64 / 1023.0, (w >> 10 & 1023) as f64 / 1023.0, (w >> 20 & 1023) as f64 / 1023.0, (w >> 30) as f64 / 3.0]
+            }
             _ => c.map(|v| v as f64),
         };
         self.clears.retain(|x| x.0.id != s.id);
@@ -743,7 +749,7 @@ impl Hw {
         }
         // Constantes : reprises si elles n'ont pas changé.
         let uni = match self.last_uni {
-            Some((at, n)) if self.unis[at as usize / 4..][..n] == *c.uni => at,
+            Some((at, n)) if self.fault == 5 || self.unis[at as usize / 4..][..n] == *c.uni => at,
             _ => {
                 let at = (self.unis.len() * 4).next_multiple_of(self.ualign);
                 self.unis.resize(at / 4, 0);
@@ -763,7 +769,7 @@ impl Hw {
         self.verts.extend_from_slice(c.verts);
         let k = self.k;
         self.stats.draws += 1;
-        self.pass.as_mut().unwrap().draws.push(Rec { pipe: c.pipe, bg, uni, v0, v1: v0 + c.verts.len() as u64 * 4, n: (c.verts.len() / c.words) as u32, scissor: c.scissor.map(|v| v * k), sref: c.sref, bconst: c.bconst });
+        self.pass.as_mut().unwrap().draws.push(Rec { pipe: c.pipe, bg, uni, v0, v1: v0 + c.verts.len() as u64 * 4, n: (c.verts.len() / c.words) as u32, scissor: [(c.scissor[0] + (self.fault == 3) as u32) * k, c.scissor[1] * k, (c.scissor[2] - (self.fault == 3) as u32) * k, c.scissor[3] * k], sref: c.sref ^ (self.fault == 4) as u32, bconst: c.bconst });
         if self.verts.len() > 4 << 20 || self.unis.len() > 2 << 20 {
             self.submit();
         }

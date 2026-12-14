@@ -876,6 +876,8 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
         let c = format!("bitcast<vec4f>(col[{}])", src.min(&7));
         if *kind == 1 {
             let _ = writeln!(o, "o.c{n} = floor(clamp({c}, vec4f(0.0), vec4f(1.0)) * 255.0 + 0.5) / 255.0;");
+        } else if *kind == 2 {
+            let _ = writeln!(o, "o.c{n} = floor(clamp({c}, vec4f(0.0), vec4f(1.0)) * vec4f(1023.0, 1023.0, 1023.0, 3.0) + 0.5) / vec4f(1023.0, 1023.0, 1023.0, 3.0);");
         } else {
             let _ = writeln!(o, "o.c{n} = {c};");
         }
