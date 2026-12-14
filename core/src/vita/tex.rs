@@ -539,14 +539,18 @@ fn yuv(m: &Mem, t: &TexWords, at: u32, w: u32, h: u32, put: &mut dyn FnMut(u32, 
 #[derive(Clone)]
 pub struct Sampler {
     pub img: std::sync::Arc<Image>,
-    u_mode: u32,
-    v_mode: u32,
-    mag: bool,
-    min: bool,
-    mip: bool,
-    mip_linear: bool,
-    bias: f32,
-    gamma: bool,
+    pub(crate) u_mode: u32,
+    pub(crate) v_mode: u32,
+    pub(crate) mag: bool,
+    pub(crate) min: bool,
+    pub(crate) mip: bool,
+    pub(crate) mip_linear: bool,
+    pub(crate) bias: f32,
+    pub(crate) gamma: bool,
+    /// Texture prise telle quelle dans une image tenue sur le processeur graphique (numéro de surface, 0 sinon) :
+    /// `img` est alors vide, et `words` sert à la décoder si le dessin logiciel doit s'en charger.
+    pub fb: u32,
+    pub words: TexWords,
 }
 
 impl Sampler {
@@ -564,7 +568,14 @@ impl Sampler {
             mip_linear: !strided && t.f(0, 9, 1) != 0,
             bias: if strided { 0.0 } else { (t.f(0, 21, 6) as f32 - 31.0) / 8.0 },
             gamma: t.f(0, 27, 2) != 0,
+            fb: 0,
+            words: *t,
         }
+    }
+    /// Texture qui est une image dessinée sur le processeur graphique (voir `gpu::Gpu::direct`).
+    pub fn surface(t: &TexWords, id: u32) -> Sampler {
+        let img = Image { faces: vec![vec![Level { w: t.width(), h: t.height(), t: Texels::U8(Vec::new()) }]], unknown: false };
+        Sampler { fb: id, ..Sampler::new(t, std::sync::Arc::new(img)) }
     }
     fn wrap(mode: u32, i: i32, n: i32) -> i32 {
         match mode {

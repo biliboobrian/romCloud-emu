@@ -1068,7 +1068,7 @@ fn test(d: &mut Dec, w: u64, p: &mut Program) {
 // --- Moteur abstrait ---
 
 #[derive(Clone, Copy, PartialEq)]
-enum Fc {
+pub(crate) enum Fc {
     Eq,
     Ne,
     Lt,
@@ -1078,7 +1078,7 @@ enum Fc {
 }
 
 /// Opérations sur quatre voies de 32 bits. Les masques valent 0 ou tous les bits à 1.
-trait Back {
+pub(crate) trait Back {
     type V: Copy;
     fn k(&mut self, v: u32) -> Self::V;
     fn ld(&mut self, off: usize) -> Self::V;
@@ -1257,11 +1257,11 @@ pub fn exp2(x: f32) -> f32 {
     (s * f64::from_bits(((n as i64 + 1023) as u64) << 52)) as f32
 }
 
-struct Lower<'a, B: Back> {
-    b: &'a mut B,
+pub(crate) struct Lower<'a, B: Back> {
+    pub(crate) b: &'a mut B,
     /// Programme avec prédicats ou sauts : écritures masquées.
-    masked: bool,
-    branches: bool,
+    pub(crate) masked: bool,
+    pub(crate) branches: bool,
 }
 
 impl<B: Back> Lower<'_, B> {
@@ -1370,7 +1370,7 @@ impl<B: Back> Lower<'_, B> {
         self.b.or(r, s)
     }
     /// Composante en valeur entière étendue (types entiers) ou flottante.
-    fn raw(&mut self, o: &Opnd, c: u32) -> B::V {
+    pub(crate) fn raw(&mut self, o: &Opnd, c: u32) -> B::V {
         match o.ty {
             Ty::F32 | Ty::U32 | Ty::S32 => self.word(o, c),
             Ty::F16 => {
@@ -1457,7 +1457,7 @@ impl<B: Back> Lower<'_, B> {
         v
     }
     /// Écrit la composante `c`.
-    fn put(&mut self, o: &Opnd, c: u32, v: B::V, m: Option<B::V>) {
+    pub(crate) fn put(&mut self, o: &Opnd, c: u32, v: B::V, m: Option<B::V>) {
         match o.ty {
             Ty::F32 | Ty::U32 | Ty::S32 => self.store_word(o, c, v, m),
             Ty::F16 => {
@@ -1661,7 +1661,7 @@ impl<B: Back> Lower<'_, B> {
     }
 
     /// Masques d'écriture, par composante.
-    fn masks(&mut self, pred: u8) -> [Option<B::V>; 4] {
+    pub(crate) fn masks(&mut self, pred: u8) -> [Option<B::V>; 4] {
         let act = if self.branches { Some(self.b.ld(offset_of!(Ctx, active))) } else { None };
         let p = |s: &mut Self, i: usize, inv: bool| {
             let v = s.b.ld(offset_of!(Ctx, pred) + 16 * i);
@@ -1758,7 +1758,7 @@ impl<B: Back> Lower<'_, B> {
         let v = self.fmin(v, z, true);
         self.fmin(v, o, false)
     }
-    fn to_u8(&mut self, v: B::V) -> B::V {
+    pub(crate) fn to_u8(&mut self, v: B::V) -> B::V {
         let c = self.clamp01(v);
         let k = self.kf(255.0);
         let x = self.b.fmul(c, k);
@@ -1771,7 +1771,7 @@ impl<B: Back> Lower<'_, B> {
         self.b.fmul(f, k)
     }
 
-    fn op(&mut self, o: &Op) {
+    pub(crate) fn op(&mut self, o: &Op) {
         let m = self.masks(o.pred);
         match &o.u {
             U::Nop | U::Branch(_) => {}
@@ -2202,7 +2202,7 @@ impl Back for Interp<'_> {
 }
 
 /// Numéro d'attente d'une étiquette.
-fn slot_of(p: &Program) -> BTreeMap<usize, usize> {
+pub(crate) fn slot_of(p: &Program) -> BTreeMap<usize, usize> {
     p.labels.iter().enumerate().map(|(i, &l)| (l, i & 63)).collect()
 }
 

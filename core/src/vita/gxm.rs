@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use super::gpu;
 use super::gxp::{self, Gxp};
 use super::hle::thread::Wait;
 use super::hle::F;
@@ -53,6 +54,10 @@ pub struct Scene {
     depth: DepthBuf,
     depth_key: u32,
     store: bool,
+    /// Reprise de la profondeur gardée, valeurs de fond, vidages faits par le processeur graphique.
+    load: bool,
+    bg: (f32, u8),
+    gpu_flushes: u32,
     draws: Vec<Draw>,
 }
 
@@ -116,6 +121,8 @@ pub struct Gxm {
     pub time: f64,
     pub compiled: u64,
     threads: usize,
+    /// Dessin sur le processeur graphique (None : dessin logiciel).
+    pub gpu: Option<Box<gpu::Gpu>>,
 }
 
 impl Gxm {
@@ -158,12 +165,13 @@ impl Gxm {
             time: 0.0,
             compiled: 0,
             threads: std::thread::available_parallelism().map_or(4, |n| n.get()).min(8),
+            gpu: None,
         };
         g.load_cache();
         Ok(g)
     }
     pub fn stats(&self) -> String {
-        format!("GXM {:.2} s ({} scènes, {} dessins, {} sommets, {} triangles, {:.1} Mpixels, {} programmes traduits)", self.time, self.scenes, self.draws, self.vertices, self.triangles, self.pixels as f64 / 1e6, self.compiled)
+format!("GXM {:.2} s ({} scènes, {} dessins, {} sommets, {} triangles, {:.1} Mpixels, {} programmes traduits){}", self.time, self.scenes, self.draws, self.vertices, self.triangles, self.pixels as f64 / 1e6, self.compiled, self.gpu.as_ref().map_or(String::new(), |g| format!(", {}", g.stats_line())))
     }
     fn cache_file(&self) -> Option<PathBuf> {
         self.dir.as_ref().map(|d| d.join(format!("gxm-{}.bin", std::env::consts::ARCH)))
@@ -231,10 +239,17 @@ impl Gxm {
         self.gxps.insert(p, g.clone());
         Some(g)
     }
-    fn texture(&mut self, m: &Mem, t: &TexWords) -> Option<Sampler> {
+    /// `direct` : la texture peut rester une image tenue sur le processeur graphique (lue par lui seul).
+    fn texture(&mut self, m: &Mem, t: &TexWords, direct: bool) -> Option<Sampler> {
         let n = tex::size(t);
         if t.data() == 0 || !m.ok(t.data(), n.max(1)) {
             return None;
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            if let Some(id) = direct.then(|| g.direct(t)).flatten() {
+                return Some(Sampler::surface(t, id));
+            }
+            g.need(t.data(), n);
         }
         let key = [t.0[0] & 0x87FE_0E06, t.0[1], t.0[2], t.0[3] & 0x7FFF_FFFF, 0];
         let hit = self.textures.get(&key).cloned();
@@ -261,7 +276,7 @@ impl Gxm {
         self.textures.insert(key, Cached { hash: h, scene: self.scene_id, img: img.clone() });
         Some(Sampler::new(t, img))
     }
-    fn samplers(&mut self, m: &Mem, g: &Gxp, s: &Stage) -> Vec<Option<Sampler>> {
+    fn samplers(&mut self, m: &Mem, g: &Gxp, s: &Stage, direct: bool) -> Vec<Option<Sampler>> {
         let mut out: Vec<Option<Sampler>> = Vec::new();
         let mut units: Vec<u32> = g.samplers.iter().map(|s| s.1).collect();
         units.extend(g.inputs.iter().filter_map(|i| if let gxp::Input::Tex { unit, .. } = i { Some(*unit) } else { None }));
@@ -271,7 +286,7 @@ impl Gxm {
             if out.len() <= u as usize {
                 out.resize(u as usize + 1, None);
             }
-            out[u as usize] = self.texture(m, &s.tex[u as usize]);
+            out[u as usize] = self.texture(m, &s.tex[u as usize], direct);
         }
         out
     }
@@ -471,11 +486,14 @@ impl Vita {
             return 0;
         }
         let (v, f, streams) = (cx.v.clone(), cx.f.clone(), cx.streams);
-        let vs = g.samplers(&m, &vp.gxp, &v);
+        let verify_on = g.verify;
+        let vs = g.samplers(&m, &vp.gxp, &v, false);
         let vsa = g.secondary(&m, &vp.gxp, &v, &vs);
         let (fsa, fs) = match &fp {
             Some(p) => {
-                let s = g.samplers(&m, &p.gxp, &f);
+                // Le programme secondaire tourne ici : s'il lit une texture, elle doit être décodée.
+                let direct = !verify_on && !p.gxp.secondary.ops.iter().any(|o| matches!(o.u, usse::U::Sample { .. }));
+                let s = g.samplers(&m, &p.gxp, &f, direct);
                 let sa = g.secondary(&m, &p.gxp, &f, &s);
                 (sa, s)
             }
@@ -705,9 +723,31 @@ impl Vita {
         let t0 = std::time::Instant::now();
         let g = &mut self.gxm;
         let threads = g.threads;
+        let (m, verify) = (self.mem, g.verify);
         let Some(s) = g.contexts.get_mut(&cxp).and_then(|c| c.scene.as_mut()) else { return };
-        let draws = std::mem::take(&mut s.draws);
-        if !draws.is_empty() {
+        let mut draws = std::mem::take(&mut s.draws);
+        let mut done = false;
+        if let (Some(gpu), false) = (g.gpu.as_mut(), draws.is_empty()) {
+            // La vérification des programmes traduits se fait dans le dessin logiciel.
+            done = !verify && gpu.flush(&s.target, &draws, &gpu::DepthSpec { key: s.depth_key, load: s.load, z: s.bg.0, s: s.bg.1, first: s.gpu_flushes == 0 });
+            if done {
+                s.gpu_flushes += 1;
+            } else {
+                // Repli : l'image et les textures prises d'une image reviennent en mémoire.
+                gpu.stats.soft += 1;
+                gpu.need_target(&s.target);
+                for x in draws.iter_mut().flat_map(|d| d.samplers.iter_mut().flatten()).filter(|x| x.fb != 0) {
+                    gpu.need(x.words.data(), tex::size(&x.words));
+                    *x = Sampler::new(&x.words, Arc::new(tex::decode(&m, &x.words)));
+                }
+                if s.depth.z.is_empty() {
+                    let (w, h) = (s.depth.w, s.depth.h);
+                    let kept = if s.load { g.depths.remove(&s.depth_key).filter(|d| d.w == w && d.h == h) } else { None };
+                    s.depth = kept.unwrap_or_else(|| DepthBuf { w, h, z: vec![s.bg.0; (w * h) as usize], s: vec![s.bg.1; (w * h) as usize] });
+                }
+            }
+        }
+        if !done && !draws.is_empty() {
             let r = raster::flush(&s.target, &mut s.depth, &draws, threads);
             g.pixels += r.pixels;
             g.checked += r.checked;
@@ -967,11 +1007,16 @@ fn begin(v: &mut Vita) -> u32 {
     let target = Target { mem: m, color: if on { m.r32(cs + 4) } else { 0 }, format: if on { m.r32(cs + 8) } else { 0 }, layout: if on { m.r32(cs + 12) } else { 0 }, stride: if on { m.r32(cs + 16) } else { w as u32 }, w, h };
     let (flags, key) = if ds != 0 { (m.r32(ds), m.r32(ds + 4)) } else { (0, 0) };
     let (bz, bs) = if ds != 0 { (m.rf32(ds + 12), m.r32(ds + 16) as u8) } else { (1.0, 0) };
-    let kept = if flags & 2 != 0 { v.gxm.depths.remove(&key).filter(|d| d.w == w && d.h == h) } else { None };
-    let depth = kept.unwrap_or_else(|| DepthBuf { w, h, z: vec![bz; (w * h) as usize], s: vec![bs; (w * h) as usize] });
+    // Avec le processeur graphique, la profondeur du dessin logiciel n'est faite que s'il sert (repli).
+    let depth = if v.gxm.gpu.is_some() {
+        DepthBuf { w, h, z: Vec::new(), s: Vec::new() }
+    } else {
+        let kept = if flags & 2 != 0 { v.gxm.depths.remove(&key).filter(|d| d.w == w && d.h == h) } else { None };
+        kept.unwrap_or_else(|| DepthBuf { w, h, z: vec![bz; (w * h) as usize], s: vec![bs; (w * h) as usize] })
+    };
     let cx = v.gxm.contexts.get_mut(&cxp).unwrap();
     cx.default_view(w, h);
-    cx.scene = Some(Scene { target, depth, depth_key: key, store: flags & 4 != 0, draws: Vec::new() });
+    cx.scene = Some(Scene { target, depth, depth_key: key, store: flags & 4 != 0, load: flags & 2 != 0, bg: (bz, bs), gpu_flushes: 0, draws: Vec::new() });
     // Les uniformes et l'état restent ; les anneaux repartent de zéro.
     cx.v.ring.2 = 0;
     cx.f.ring.2 = 0;
@@ -986,7 +1031,10 @@ fn end(v: &mut Vita) -> u32 {
     }
     v.flush_scene(cxp);
     let s = v.gxm.contexts.get_mut(&cxp).unwrap().scene.take().unwrap();
-    if s.store && s.depth_key != 0 {
+    if let Some(g) = v.gxm.gpu.as_mut() {
+        g.end_scene(s.depth_key, s.store);
+    }
+    if s.store && s.depth_key != 0 && !s.depth.z.is_empty() {
         if v.gxm.depths.len() > 64 {
             v.gxm.depths.clear();
         }
@@ -1343,6 +1391,9 @@ fn sp_fragment(v: &mut Vita) -> u32 {
     };
     let a = v.kalloc(64);
     v.mem.w32(a, p);
+    if let Some(gpu) = &v.gxm.gpu {
+        gpu.pipes.register(&g, gpu::pipes::guess(g.hash, ty, &blend));
+    }
     v.gxm.fprogs.insert(a, Arc::new(Fragment { gxp: g, run, blend, ty }));
     v.mem.w32(out, a);
     0

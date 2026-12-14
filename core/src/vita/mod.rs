@@ -1,7 +1,8 @@
 //! PlayStation Vita : ARMv7 recompilé (`crate::arm7`), noyau simulé, GXM (programmes USSE traduits).
 //!
 //! - `loader` : ELF et SELF en clair ; `fs` : VPK et dossiers ;
-//! - `hle` : noyau et bibliothèques ; `gxm` : graphismes ; `usse` : programmes de la carte ; `raster`, `tex` : dessin.
+//! - `hle` : noyau et bibliothèques ; `gxm` : graphismes ; `usse` : programmes de la carte ; `raster`, `tex` : dessin
+//!   logiciel ; `gpu` : dessin sur le processeur graphique (VITA_GPU=0 : dessin logiciel).
 //!
 //! Les fichiers chiffrés (PKG, SELF du commerce, PUP) ne sont pas gérés : aucune clé, aucun déchiffrement.
 //!
@@ -18,6 +19,7 @@ use crate::arm7::{Mem, EV_BKPT, EV_NONE, EV_SVC, SLACK};
 use crate::system::{Machine, SystemInfo};
 
 pub mod fs;
+pub mod gpu;
 pub mod gxm;
 pub mod gxp;
 pub mod hle;
@@ -169,6 +171,15 @@ impl Vita {
         // svc SYS_EXIT ; svc SYS_RET ; boucle du fil d'affichage : svc suivant, blx r1, svc fini, b boucle.
         for (i, w) in [0xEF00_0000 | SYS_EXIT, 0xEAFF_FFFE, 0xEF00_0000 | SYS_RET, 0xEAFF_FFFE, 0xEF00_0000 | SYS_DQ_NEXT, 0xE12F_FF31, 0xEF00_0000 | SYS_DQ_DONE, 0xEAFF_FFFB].into_iter().enumerate() {
             v.mem.w32(STUBS + 4 * i as u32, w);
+        }
+        if !cfg!(test) && std::env::var("VITA_GPU").as_deref() != Ok("0") {
+            match gpu::Gpu::new(mem, dir, &gpu::Opts::from_env()) {
+                Ok(g) => {
+                    gpu::log(&format!("[vita] dessin sur le processeur graphique : {}", g.name));
+                    v.gxm.gpu = Some(g);
+                }
+                Err(e) => gpu::log(&format!("[vita] dessin logiciel : {e}")),
+            }
         }
         v.schedule(FRAME, Ev::Vblank);
         Ok(v)
@@ -595,6 +606,20 @@ impl Vita {
     /// Image affichée : tampon de la console, agrandi à 960 × 544.
     fn present(&mut self) {
         let d = &self.k.display;
+        // Image tenue sur le processeur graphique : montrée de là s'il y a une vue, sinon ramenée en mémoire.
+        if let Some(g) = self.gxm.gpu.as_mut() {
+            let ok = d.base != 0 && d.w != 0 && d.h != 0 && d.format != 0x6080_0000;
+            if g.present(if ok { d.base } else { 0 }, d.pitch, d.w, d.h) {
+                return;
+            }
+        }
+        self.present_mem();
+        if let Some(v) = self.gxm.gpu.as_ref().and_then(|g| g.has_view()) {
+            v.upload(&self.frame, 960, 544);
+        }
+    }
+    fn present_mem(&mut self) {
+        let d = &self.k.display;
         if d.base == 0 || d.w == 0 || d.h == 0 {
             return;
         }
@@ -650,6 +675,17 @@ impl Machine for Vita {
     fn flush(&mut self) {
         self.e.save_cache();
         self.gxm.save_cache();
+        if let Some(g) = self.gxm.gpu.as_mut() {
+            g.save();
+        }
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        if let Some(g) = self.gxm.gpu.as_mut() {
+            g.set_scale(k);
+        }
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.gxm.gpu.as_mut().map(|g| g.view())
     }
     fn set_verify(&mut self, on: bool) {
         self.e.set_verify(on);
