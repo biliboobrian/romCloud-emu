@@ -801,6 +801,14 @@ impl Vita {
 
 // --- Initialisation, contextes ---
 
+/// sceGxmFinish, sceGxmNotificationWait : le programme attend la fin des dessins, souvent pour lire lui-même
+/// une image. Celles tenues sur le processeur graphique reviennent en mémoire.
+fn finish(v: &mut Vita) -> u32 {
+    if let Some(g) = v.gxm.gpu.as_mut() {
+        g.finish();
+    }
+    0
+}
 fn zero(_: &mut Vita) -> u32 {
     0
 }
@@ -1767,7 +1775,7 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceGxmVshInitialize", initialize),
     ("sceGxmTerminate", terminate),
     ("sceGxmGetNotificationRegion", notif_region),
-    ("sceGxmNotificationWait", zero),
+    ("sceGxmNotificationWait", finish),
     ("sceGxmMapMemory", zero),
     ("sceGxmUnmapMemory", zero),
     ("sceGxmMapVertexUsseMemory", map_usse),
@@ -1776,7 +1784,7 @@ pub const TABLE: &[(&str, F)] = &[
     ("sceGxmUnmapFragmentUsseMemory", zero),
     ("sceGxmCreateContext", create_context),
     ("sceGxmDestroyContext", destroy_context),
-    ("sceGxmFinish", zero),
+    ("sceGxmFinish", finish),
     ("sceGxmSyncObjectCreate", sync_create),
     ("sceGxmSyncObjectDestroy", zero),
     ("sceGxmCreateRenderTarget", rt_create),

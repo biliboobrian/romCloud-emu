@@ -54,6 +54,10 @@ fn read_to(v: &mut Vita, id: u32, p: u32, n: u32, at: Option<u64>) -> u32 {
 }
 fn write_from(v: &mut Vita, id: u32, p: u32, n: u32, at: Option<u64>) -> u32 {
     let m = v.mem;
+    // Image tenue sur le processeur graphique (capture d'écran) : ramenée en mémoire avant d'être lue.
+    if let Some(g) = v.gxm.gpu.as_mut() {
+        g.need(p, n);
+    }
     if id == 1 || id == 2 {
         v.print(m.slice(p, n));
         return n;

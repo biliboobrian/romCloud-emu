@@ -51,12 +51,14 @@ pub struct Opts {
     pub sync: bool,
     /// Textures prises d'une image dessinée ici : toujours par la mémoire.
     pub no_direct: bool,
+    /// sceGxmFinish ne ramène pas les images en mémoire (le programme ne les lit pas lui-même).
+    pub no_finish: bool,
     /// Essais : faute volontaire.
     pub fault: u32,
 }
 
 impl Opts {
-    /// VITA_GPU_API (vulkan, dx12), VITA_GPU_OPTS (sync, nodirect).
+    /// VITA_GPU_API (vulkan, dx12), VITA_GPU_OPTS (sync, nodirect, nofinish).
     pub fn from_env() -> Opts {
         let mut o = Opts::default();
         match std::env::var("VITA_GPU_API").as_deref() {
@@ -68,6 +70,7 @@ impl Opts {
             match w {
                 "sync" => o.sync = true,
                 "nodirect" => o.no_direct = true,
+                "nofinish" => o.no_finish = true,
                 _ => {}
             }
         }
@@ -170,6 +173,7 @@ struct GTex {
     /// Vue en sRGB (textures de 8 bits lues avec correction).
     srgb: Option<wgpu::TextureView>,
     used: u64,
+    bytes: u64,
 }
 
 struct DTex {
@@ -778,6 +782,13 @@ impl Gpu {
         }
     }
 
+    /// Le programme attend la fin des dessins : il peut ensuite lire lui-même les images.
+    pub fn finish(&mut self) {
+        if !self.o.no_finish {
+            self.sync_all();
+        }
+    }
+
     /// Tout revient en mémoire (essais, changement de résolution).
     pub fn sync_all(&mut self) {
         for i in 0..self.surfs.len() {
@@ -834,7 +845,8 @@ impl Gpu {
         let view = t.create_view(&Default::default());
         let srgb = (!float).then(|| t.create_view(&wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8UnormSrgb), ..Default::default() }));
         let out = if gamma { srgb.clone().unwrap() } else { view.clone() };
-        self.texs.insert(key, GTex { _img: img.clone(), view, srgb, used: frame });
+        let bytes = levels.iter().map(|l| (l.w * l.h) as u64 * if float { 8 } else { 4 }).sum();
+        self.texs.insert(key, GTex { _img: img.clone(), view, srgb, used: frame, bytes });
         out
     }
 
@@ -1206,9 +1218,17 @@ impl Gpu {
     pub fn present(&mut self, base: u32, pitch: u32, w: u32, h: u32) -> bool {
         self.frame_no += 1;
         self.tick += 1;
+        if self.frame_no % 16 == 0 {
+            // Textures : celles que le programme a remplacées (plus personne ne tient l'image décodée) partent
+            // aussitôt, les autres après un temps sans emploi ; au-delà de 256 Mo, tout ce qui ne sert pas.
+            let frame = self.frame_no;
+            self.texs.retain(|_, t| t.used + 300 >= frame && (Arc::strong_count(&t._img) > 1 || t.used + 2 >= frame));
+            if self.texs.values().map(|t| t.bytes).sum::<u64>() > 256 << 20 {
+                self.texs.retain(|_, t| t.used + 2 >= frame);
+            }
+        }
         if self.frame_no % 64 == 0 {
             let frame = self.frame_no;
-            self.texs.retain(|_, t| t.used + 300 >= frame);
             // Surfaces sans emploi depuis longtemps : la mémoire reprend la main.
             let mut i = 0;
             while i < self.surfs.len() {
