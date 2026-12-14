@@ -5,6 +5,7 @@ pub mod isa;
 pub mod jit;
 #[cfg(test)]
 mod tests;
+pub mod wgsl;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -356,6 +357,8 @@ pub type Fn = unsafe extern "C" fn(*mut Ctx);
 /// Nuanceur prêt à tourner.
 pub struct Shader {
     pub program: isa::Program,
+    /// Somme du microcode.
+    pub hash: u64,
     pub f: Fn,
 }
 unsafe impl Send for Shader {}
@@ -453,7 +456,7 @@ impl Cache {
             }
         };
         // SAFETY : fonction de type `Fn`.
-        let s = Arc::new(Shader { program, f: unsafe { std::mem::transmute::<usize, Fn>(f) } });
+        let s = Arc::new(Shader { program, hash: h, f: unsafe { std::mem::transmute::<usize, Fn>(f) } });
         self.map.insert(h, s.clone());
         Ok(s)
     }

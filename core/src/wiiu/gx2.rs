@@ -28,7 +28,12 @@ pub struct Gx2 {
     apertures: Vec<(u32, u32, u32, u32)>,
     pub swapped: u64,
 }
-pub type Image = (usize, usize, std::sync::Arc<Vec<u32>>);
+/// Image d'une sortie : pixels 0xAABBGGRR chez l'hôte (largeur, hauteur), ou copie gardée par le processeur graphique.
+#[derive(Clone)]
+pub enum Image {
+    Cpu(usize, usize, std::sync::Arc<Vec<u32>>),
+    Hw(std::sync::Arc<super::gfx::Shot>),
+}
 
 const CTX: u32 = 0x2_8000;
 
@@ -41,11 +46,17 @@ impl Gx2 {
     }
     pub fn flush(&mut self) {
         self.gpu.shaders.lock().unwrap().save();
+        if let Some(h) = &self.gpu.hw {
+            h.pipes.save();
+        }
     }
     pub fn describe(&self) -> String {
         let s = &self.gpu.stats;
         let c = self.gpu.shaders.lock().unwrap();
         let mut o = format!(" ; GX2 : {} échanges, {} dessins, {} sommets, {} triangles, {} pixels en {} fois, {} nuanceurs traduits ({} du cache), {} textures ; sommets {:.2} s, dessin {:.2} s, textures {:.2} s", self.swapped, s.draws, s.verts, s.tris, s.pixels, s.flushes, c.compiled, c.loaded, s.decoded, s.t_vertex, s.t_raster, s.t_tex);
+        if let Some(h) = &self.gpu.hw {
+            o += &format!("\nGX2 : {} ; {} dessins par le processeur graphique, {} par le dessin logiciel", h.describe(), s.hw_draws, s.fallbacks);
+        }
         for l in self.gpu.log.iter().chain(c.unknown.iter()).take(12) {
             o += &format!("\nGX2 : {l}");
         }
@@ -623,6 +634,21 @@ fn scan_out(os: &mut Os) {
     let Os { gx, mem, .. } = os;
     gx.gpu.flush();
     let Some(k) = gx.gpu.color_surf(mem, b, r[0], r[1], r[2]) else { return };
+    // Dessinée par le processeur graphique : copiée là-bas.
+    if gx.gpu.surfs[k].loc != 0 {
+        if let (Some(g), Some(hw)) = (gx.gpu.surfs[k].g.clone(), gx.gpu.hw.as_mut()) {
+            let img = Image::Hw(hw.shot(&g, s.w, s.h));
+            if target & 3 != 0 {
+                gx.scan[0] = Some(img.clone());
+            }
+            if target & 0xC != 0 {
+                gx.scan[1] = Some(img);
+            }
+            os.gx.stamp += 1;
+            return;
+        }
+    }
+    gx.gpu.host(k);
     let t = &gx.gpu.surfs[k].t;
     let (w, h) = ((s.w as usize).min(t.w), (s.h as usize).min(t.h));
     let mut v = Vec::with_capacity(w * h);
@@ -639,7 +665,7 @@ fn scan_out(os: &mut Os) {
             }));
         }
     }
-    let img = (w, h, std::sync::Arc::new(v));
+    let img = Image::Cpu(w, h, std::sync::Arc::new(v));
     if target & 3 != 0 {
         gx.scan[0] = Some(img.clone());
     }

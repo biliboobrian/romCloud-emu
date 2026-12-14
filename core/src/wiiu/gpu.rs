@@ -3,6 +3,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use super::gfx::{self, pipes, Hw, SurfTex, TexRef};
+use super::latte::wgsl::{self, Layout, Link};
 use super::latte::{self, isa, Binds, Ctx, Shader, ONES};
 use super::mem::Mem;
 use super::raster::{self, Blend, Draw, Input, State, StencilSide, Target, Tri, Vertex};
@@ -20,6 +22,9 @@ pub struct Surf {
     pub t: Arc<Target>,
     pub dirty: bool,
     pub version: u64,
+    /// Texture du processeur graphique, et copie à jour : 0 celle de l'hôte (`t`), 1 la texture, 2 les deux.
+    pub g: Option<Arc<SurfTex>>,
+    pub loc: u8,
 }
 struct TexEntry {
     tex: Arc<Texture>,
@@ -41,6 +46,9 @@ pub struct Stats {
     pub t_raster: f64,
     pub t_vertex: f64,
     pub t_tex: f64,
+    /// Dessins faits par le processeur graphique, et rendus au dessin logiciel.
+    pub hw_draws: u64,
+    pub fallbacks: u64,
 }
 
 pub struct Gpu {
@@ -59,6 +67,27 @@ pub struct Gpu {
     pub log: Vec<String>,
     index_type: u32,
     instances: u32,
+    /// Dessin par le processeur graphique (None : tout au dessin logiciel).
+    pub hw: Option<Box<Hw>>,
+    plan: Option<HwPlan>,
+    /// Essais (WIIU_GPU_LOG) : raison des relectures.
+    debug: bool,
+    pub why: &'static str,
+    layouts: HashMap<u64, Result<Arc<Layout>, String>>,
+}
+
+/// Dessin préparé pour le processeur graphique.
+struct HwPlan {
+    colors: Vec<Arc<SurfTex>>,
+    depth: Option<Arc<SurfTex>>,
+    key: pipes::Key,
+    sh: Option<Arc<Shader>>,
+    lay: Arc<Layout>,
+    pipe: wgpu::RenderPipeline,
+    texs: Vec<TexRef>,
+    uni: Vec<u32>,
+    sref: u32,
+    dims: (u32, u32),
 }
 
 fn f(v: u32) -> f32 {
@@ -87,7 +116,64 @@ fn mem_hash(mem: &Mem, r: &[(u32, u32)], full: bool) -> u64 {
 impl Gpu {
     pub fn new(dir: Option<&Path>) -> Gpu {
         let threads = std::env::var("WIIU_THREADS_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
-        Gpu { regs: vec![0; 0xE000], contexts: HashMap::new(), context: 0, surfs: Vec::new(), textures: HashMap::new(), shaders: latte::Cache::new(dir), queue: Vec::new(), ctx: Ctx::new(), pool: raster::Pool::new(threads.saturating_sub(1)), frame: 0, version: 0, stats: Stats::default(), log: Vec::new(), index_type: 0, instances: 1 }
+        Gpu { regs: vec![0; 0xE000], contexts: HashMap::new(), context: 0, surfs: Vec::new(), textures: HashMap::new(), shaders: latte::Cache::new(dir), queue: Vec::new(), ctx: Ctx::new(), pool: raster::Pool::new(threads.saturating_sub(1)), frame: 0, version: 0, stats: Stats::default(), log: Vec::new(), index_type: 0, instances: 1, hw: None, plan: None, debug: std::env::var_os("WIIU_GPU_LOG").is_some(), why: "", layouts: HashMap::new() }
+    }
+    /// Dessin sur le processeur graphique (Err : aucun utilisable, le dessin logiciel reste).
+    pub fn enable_hw(&mut self, dir: Option<&Path>, o: &gfx::Opts) -> Result<(), String> {
+        let h = Hw::new(dir, o)?;
+        gfx::log(&format!("[wiiu] dessin sur le processeur graphique : {}", h.name));
+        self.hw = Some(h);
+        Ok(())
+    }
+    /// Résolution interne : les surfaces reviennent chez l'hôte et repartent à la nouvelle taille.
+    pub fn set_scale(&mut self, k: u32) {
+        let Some(max) = self.hw.as_ref().map(|h| h.max_k) else { return };
+        let k = k.clamp(1, max);
+        if self.hw.as_ref().is_some_and(|h| h.k == k) {
+            return;
+        }
+        self.flush();
+        for i in 0..self.surfs.len() {
+            self.host(i);
+            self.surfs[i].loc = 0;
+            self.surfs[i].g = None;
+        }
+        let h = self.hw.as_mut().unwrap();
+        h.submit();
+        h.k = k;
+    }
+    /// Copie de l'hôte mise à jour (relue du processeur graphique au besoin).
+    pub fn host(&mut self, k: usize) {
+        let s = &mut self.surfs[k];
+        if s.loc == 1 {
+            if let (Some(hw), Some(g)) = (self.hw.as_mut(), s.g.as_ref()) {
+                hw.download(g, &s.t);
+                if self.debug {
+                    eprintln!("[gx2] surface {:08x} ({} × {}, format {}, rangement {}) relue : {}", s.base, s.t.w, s.t.h, s.t.format, s.l.mode, self.why);
+                }
+            }
+            s.loc = 2;
+        }
+        self.why = "";
+    }
+    /// Texture de la surface, créée au besoin (contenu pas forcément à jour) ; None : format non rendu ici.
+    fn gpu_tex(&mut self, k: usize) -> Option<Arc<SurfTex>> {
+        let hw = self.hw.as_mut()?;
+        let s = &mut self.surfs[k];
+        if s.g.is_none() {
+            s.g = Some(hw.surf(&s.t)?);
+        }
+        s.g.clone()
+    }
+    /// Texture de la surface, à jour.
+    fn on_gpu(&mut self, k: usize) -> Option<Arc<SurfTex>> {
+        let g = self.gpu_tex(k)?;
+        let s = &mut self.surfs[k];
+        if s.loc == 0 {
+            self.hw.as_mut()?.upload(&g, &s.t);
+            s.loc = 2;
+        }
+        Some(g)
     }
     #[inline]
     pub fn r(&self, a: u32) -> u32 {
@@ -202,6 +288,15 @@ impl Gpu {
                         _ => c,
                     };
                     tex::pack(fmt, num, raster::swap_out(sw, n, c), &mut e[..t.bpp]);
+                    if sw == 0 {
+                        if let Some(g) = self.gpu_tex(k) {
+                            self.hw.as_mut().unwrap().clear_color(&g, c, &e[..t.bpp]);
+                            self.touch(k);
+                            self.surfs[k].loc = 1;
+                            return;
+                        }
+                    }
+                    self.surfs[k].loc = 0;
                     if t.bpp == 4 {
                         let v = [e[0], e[1], e[2], e[3]];
                         // SAFETY : tableaux de quatre octets, sans contrainte d’alignement.
@@ -219,6 +314,16 @@ impl Gpu {
             [2, base, size, info, view, z, s, flags, ..] => {
                 if let Some(k) = self.depth_surf(mem, *base, *size, *info, *view) {
                     self.flush();
+                    // Effacement partiel : l'autre moitié doit être à jour là où il se fait.
+                    let g = if flags & 3 == 3 { self.gpu_tex(k) } else { self.on_gpu(k) };
+                    if let Some(g) = g {
+                        self.hw.as_mut().unwrap().clear_depth(&g, (flags & 1 != 0).then(|| f(*z)), (flags & 2 != 0).then_some(*s & 0xFF));
+                        self.touch(k);
+                        self.surfs[k].loc = 1;
+                        return;
+                    }
+                    self.host(k);
+                    self.surfs[k].loc = 0;
                     let t = self.surfs[k].t.clone();
                     let (zs, ss) = t.zs();
                     if flags & 1 != 0 {
@@ -246,6 +351,10 @@ impl Gpu {
             return;
         }
         self.flush();
+        if self.why.is_empty() {
+            self.why = "rangement en mémoire";
+        }
+        self.host(k);
         let s = &mut self.surfs[k];
         s.dirty = false;
         if let Some(p) = mem.ptr(s.base, 1) {
@@ -300,6 +409,7 @@ impl Gpu {
         self.flush();
         for k in 0..self.surfs.len() {
             if self.surfs[k].dirty && matches!(self.surfs[k].l.mode, 0 | 1 | 16) {
+                self.why = "surface linéaire à la fin du dessin";
                 self.write_back(mem, k);
             }
         }
@@ -329,6 +439,7 @@ impl Gpu {
         let mut i = 0;
         while i < self.surfs.len() {
             if hit(&self.surfs[i]) {
+                self.why = "autre vue de la même mémoire";
                 self.write_back(mem, i);
                 self.surfs.remove(i);
                 self.textures.retain(|_, e| e.from.is_none());
@@ -348,7 +459,7 @@ impl Gpu {
             }
         }
         self.version += 1;
-        self.surfs.push(Surf { base: a, l, slice, size, t: Arc::new(tg), dirty: false, version: self.version });
+        self.surfs.push(Surf { base: a, l, slice, size, t: Arc::new(tg), dirty: false, version: self.version, g: None, loc: 0 });
         Some(self.surfs.len() - 1)
     }
     pub fn color_surf(&mut self, mem: &Mem, base: u32, size: u32, info: u32, view: u32) -> Option<usize> {
@@ -388,6 +499,9 @@ impl Gpu {
             self.surfs.remove(k);
             self.textures.retain(|_, e| e.from.is_none());
         }
+        if let Some(h) = self.hw.as_mut() {
+            h.tidy();
+        }
     }
 
     // --- Textures ---
@@ -406,6 +520,8 @@ impl Gpu {
                 }
             }
             self.flush();
+            self.why = "texture décodée";
+            self.host(k);
             let t0 = std::time::Instant::now();
             let s = &self.surfs[k];
             let n = (bits / 8) as usize;
@@ -459,7 +575,7 @@ impl Gpu {
     }
 
     /// Ressources d'une étape (0 pixel, 1 sommet, 2 géométrie).
-    fn binds(&mut self, mem: &Mem, stage: usize, p: &isa::Program) -> Binds {
+    fn binds(&mut self, mem: &Mem, stage: usize, p: &isa::Program, with_tex: bool) -> Binds {
         let mut b = Binds::default();
         if p.cfile {
             let base = if stage == 0 { 0x3_0000 } else { 0x3_1000 };
@@ -492,7 +608,7 @@ impl Gpu {
             if b.tex.len() <= k {
                 b.tex.resize(k + 1, None);
             }
-            if b.tex[k].is_none() {
+            if b.tex[k].is_none() && with_tex {
                 let i = ((0x3_8000 + (res + t.resource) * 28 - REGS) >> 2) as usize;
                 let r: [u32; 7] = self.regs[i..i + 7].try_into().unwrap();
                 if r[6] >> 30 == 2 && r[2] != 0 {
@@ -551,11 +667,15 @@ impl Gpu {
     }
 
     /// État de dessin d'après les registres.
-    fn state(&mut self, mem: &Mem) -> Option<State> {
+    /// Rend aussi les surfaces de couleur et de profondeur, et dit si la profondeur sera écrite. Les ressources du
+    /// nuanceur de pixels et les marques des surfaces sont posées ensuite, selon qui dessine.
+    #[allow(clippy::type_complexity)]
+    fn state(&mut self, mem: &Mem) -> Option<(State, Vec<usize>, Option<usize>, bool)> {
         let ps = self.shader(mem, 0x2_8840, 0x2_8844);
         let cc = self.r(0x2_8808);
         let target = if cc >> 4 & 7 != 0 { 0 } else { self.r(0x2_8238) & self.r(0x2_823C) };
         let mut colors = Vec::new();
+        let mut ci = Vec::new();
         let (mut out, mut masks, mut blends, mut swaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let exports = (self.r(0x2_8854) >> 1 & 15).max(1);
         let mut used = Vec::new();
@@ -571,6 +691,7 @@ impl Gpu {
             let Some(s) = self.color_surf(mem, base, size, info, view) else { continue };
             colors.push(Some(self.surfs[s].t.clone()));
             used.push(self.surfs[s].base);
+            ci.push(s);
             out.push(if cc >> 1 & 1 != 0 { 0 } else { k.min(exports - 1).min(7) as usize });
             masks.push(m);
             let bl = self.r(if cc >> 7 & 1 != 0 { 0x2_8780 + 4 * k } else { 0x2_8804 });
@@ -619,34 +740,24 @@ impl Gpu {
         let at = self.r(0x2_8410);
         let sh = self.r(0x2_880C);
         let alpha = (at >> 3 & 1 != 0 && at & 7 != 7).then(|| (at & 7, f(self.r(0x2_8438))));
-        let binds = match &ps {
-            Some(s) => {
-                let p = s.clone();
-                self.binds(mem, 0, &p.program)
-            }
-            None => Binds::default(),
-        };
-        // Les textures ont pu faire ranger des surfaces : celles du dessin sont reprises par leur cible.
+        // Une surface créée après une autre a pu la faire oublier : indices revus.
         for (k, b) in used.iter().enumerate() {
             let tg = colors[k].clone();
             match self.surfs.iter().position(|s| s.base == *b && tg.as_ref().is_some_and(|t| Arc::ptr_eq(t, &s.t))) {
-                Some(i) => {
-                    self.version += 1;
-                    self.surfs[i].dirty = true;
-                    self.surfs[i].version = self.version;
-                }
-                None => colors[k] = None,
+                Some(i) => ci[k] = i,
+                None => return None,
             }
         }
-        let mut dt = None;
         if let Some(k) = depth {
-            dt = Some(self.surfs[k].t.clone());
-            if dc >> 2 & 1 != 0 || stencil {
-                self.touch(k);
+            if k >= self.surfs.len() || !self.surfs[k].t.depth {
+                return None;
             }
         }
+        let dt = depth.map(|k| self.surfs[k].t.clone());
+        let zdirty = dc >> 2 & 1 != 0 || stencil;
+        let binds = Binds::default();
         let kills = ps.as_ref().is_some_and(|s| s.program.kill);
-        Some(State {
+        Some((State {
             ps,
             binds,
             inputs,
@@ -670,7 +781,7 @@ impl Gpu {
             z_range: (f(self.r(0x2_82D0)), f(self.r(0x2_82D4))),
             kills,
             sample_mask: false,
-        })
+        }, ci, depth, zdirty))
     }
 
     fn draw(&mut self, mem: &Mem, index: Option<u32>, count: u32) {
@@ -703,9 +814,41 @@ impl Gpu {
         };
         let restart = (index.is_some() && self.r(0x2_8A94) & 1 != 0).then(|| self.r(0x2_840C));
         // Les textures des sommets d'abord, puis l'état (qui prend les surfaces).
-        let vb = self.binds(mem, 1, &vs.program);
+        let vb = self.binds(mem, 1, &vs.program, true);
         let fetch = self.fetch_ops(mem);
-        let Some(st) = self.state(mem) else { return };
+        let Some((mut st, ci, di, zdirty)) = self.state(mem) else { return };
+        self.plan = None;
+        if self.hw.is_some() {
+            match self.hw_plan(mem, &st, &ci, di) {
+                Ok(p) => self.plan = Some(p),
+                Err(e) => {
+                    self.stats.fallbacks += 1;
+                    self.note(format!("dessin logiciel : {e}"));
+                }
+            }
+        }
+        let loc = if self.plan.is_some() {
+            self.stats.hw_draws += 1;
+            1
+        } else {
+            // Dessin logiciel : surfaces chez l'hôte, puis ressources du nuanceur (textures décodées).
+            for &k in ci.iter().chain(&di) {
+                self.why = "dessin logiciel";
+                self.host(k);
+            }
+            if let Some(s) = st.ps.clone() {
+                st.binds = self.binds(mem, 0, &s.program, true);
+            }
+            0
+        };
+        for &k in &ci {
+            self.touch(k);
+            self.surfs[k].loc = loc;
+        }
+        if let (Some(k), true) = (di, zdirty) {
+            self.touch(k);
+            self.surfs[k].loc = loc;
+        }
         let st = Arc::new(st);
         self.stats.draws += 1;
         let prim = self.r(0x8958) & 63;
@@ -732,7 +875,10 @@ impl Gpu {
             let mut o = self.vertices(mem, &vs, &vb, &fetch, &order, base, inst, n, gs);
             self.stats.verts += order.len() as u64;
             let prim = if gs {
-                let Some((v, p, i)) = self.geometry(mem, &o, &ind, prim, n) else { return };
+                let Some((v, p, i)) = self.geometry(mem, &o, &ind, prim, n) else {
+                    self.plan = None;
+                    return;
+                };
                 o = Out { pos: v, params: p, ring: Vec::new(), size: Vec::new() };
                 ind = i;
                 4
@@ -741,6 +887,7 @@ impl Gpu {
             };
             self.assemble(&st, o, &ind, prim, n);
         }
+        self.plan = None;
         self.stats.t_vertex += t0.elapsed().as_secs_f64();
         if self.queue.len() >= 2000 {
             self.flush();
@@ -864,8 +1011,8 @@ impl Gpu {
     fn geometry(&mut self, mem: &Mem, o: &Out, ind: &[u32], prim: u32, n: usize) -> Option<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<u32>)> {
         let gs = self.shader(mem, 0x2_886C, 0x2_8870)?;
         let copy = self.shader(mem, 0x2_8858, 0x2_885C)?;
-        let gb = self.binds(mem, 2, &gs.program);
-        let cb = self.binds(mem, 1, &copy.program);
+        let gb = self.binds(mem, 2, &gs.program, true);
+        let cb = self.binds(mem, 1, &copy.program, true);
         let per = match prim {
             1 => 1,
             2 => 2,
@@ -1101,8 +1248,221 @@ impl Gpu {
         }
         self.stats.tris += d.tris.len() as u64;
         if !d.tris.is_empty() {
-            self.queue.push(d);
+            if self.plan.is_some() {
+                self.hw_draw(&d);
+            } else {
+                self.queue.push(d);
+            }
         }
+    }
+
+    // --- Dessin par le processeur graphique ---
+
+    /// Disposition des constantes d'un nuanceur de pixels (gardée par microcode).
+    fn layout(&mut self, ps: Option<&Arc<Shader>>) -> Result<Arc<Layout>, String> {
+        let h = ps.map_or(0, |s| s.hash);
+        if let Some(l) = self.layouts.get(&h) {
+            return l.clone();
+        }
+        let l = match ps {
+            Some(s) => wgsl::layout(&s.program).map(Arc::new),
+            None => wgsl::layout(&isa::Program::default()).map(Arc::new),
+        };
+        self.layouts.insert(h, l.clone());
+        l
+    }
+
+    /// Texture d'un nuanceur de pixels pour le processeur graphique : (texture, dimension).
+    fn hw_texture(&mut self, mem: &Mem, d: Desc) -> Result<(TexRef, u32), String> {
+        let a = if tile::is_macro(d.mode) { d.base & !0x700 } else { d.base };
+        let (bits, block) = tex::bpp(d.format);
+        let single = d.level.1 == 0 && matches!(d.dim, 1 | 5 | 0);
+        let found = self.surfs.iter().position(|s| s.base == a && s.l.mode == d.mode && s.l.bpp == bits && block == 1 && s.l.pitch == d.pitch && d.h as usize <= s.t.h && s.slice == d.slice.0 && d.slice.0 == d.slice.1);
+        if let (Some(k), true) = (found, single) {
+            // Surface dessinée, lue telle quelle si le format est le même.
+            let t = &self.surfs[k].t;
+            let plain = |n: u32| matches!(n, tex::UNORM | tex::SRGB);
+            let same = !t.depth && t.format == d.format && d.w as usize <= t.w && (tex::comps(d.format).1 || plain(d.num) && plain(t.num));
+            if same {
+                if let Some(g) = self.on_gpu(k) {
+                    if let Some(r) = self.hw.as_ref().unwrap().surf_ref(&g, d.w, d.h, d.num == tex::SRGB) {
+                        return Ok((r, if d.dim == 5 { 1 } else { d.dim }));
+                    }
+                }
+            }
+        }
+        let t = self.texture(mem, d);
+        let dim = t.dim;
+        self.hw.as_mut().unwrap().texture(&t).map(|r| (r, dim)).ok_or_else(|| "texture en volume ou entière".to_string())
+    }
+
+    /// Prépare le dessin par le processeur graphique ; Err : ce réglage reste au dessin logiciel.
+    fn hw_plan(&mut self, mem: &Mem, st: &State, ci: &[usize], di: Option<usize>) -> Result<HwPlan, String> {
+        use super::raster::Input;
+        if st.rop != 0xCC && !ci.is_empty() {
+            return Err("opération logique".into());
+        }
+        let mut dims = None;
+        let mut colors = Vec::new();
+        let mut outs = Vec::new();
+        for (i, &k) in ci.iter().enumerate() {
+            let t = &self.surfs[k].t;
+            let (fmt, quant) = gfx::color_format(t.format, t.num).ok_or(format!("cible de format {} ({})", t.format, t.num))?;
+            if st.swaps[i] != 0 {
+                return Err("composantes permutées".into());
+            }
+            let b = pipes::blend_bits(&st.blends[i]);
+            if b != 0 && (!gfx::blendable(fmt) || pipes::blend_state(b).is_err()) {
+                return Err("mélange absent du matériel".into());
+            }
+            if *dims.get_or_insert((t.w, t.h)) != (t.w, t.h) {
+                return Err("cibles de tailles différentes".into());
+            }
+            colors.push((fmt, b, st.masks[i] as u8 & 15));
+            // Sans mélange, l'arrondi sur 8 bits se fait dans le nuanceur, au demi supérieur comme le dessin logiciel.
+            outs.push((st.out[i] as u8, (quant && b == 0) as u8));
+        }
+        let mut depth = None;
+        let mut sref = 0;
+        if let Some(k) = di {
+            let t = &self.surfs[k].t;
+            if *dims.get_or_insert((t.w, t.h)) != (t.w, t.h) {
+                return Err("profondeur d'une autre taille".into());
+            }
+            let mut masks = 0;
+            if let Some([f, b]) = &st.stencil {
+                if (f.mask, f.write, f.refv) != (b.mask, b.write, b.refv) {
+                    return Err("gabarit différent par face".into());
+                }
+                masks = f.mask as u32 | (f.write as u32) << 8;
+                sref = f.refv as u32;
+            }
+            depth = Some((self.hw.as_ref().unwrap().depth_format(t.format), pipes::depth_bits(st), masks));
+        }
+        let dims = dims.ok_or("aucune cible")?;
+        let lay = self.layout(st.ps.as_ref())?;
+        let defaults = [[0.0; 4], [0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 0.0], [1.0; 4]];
+        let inputs: Vec<u8> = st.inputs.iter().take(32).map(|i: &Input| match i.param {
+            Some(_) => wgsl::IN_PARAM | if i.flat { wgsl::IN_FLAT } else { 0 } | if i.linear { wgsl::IN_LINEAR } else { 0 },
+            None => defaults.iter().position(|d| *d == i.default).unwrap_or(0) as u8,
+        }).collect();
+        let link = Link { inputs, pos_gpr: st.pos_gpr.map(|r| (r & 127) as u8), face: st.face.map(|(r, c)| ((r & 127) as u8, (c & 3) as u8)), outs, alpha: st.alpha.is_some(), zmode: if st.z_export { 2 } else { 0 } };
+        if link.varyings().len() > 14 {
+            return Err("trop d'entrées interpolées".into());
+        }
+        if !self.queue.is_empty() {
+            self.flush();
+        }
+        // Constantes et échantillonneurs, puis textures.
+        let b = match &st.ps {
+            Some(s) => {
+                let s = s.clone();
+                self.binds(mem, 0, &s.program, false)
+            }
+            None => Binds::default(),
+        };
+        let scale = self.hw.as_ref().unwrap().k;
+        let mut uni = vec![0u32; lay.total as usize * 4];
+        let (func, aref) = st.alpha.unwrap_or((7, 0.0));
+        uni[..4].copy_from_slice(&[aref.to_bits(), func, scale, 0]);
+        uni[4..6].copy_from_slice(&[st.z_range.0.to_bits(), st.z_range.1.to_bits()]);
+        for (i, v) in b.loops.iter().take(32).enumerate() {
+            uni[8 + i] = *v;
+        }
+        let mut texs: Vec<TexRef> = Vec::new();
+        let mut info: Vec<Option<(TexRef, u32, [u32; 7])>> = Vec::new();
+        for &res in &lay.texs {
+            let i = ((0x3_8000 + res * 28 - REGS) >> 2) as usize;
+            let r: [u32; 7] = self.regs[i..i + 7].try_into().unwrap();
+            if r[6] >> 30 == 2 && r[2] != 0 {
+                let (t, dim) = self.hw_texture(mem, Desc::from_regs(&r))?;
+                texs.push(t.clone());
+                info.push(Some((t, dim, r)));
+            } else {
+                texs.push(self.hw.as_ref().unwrap().dummy());
+                info.push(None);
+            }
+        }
+        for (n, &(res, smp)) in lay.slots.iter().enumerate() {
+            let k = lay.texs.iter().position(|x| *x == res).unwrap_or(0);
+            let Some((t, dim, r)) = &info[k] else { continue };
+            let d = Desc::from_regs(r);
+            let s = b.samplers.get(smp as usize).copied().unwrap_or_default();
+            let at = ((wgsl::SLOTS + wgsl::SLOT * n as u32) * 4) as usize;
+            let flags = s.mag as u32 | (s.min as u32) << 1 | (s.mip & 3) << 2 | (s.zfilter as u32) << 4 | (dim & 7) << 8 | (s.compare & 7) << 12 | t.k << 16;
+            let w: [u32; 24] = [t.w, t.h, t.d, t.levels, s.clamp[0], s.clamp[1], s.clamp[2], flags, s.lod[0].to_bits(), s.lod[1].to_bits(), s.lod[2].to_bits(), 0, s.border[0].to_bits(), s.border[1].to_bits(), s.border[2].to_bits(), s.border[3].to_bits(), r[4] >> 16 & 7, r[4] >> 19 & 7, r[4] >> 22 & 7, r[4] >> 25 & 7, d.level.0, d.level.1, d.slice.0, d.slice.1];
+            uni[at..at + 24].copy_from_slice(&w);
+        }
+        let at = lay.cfile_at as usize * 4;
+        for (i, v) in b.cfile.iter().take(lay.cfile as usize * 4).enumerate() {
+            uni[at + i] = *v;
+        }
+        for (k, &(at, n)) in lay.blocks.iter().enumerate() {
+            if let Some(v) = b.blocks.get(k) {
+                for (i, x) in v.iter().take(n as usize * 4).enumerate() {
+                    uni[at as usize * 4 + i] = *x;
+                }
+            }
+        }
+        // Cibles : sur le processeur graphique, à jour.
+        let mut cs = Vec::new();
+        for &k in ci {
+            cs.push(self.on_gpu(k).ok_or("cible refusée")?);
+        }
+        let ds = match di {
+            Some(k) => Some(self.on_gpu(k).ok_or("profondeur refusée")?),
+            None => None,
+        };
+        if texs.iter().any(|t| t.surf.is_some_and(|id| cs.iter().any(|c| c.id == id))) {
+            return Err("texture prise à la cible du dessin".into());
+        }
+        let key = pipes::Key { ps: st.ps.as_ref().map_or(0, |s| s.hash), link, colors, depth };
+        let pipe = self.hw.as_mut().unwrap().pipes.get(&key, st.ps.as_ref(), &lay)?;
+        Ok(HwPlan { colors: cs, depth: ds, key, sh: st.ps.clone(), lay, pipe, texs, uni, sref, dims: (dims.0 as u32, dims.1 as u32) })
+    }
+
+    /// Triangles d'un dessin, déjà à l'écran, donnés au processeur graphique.
+    fn hw_draw(&mut self, d: &Draw) {
+        let (Some(plan), Some(hw)) = (self.plan.as_mut(), self.hw.as_mut()) else { return };
+        let st = &*d.st;
+        let z_of = |t: &Tri, j: usize| d.verts[t.v[j] as usize].p[2] + t.offset;
+        // Profondeur hors de l'intervalle : bornée par le nuanceur, comme le fait le dessin logiciel.
+        let (lo, hi) = (st.z_range.0.max(0.0), st.z_range.1.min(1.0));
+        let mut key = plan.key.clone();
+        let mut pipe = plan.pipe.clone();
+        if key.link.zmode == 0 && d.tris.iter().any(|t| (0..3).any(|j| !(z_of(t, j) >= lo && z_of(t, j) <= hi))) {
+            key.link.zmode = 1;
+            pipe = match hw.pipes.get(&key, plan.sh.as_ref(), &plan.lay) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+        }
+        let var = key.link.varyings();
+        let words = key.link.vertex_words();
+        let (w, h) = (plan.dims.0 as f32, plan.dims.1 as f32);
+        let mut v: Vec<u32> = Vec::with_capacity(d.tris.len() * 3 * words);
+        let slots: Vec<(usize, bool)> = var.iter().map(|(r, f)| (st.inputs[*r].param.unwrap_or(0) as usize, f & wgsl::IN_FLAT != 0)).collect();
+        for t in &d.tris {
+            // Face avant : sens des aiguilles d'une montre à l'écran (les sommets sont déjà rangés ainsi).
+            for j in if t.front { [0, 1, 2] } else { [0, 2, 1] } {
+                let p = d.verts[t.v[j] as usize].p;
+                let cw = 1.0 / p[3];
+                let snap = |x: f32| (x * 256.0).round_ties_even() / 256.0;
+                let (x, y) = (snap(p[0]) / w * 2.0 - 1.0, 1.0 - snap(p[1]) / h * 2.0);
+                let z = p[2] + t.offset;
+                let zc = if key.link.zmode == 1 { 0.5 } else { z };
+                v.extend_from_slice(&[(x * cw).to_bits(), (y * cw).to_bits(), (zc * cw).to_bits(), cw.to_bits()]);
+                for &(slot, flat) in &slots {
+                    let i = if flat { t.v[0] } else { t.v[j] } as usize * d.n + slot;
+                    v.extend_from_slice(&d.params.get(i).copied().unwrap_or([0.0; 4]).map(f32::to_bits));
+                }
+                if key.link.zmode == 1 {
+                    v.extend_from_slice(&[z.to_bits(), 0, 0, 0]);
+                }
+            }
+        }
+        let sc = st.scissor.map(|v| v.max(0) as u32);
+        hw.draw(gfx::Cmd { colors: &plan.colors, depth: plan.depth.as_ref(), pipe, texs: &plan.texs, uni: &plan.uni, verts: &v, words, scissor: [sc[0], sc[1], sc[2].saturating_sub(sc[0]), sc[3].saturating_sub(sc[1])], sref: plan.sref, bconst: st.blend_const });
     }
 }
 

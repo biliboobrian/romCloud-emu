@@ -155,7 +155,7 @@ pub struct Tri {
     b: [i64; 3],
     c: [i64; 3],
     inv: f64,
-    offset: f32,
+    pub offset: f32,
 }
 
 /// Dessin : état, sommets et triangles.

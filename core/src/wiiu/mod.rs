@@ -6,6 +6,7 @@ pub mod fmath;
 pub mod font;
 pub mod fs;
 pub mod fsapi;
+pub mod gfx;
 pub mod gpu;
 pub mod gx2;
 pub mod heap;
@@ -64,6 +65,11 @@ impl WiiU {
             let _ = std::fs::create_dir_all(d);
         }
         let mut os = Os::new(content, dir);
+        if !cfg!(test) && std::env::var("WIIU_GPU").as_deref() != Ok("0") {
+            if let Err(e) = os.gx.gpu.enable_hw(dir, &gfx::Opts::from_env()) {
+                gfx::log(&format!("[wiiu] dessin logiciel : {e}"));
+            }
+        }
         let bus = Bus { ctx: &mut *os as *mut Os as *mut _, read: os::bus_read, write: os::bus_write, hle: os::bus_hle, ..Bus::default() };
         let mut cpu = Cpu::new(Config { hle: true, ..Config::ESPRESSO }, os.mem.areas(), bus);
         cpu.sprs[crate::ppc::SPR_HID2] = crate::ppc::HID2_LSQE | crate::ppc::HID2_PSE | crate::ppc::HID2_LCE;
@@ -118,24 +124,48 @@ impl WiiU {
                     v.push(p[0] as u32 | (p[1] as u32) << 8 | (p[2] as u32) << 16 | 0xFF00_0000);
                 }
             }
-            return (v.len() == (w * h) as usize).then_some((w as usize, h as usize, std::sync::Arc::new(v)));
+            return (v.len() == (w * h) as usize).then_some(gx2::Image::Cpu(w as usize, h as usize, std::sync::Arc::new(v)));
         }
         self.os.gx.shown(k)
     }
 
     fn compose(&mut self) {
+        use gx2::Image;
         let view = self.os.io.view;
         let main = (view == 1) as usize;
-        // L'écran demandé, ou l'autre s'il ne montre rien.
-        match self.screen(main).or_else(|| self.screen(main ^ 1)) {
-            Some((w, h, p)) => Self::blit(&mut self.frame, &p, (w, h), (0, 0, WIDTH, HEIGHT)),
-            None => self.frame.fill(0xFF00_0000),
-        }
-        if view == 2 {
-            if let Some((w, h, p)) = self.screen(1) {
-                let (iw, ih) = (INSET.0 as usize, INSET.1 as usize);
-                Self::blit(&mut self.frame, &p, (w, h), (WIDTH - iw - 16, HEIGHT - ih - 16, iw, ih));
+        // L'écran demandé, ou l'autre s'il ne montre rien ; le GamePad en médaillon.
+        let a = self.screen(main).or_else(|| self.screen(main ^ 1));
+        let b = if view == 2 { self.screen(1) } else { None };
+        let (iw, ih) = (INSET.0 as usize, INSET.1 as usize);
+        let inset = (WIDTH - iw - 16, HEIGHT - ih - 16, iw, ih);
+        let hw = matches!(a, Some(Image::Hw(_))) || matches!(b, Some(Image::Hw(_)));
+        if let (true, Some(h)) = (hw, self.os.gx.gpu.hw.as_mut()) {
+            // Images gardées par le processeur graphique : composées là-bas.
+            fn src(i: &Image) -> gfx::Src<'_> {
+                match i {
+                    Image::Hw(s) => gfx::Src::Shot(s),
+                    Image::Cpu(w, h, p) => gfx::Src::Cpu(p, *w as u32, *h as u32),
+                }
             }
+            let mut items = Vec::new();
+            if let Some(i) = &a {
+                items.push((src(i), [0, 0, WIDTH as u32, HEIGHT as u32]));
+            }
+            if let Some(i) = &b {
+                items.push((src(i), [inset.0 as u32, inset.1 as u32, iw as u32, ih as u32]));
+            }
+            h.compose(&items, WIDTH as u32, HEIGHT as u32, &mut self.frame);
+            return;
+        }
+        match &a {
+            Some(Image::Cpu(w, h, p)) => Self::blit(&mut self.frame, p, (*w, *h), (0, 0, WIDTH, HEIGHT)),
+            _ => self.frame.fill(0xFF00_0000),
+        }
+        if let Some(Image::Cpu(w, h, p)) = &b {
+            Self::blit(&mut self.frame, p, (*w, *h), inset);
+        }
+        if let Some(v) = self.os.gx.gpu.hw.as_ref().and_then(|h| h.has_view()) {
+            v.upload(&self.frame, WIDTH as u32, HEIGHT as u32);
         }
     }
 }
@@ -170,6 +200,12 @@ impl Machine for WiiU {
     fn flush(&mut self) {
         self.engine.save_cache();
         self.os.gx.flush();
+    }
+    fn set_internal_scale(&mut self, k: u32) {
+        self.os.gx.gpu.set_scale(k);
+    }
+    fn gpu_view(&mut self) -> Option<std::sync::Arc<crate::gpu_view::GpuView>> {
+        self.os.gx.gpu.hw.as_mut().map(|h| h.view())
     }
     fn set_verify(&mut self, on: bool) {
         self.engine.set_verify(on);
