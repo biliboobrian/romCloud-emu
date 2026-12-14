@@ -289,6 +289,8 @@ impl Gpu {
         let backdrop = pal[0] & 0x3F3F3F | 5 << LAYER;
         let mut top = [backdrop; W];
         let mut second = [backdrop; W];
+        let effects = self.reg16(e, 0x50) >> 6 & 3 != 0 || use3d || (has_obj && self.obj.blends);
+        let plain = !effects && dispcnt >> 13 & 7 == 0;
         for p in (0..4u8).rev() {
             for n in (0..4).rev() {
                 if !enabled[n] || self.reg16(e, 8 + 2 * n) as u8 & 3 != p {
@@ -297,6 +299,15 @@ impl Gpu {
                 let bit = 1u8 << n;
                 let tag = (n as u32) << LAYER;
                 let src = &self.bg[n];
+                if plain {
+                    // Ni fenêtre ni mélange : seul le plan du dessus compte.
+                    for x in 0..W {
+                        let c = src[x];
+                        let take = (c >> 31).wrapping_neg();
+                        top[x] = (c & 0x3F3F3F | tag) & take | top[x] & !take;
+                    }
+                    continue;
+                }
                 for x in 0..W {
                     let c = src[x];
                     let take = (c >> 31).wrapping_neg() & ((win[x] & bit != 0) as u32).wrapping_neg();
