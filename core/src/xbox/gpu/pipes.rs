@@ -295,15 +295,25 @@ impl Pipes {
         }
     }
 
-    /// Demande sans attendre (réglage voisin qui servira sans doute).
-    pub fn ask(&self, k: &Key) {
+    /// Chaîne du réglage `k` si elle est prête ; sinon demandée en tête de file, sans attendre.
+    pub fn try_get(&mut self, k: &Key) -> Option<wgpu::RenderPipeline> {
         let mut w = self.s.w.lock().unwrap();
-        if !w.map.contains_key(k) {
-            w.map.insert(*k, None);
-            w.fresh += 1;
-            w.queue.push_back(*k);
-            self.s.start.notify_one();
+        match w.map.get(k) {
+            Some(Some(p)) => return Some(p.clone()),
+            Some(None) => {
+                if let Some(i) = w.queue.iter().position(|q| q == k) {
+                    let q = w.queue.remove(i).unwrap();
+                    w.queue.push_front(q);
+                }
+            }
+            None => {
+                w.map.insert(*k, None);
+                w.fresh += 1;
+                w.queue.push_front(*k);
+                self.s.start.notify_one();
+            }
         }
+        None
     }
 
     pub fn stats(&self) -> String {

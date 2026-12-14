@@ -743,3 +743,65 @@ fn fautes() {
         assert!(d.over + d.zover + d.sdiff > 0, "faute {fault} non vue : {d:?}");
     }
 }
+
+/// Périphérique d'essai : tient le contenu d'une page gardée et le rend au premier accès.
+struct Holder {
+    ram: *mut u8,
+    held: Option<u32>,
+    ask: Vec<(u32, u32, bool)>,
+    hits: u32,
+}
+impl crate::x86::mem::Device for Holder {
+    fn read(&mut self, _: u32, _: u32) -> Option<u32> {
+        None
+    }
+    fn write(&mut self, _: u32, _: u32, _: u32) -> bool {
+        false
+    }
+    fn port_in(&mut self, _: u16, _: u32) -> u32 {
+        0
+    }
+    fn port_out(&mut self, _: u16, _: u32, _: u32) {}
+    fn guard_hit(&mut self, page: u32) {
+        self.hits += 1;
+        if let Some(v) = self.held.take() {
+            // SAFETY : page de la mémoire de l'essai.
+            unsafe { (self.ram.add((page as usize) << 12) as *mut u32).write_unaligned(v) };
+            self.ask.push((page, 1, false));
+        }
+    }
+    fn guard_changes(&mut self, out: &mut Vec<(u32, u32, bool)>) {
+        out.append(&mut self.ask);
+    }
+}
+
+#[test]
+fn pages_gardees() {
+    use crate::x86::mem::Mem;
+    // Lecture, écriture et copie du système sur une page gardée : le contenu tenu ailleurs revient d'abord, une
+    // seule fois ; l'accès direct est coupé pendant la garde, puis rendu.
+    for kind in 0..3 {
+        let mut m = Mem::new(16 * 4096);
+        m.map(0x8001_0000, 0, 16, true);
+        let ram = m.ram.as_mut_ptr();
+        m.dev = Box::new(Holder { ram, held: Some(0xDEAD_BEEF), ask: vec![(5, 1, true)], hits: 0 });
+        let vp = (0x8001_5000u32 >> 12) as usize;
+        assert!(m.rd[vp] != 0 && m.wr[vp] != 0);
+        m.sync_guards();
+        assert!(m.rd[vp] == 0 && m.wr[vp] == 0 && m.rd[vp + 1] != 0);
+        match kind {
+            0 => assert_eq!(m.r32(0x8001_5000), 0xDEAD_BEEF),
+            1 => {
+                m.w8(0x8001_5001, 0x11);
+                assert_eq!(m.r32(0x8001_5000), 0xDEAD_11EF);
+            }
+            _ => {
+                m.put_bytes(0x8001_4FFE, &[1, 2, 3, 4]);
+                assert_eq!(m.r32(0x8001_5000), 0xDEAD_0403);
+            }
+        }
+        assert!(m.rd[vp] != 0 && m.wr[vp] != 0);
+        m.r32(0x8001_5000);
+        m.touch_range(5 << 12, 4096);
+    }
+}

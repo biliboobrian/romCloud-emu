@@ -35,10 +35,12 @@ pub struct Opts {
     pub no_clamp: bool,
     /// Sans profondeur en flottants avec stencil (essai du repli : 24 bits du matériel).
     pub no_float: bool,
+    /// Attendre les programmes en cours de compilation.
+    pub wait: bool,
 }
 
 impl Opts {
-    /// XBOX_GPU_API (vulkan, dx12), XBOX_GPU_OPTS (noclamp, nofloat).
+    /// XBOX_GPU_API (vulkan, dx12), XBOX_GPU_OPTS (noclamp, nofloat, wait).
     pub fn from_env() -> Opts {
         let mut o = Opts::default();
         match std::env::var("XBOX_GPU_API").as_deref() {
@@ -49,6 +51,7 @@ impl Opts {
         let has = |n: &str| std::env::var("XBOX_GPU_OPTS").is_ok_and(|v| v.split(',').any(|w| w == n));
         o.no_clamp = has("noclamp");
         o.no_float = has("nofloat");
+        o.wait = has("wait");
         o
     }
 }
@@ -155,6 +158,8 @@ pub struct Stats {
     pub downloads: u64,
     pub uploads: u64,
     pub hooks: u64,
+    /// Tracés laissés au dessin logiciel pendant la compilation de leur programme.
+    pub pending: u64,
     pub textures: u64,
     pub time: f64,
 }
@@ -173,6 +178,7 @@ pub struct Gpu {
     /// Format de la profondeur sur 24 bits avec stencil.
     z24: wgpu::TextureFormat,
     ualign: usize,
+    salign: usize,
     enc: Option<wgpu::CommandEncoder>,
     verts: Vec<u8>,
     unis: Vec<u8>,
@@ -210,6 +216,9 @@ pub struct Gpu {
     frame_no: u64,
     last_uni: Option<u32>,
     pub stats: Stats,
+    /// Attendre un programme en cours de compilation (essais, images reproductibles) au lieu de laisser le tracé
+    /// au dessin logiciel.
+    pub wait: bool,
     /// Essais : faute volontaire (0 : aucune).
     pub fault: u32,
 }
@@ -280,6 +289,7 @@ impl Gpu {
             return Err("processeur graphique trop limité".into());
         }
         let ualign = UNI.next_multiple_of(limits.min_uniform_buffer_offset_alignment.max(16) as usize);
+        let salign = limits.min_uniform_buffer_offset_alignment.max(32) as usize;
         let max_dim = limits.max_texture_dimension_2d;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("nv2a"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("nv2a, processeur graphique : {e}"))));
@@ -336,6 +346,7 @@ impl Gpu {
             clamp_ok,
             z24,
             ualign,
+            salign,
             enc: None,
             verts: Vec::new(),
             unis: Vec::new(),
@@ -371,6 +382,7 @@ impl Gpu {
             frame_no: 0,
             last_uni: None,
             stats: Stats::default(),
+            wait: o.wait || cfg!(test),
             fault: 0,
             device,
             queue,
@@ -401,7 +413,8 @@ impl Gpu {
         }
         let at = self.unis.len();
         self.unis.extend_from_slice(d);
-        let n = self.unis.len().next_multiple_of(self.ualign);
+        // Petit bloc : à l'alignement du matériel seulement (les effacements sont nombreux).
+        let n = self.unis.len().next_multiple_of(if d.len() == UNI { self.ualign } else { self.salign });
         self.unis.resize(n, 0);
         if d.len() == UNI {
             self.last_uni = Some(at as u32);
@@ -1070,6 +1083,18 @@ impl Gpu {
         let s = &d.surf;
         let Some(zeta) = self.surface_ok(s) else { return false };
         let Some((key, use_z, bc)) = self.key(d, zeta) else { return false };
+        // Programme pas encore compilé : le dessin logiciel fait ce tracé (même image), sans attendre.
+        let pipe = if self.wait {
+            self.pipes.get(&key)
+        } else {
+            match self.pipes.try_get(&key) {
+                Some(p) => p,
+                None => {
+                    self.stats.pending += 1;
+                    return false;
+                }
+            }
+        };
         self.room(tris.len() * 3 * VSIZE as usize);
         self.target(s, zeta, use_z, false, false);
         // Réglages.
@@ -1145,7 +1170,6 @@ impl Gpu {
         }
         let n = (self.verts.len() / VSIZE as usize) as u32 - v0;
         if n > 0 {
-            let pipe = self.pipes.get(&key);
             let sref = d.st_ref & 0xFF;
             self.pass.as_mut().unwrap().cmds.push(Cmd::Draw { pipe, uni, bg, sc, sref, bc, v0, n });
         }
@@ -1315,6 +1339,6 @@ impl Gpu {
 
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
-        format!("processeur graphique {} ×{} : {} tracés, {} effacements, {} replis logiciels, {} passes, {} envois, {} relectures, {} renvois, {} accès gardés, {} textures, {:.2} s ; {}", self.name, self.k, s.draws, s.clears, s.soft, s.passes, s.submits, s.downloads, s.uploads, s.hooks, s.textures, s.time, self.pipes.stats())
+        format!("processeur graphique {} ×{} : {} tracés, {} effacements, {} replis logiciels, {} passes, {} envois, {} relectures, {} renvois, {} accès gardés, {} textures, {:.2} s ; {}", self.name, self.k, s.draws, s.clears, format!("{} (dont {} en attente d'un programme)", s.soft, s.pending), s.passes, s.submits, s.downloads, s.uploads, s.hooks, s.textures, s.time, self.pipes.stats())
     }
 }
