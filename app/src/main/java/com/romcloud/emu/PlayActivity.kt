@@ -64,6 +64,7 @@ class PlayActivity : Activity() {
             return
         }
         if (threeD()) Native.setInternalScale(handle, scalePref())
+        liveScale = scalePref()
         if (textureOptions()) Native.setTextureRelief(handle, reliefPref())
         if (textureOptions()) Native.setSmooth2d(handle, smooth2dPref())
         gview = if (threeD()) Native.gpuView(handle) else 0L
@@ -250,6 +251,13 @@ class PlayActivity : Activity() {
         )
         if (threeD()) {
             entries += "Résolution interne : ${SCALES_LABEL[SCALES.indexOf(scalePref()).coerceAtLeast(0)]}" to { showScales() }
+            entries += "Baisser la résolution si le jeu ralentit : ${if (autoScalePref()) "oui" else "non"}" to {
+                prefs().edit().putBoolean("autoscale_${system.id}", !autoScalePref()).apply()
+                // Résolution choisie reprise (elle a pu être baissée depuis).
+                Native.setInternalScale(handle, scalePref())
+                liveScale = scalePref()
+                paused = false
+            }
         }
         if (textureOptions()) {
             entries += "Lissage des images 2D : ${SMOOTH_2D[smooth2dPref()]}" to {
@@ -316,6 +324,12 @@ class PlayActivity : Activity() {
     /** Résolution interne gardée (images en 3D) : facteur 1, 2, 4, 6 ou 8. */
     private fun scalePref(): Int = prefs().getInt("scale_${system.id}", 1).takeIf { it in SCALES } ?: 1
 
+    /** Résolution interne baissée d'un cran quand le jeu ne tient pas sa vitesse (non par défaut). */
+    private fun autoScalePref(): Boolean = prefs().getBoolean("autoscale_${system.id}", false)
+
+    /** Résolution interne en cours : celle choisie, ou moins si elle a été baissée (le choix reste gardé). */
+    @Volatile private var liveScale = 1
+
     /** Dessin de la 3D k fois plus fin (bords et textures plus nets ; k² fois plus de pixels à dessiner). */
     private fun showScales() {
         val current = SCALES.indexOf(scalePref()).coerceAtLeast(0)
@@ -324,6 +338,7 @@ class PlayActivity : Activity() {
             .setSingleChoiceItems(SCALES_LABEL, current) { d, which ->
                 prefs().edit().putInt("scale_${system.id}", SCALES[which]).apply()
                 Native.setInternalScale(handle, SCALES[which])
+                liveScale = SCALES[which]
                 d.dismiss()
                 paused = false
             }
@@ -452,11 +467,26 @@ class PlayActivity : Activity() {
             var statEmu = 0L
             var statMax = 0L
             var statShow = 0L
+            // Charge de ce fil annoncée à Android (12 et plus), qui choisit la fréquence des cœurs d'après elle.
+            val hint = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                runCatching {
+                    getSystemService(android.os.PerformanceHintManager::class.java)?.createHintSession(intArrayOf(android.os.Process.myTid()), period)
+                }.getOrNull()
+            } else null
+            // Résolution automatique : durée réelle de 100 images, fenêtres lentes de suite.
+            var windowStart = System.nanoTime()
+            var slowWindows = 0
             try {
                 while (running) {
                     if (paused) {
                         sleep(20)
                         next = System.nanoTime()
+                        statFrames = 0
+                        statEmu = 0
+                        statMax = 0
+                        statShow = 0
+                        windowStart = next
+                        slowWindows = 0
                         continue
                     }
                     // Filtre changé : image d'une autre taille.
@@ -490,12 +520,23 @@ class PlayActivity : Activity() {
                     statEmu += t1 - t0
                     statMax = maxOf(statMax, t1 - t0)
                     statShow += System.nanoTime() - t1
+                    if (android.os.Build.VERSION.SDK_INT >= 31) hint?.reportActualWorkDuration((System.nanoTime() - t0).coerceAtLeast(1))
                     if (statFrames == 100) {
                         android.util.Log.i("romcloud-emu", "100 images : émulation %.1f ms (max %.1f), affichage %.1f ms, sous-alimentations du son %d, échantillons perdus %d".format(statEmu / 1e8, statMax / 1e6, statShow / 1e8, track?.underrunCount ?: -1, dropped))
                         statFrames = 0
                         statEmu = 0
                         statMax = 0
                         statShow = 0
+                        val end = System.nanoTime()
+                        slowWindows = if (end - windowStart > 101 * period) slowWindows + 1 else 0
+                        windowStart = end
+                        // Trois fenêtres de suite : un à-coup (traduction, programmes graphiques) ne suffit pas.
+                        if (slowWindows >= 3 && liveScale > 1 && threeD() && autoScalePref()) {
+                            liveScale = SCALES.last { it < liveScale }
+                            Native.setInternalScale(handle, liveScale)
+                            slowWindows = 0
+                            android.util.Log.i("romcloud-emu", "jeu trop lent : résolution interne ×$liveScale")
+                        }
                     }
                     if (track != null) {
                         // Horloge du son : on attend que le son en réserve redescende à l'avance visée.
@@ -520,6 +561,7 @@ class PlayActivity : Activity() {
                     }
                 }
             } finally {
+                if (android.os.Build.VERSION.SDK_INT >= 31) hint?.close()
                 track?.run {
                     stop()
                     release()
