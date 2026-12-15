@@ -144,11 +144,16 @@ pub fn instance(path: &str) -> Result<wgpu::Instance, String> {
 /// Couche entre wgpu et le pilote : sémaphores « timeline » cachés (wgpu prend des fences ; leur émulation
 /// par Mesa interroge aussi à délai nul pendant les envois), fence de chaque envoi attendue sans fin
 /// (ce qui marche) par un fil à part, et questions sur ces fences répondues d'après lui.
+///
+/// Elle retire aussi le sémaphore « relais » que wgpu passe d'un envoi au suivant : Mesa en fait un fichier
+/// de synchronisation que le noyau attend avant de lancer l'envoi suivant, d'où un trou entre deux envois.
+/// Une seule file ici : l'ordre des envois et les barrières posées par wgpu suffisent. Les sémaphores de
+/// l'écran restent. RCE_KGSL_RELAY=1 garde le relais (comparaison).
 #[cfg(target_os = "android")]
 mod kgsl {
     use ash::vk;
     use ash::vk::Handle;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::ffi::{c_char, CStr};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{mpsc, Condvar, Mutex, OnceLock};
@@ -163,6 +168,7 @@ mod kgsl {
     static RESET: AtomicUsize = AtomicUsize::new(0);
     static DESTROY: AtomicUsize = AtomicUsize::new(0);
     static CREATE: AtomicUsize = AtomicUsize::new(0);
+    static DESTROY_SEM: AtomicUsize = AtomicUsize::new(0);
     /// Appareil (un seul ici), vu à la création des fences.
     static DEVICE: AtomicU64 = AtomicU64::new(0);
 
@@ -172,6 +178,9 @@ mod kgsl {
         fences: Option<HashMap<u64, u64>>,
     }
     static STATE: Mutex<State> = Mutex::new(State { seq: 0, fences: None });
+    /// Sémaphores relais dont le signal a été retiré : l'attente qui va avec l'est aussi.
+    static RELAYS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+    static KEEP_RELAY: OnceLock<bool> = OnceLock::new();
     /// Dernier envoi fini (vu par le fil d'attente).
     static DONE: Mutex<u64> = Mutex::new(0);
     static DONE_CV: Condvar = Condvar::new();
@@ -203,6 +212,7 @@ mod kgsl {
             b"vkWaitForFences" => (&WAIT, wait_fences as *const () as usize),
             b"vkResetFences" => (&RESET, reset_fences as *const () as usize),
             b"vkDestroyFence" => (&DESTROY, destroy_fence as *const () as usize),
+            b"vkDestroySemaphore" => (&DESTROY_SEM, destroy_semaphore as *const () as usize),
             b"vkCreateFence" => (&CREATE, create_fence as *const () as usize),
             _ => return got,
         };
@@ -277,7 +287,12 @@ mod kgsl {
 
     unsafe extern "system" fn queue_submit(queue: vk::Queue, n: u32, infos: *const vk::SubmitInfo, fence: vk::Fence) -> vk::Result {
         let r: vk::PFN_vkQueueSubmit = real(&SUBMIT);
-        let res = r(queue, n, infos, fence);
+        let res = if n == 1 && !*KEEP_RELAY.get_or_init(|| std::env::var("RCE_KGSL_RELAY").as_deref() == Ok("1")) {
+            let info = without_relay(*infos);
+            r(queue, 1, &info, fence)
+        } else {
+            r(queue, n, infos, fence)
+        };
         if res == vk::Result::SUCCESS && fence != vk::Fence::null() {
             let seq = {
                 let mut st = STATE.lock().unwrap();
@@ -289,6 +304,33 @@ mod kgsl {
             let _ = waiter().lock().unwrap().send((DEVICE.load(Relaxed), fence.as_raw(), seq));
         }
         res
+    }
+
+    /// Envoi sans le relais de wgpu-hal (`Queue::submit`) : toujours le dernier signal de la liste (pas de
+    /// sémaphore « timeline » après lui, ils sont cachés) et la dernière attente de l'envoi suivant.
+    unsafe fn without_relay<'a>(mut info: vk::SubmitInfo<'a>) -> vk::SubmitInfo<'a> {
+        let mut g = RELAYS.lock().unwrap();
+        let set = g.get_or_insert_with(HashSet::new);
+        if info.wait_semaphore_count > 0 {
+            let last = *info.p_wait_semaphores.add(info.wait_semaphore_count as usize - 1);
+            if set.remove(&last.as_raw()) {
+                info.wait_semaphore_count -= 1;
+            }
+        }
+        if info.signal_semaphore_count > 0 {
+            let last = *info.p_signal_semaphores.add(info.signal_semaphore_count as usize - 1);
+            set.insert(last.as_raw());
+            info.signal_semaphore_count -= 1;
+        }
+        info
+    }
+
+    unsafe extern "system" fn destroy_semaphore(device: vk::Device, sem: vk::Semaphore, alloc: *const vk::AllocationCallbacks) {
+        if let Some(set) = RELAYS.lock().unwrap().as_mut() {
+            set.remove(&sem.as_raw());
+        }
+        let r: vk::PFN_vkDestroySemaphore = real(&DESTROY_SEM);
+        r(device, sem, alloc)
     }
 
     fn tracked(fence: vk::Fence) -> Option<u64> {
