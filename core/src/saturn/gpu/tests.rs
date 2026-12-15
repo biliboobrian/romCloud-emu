@@ -424,6 +424,17 @@ fn vdp2_sprites() {
     }
 }
 
+/// Les mêmes scènes avec les plans calculés par le processeur (puces mobiles), sur la même puce.
+#[test]
+fn vdp2_mixed() {
+    let o = Opts { mixed: Some(true), ..Default::default() };
+    if let Some(bad) = run_vdp2(&o, 0x5A7_0000_2222, 60, false) {
+        assert_eq!(bad, 0);
+        assert_eq!(run_vdp2(&o, 0x0051_7E50_0003, 80, true), Some(0));
+        assert_eq!(run_vdp2(&o, 0x3A11_7E50_0009, 80, false), Some(0));
+    }
+}
+
 /// Fautes volontaires dans les nuanceurs (texte remplacé, sources intactes) : chacune doit être vue par au
 /// moins une série. À lancer à la demande : `cargo test --release --lib saturn::gpu::tests::faults -- --ignored --nocapture`.
 #[test]

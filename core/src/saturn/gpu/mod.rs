@@ -12,6 +12,9 @@
 //!   programme lit ou écrit l'image (`cpu`).
 //! - VDP2 : un fil par point de la console (vdp2.wgsl, calque de vdp2.rs) ; il compose k × k points de sortie,
 //!   seule la couche des sprites (image du VDP1) étant plus fine que la console.
+//!   Sur les puces intégrées (téléphones), relire tous les registres et la mémoire à chaque point coûte trop :
+//!   les plans y sont calculés par le processeur et seules les couches des sprites et la composition restent
+//!   ici (`mixed`, mix.wgsl), en une passe par image.
 //! - L'image finale reste sur le processeur graphique (`GpuView`) ou est relue (`present`).
 //!
 //! Tout part dans une file de travaux envoyée d'un coup (fin d'image, lecture, mémoire vidéo changée).
@@ -42,10 +45,12 @@ pub struct Opts {
     /// Essais : nuanceurs modifiés (fautes volontaires).
     pub v1: Option<String>,
     pub v2: Option<String>,
+    /// Plans du VDP2 calculés par le processeur (None : selon la puce).
+    pub mixed: Option<bool>,
 }
 
 impl Opts {
-    /// SATURN_GPU_API (vulkan, dx12).
+    /// SATURN_GPU_API (vulkan, dx12) ; SATURN_GPU_PLANES (1 : plans du VDP2 par le processeur graphique, 0 : non).
     pub fn from_env() -> Opts {
         let mut o = Opts::default();
         match std::env::var("SATURN_GPU_API").as_deref() {
@@ -53,6 +58,11 @@ impl Opts {
             Ok("dx12") => o.api = 2,
             _ => {}
         }
+        o.mixed = match std::env::var("SATURN_GPU_PLANES").as_deref() {
+            Ok("1") => Some(false),
+            Ok("0") => Some(true),
+            _ => None,
+        };
         o
     }
 }
@@ -173,6 +183,11 @@ pub struct Gpu {
     tex: std::collections::HashMap<(u32, u32, u32, u32), std::sync::Arc<Tex>>,
     // VDP2.
     first2: bool,
+    /// Plans calculés par le processeur : lignes et points en attente d'une passe, et leur (taille, image, forme).
+    pub mixed: bool,
+    pub mix_lines: Vec<u32>,
+    pub mix_px: Vec<u32>,
+    mix_of: ((usize, usize), usize, u32),
     /// Taille de l'image de sortie (points de la console) et rang de son tampon.
     pub size: (usize, usize),
     view: Option<Arc<GpuView>>,
@@ -255,14 +270,15 @@ impl Gpu {
         let pl1 = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl1)], ..Default::default() });
         let pl2 = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl2)], ..Default::default() });
         let m1 = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vdp1"), source: wgpu::ShaderSource::Wgsl(o.v1.clone().unwrap_or_else(|| include_str!("vdp1.wgsl").to_string()).into()) });
-        let m2 = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vdp2"), source: wgpu::ShaderSource::Wgsl(o.v2.clone().unwrap_or_else(|| include_str!("vdp2.wgsl").to_string()).into()) });
+        let mixed = o.mixed.unwrap_or(info.device_type != wgpu::DeviceType::DiscreteGpu);
+        let m2 = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vdp2"), source: wgpu::ShaderSource::Wgsl(o.v2.clone().unwrap_or_else(|| if mixed { include_str!("mix.wgsl") } else { include_str!("vdp2.wgsl") }.to_string()).into()) });
         for (n, m) in [("vdp1", &m1), ("vdp2", &m2)] {
             for msg in pollster::block_on(m.get_compilation_info()).messages {
                 log(&format!("saturn, nuanceur {n} : {} ({:?})", msg.message, msg.location.map(|l| (l.line_number, l.line_position))));
             }
         }
         let comp = |e: &str, l: &wgpu::PipelineLayout, m: &wgpu::ShaderModule| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(l), module: m, entry_point: Some(e), compilation_options: Default::default(), cache: None });
-        let (draw_pipe, pack_pipe, vdp2_pipe) = (comp("draw", &pl1, &m1), comp("pack", &pl1, &m1), comp("compose", &pl2, &m2));
+        let (draw_pipe, pack_pipe, vdp2_pipe) = (comp("draw", &pl1, &m1), comp("pack", &pl1, &m1), comp(if mixed { "mixed" } else { "compose" }, &pl2, &m2));
         let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let buf = |label: &str, size: u64, usage| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let uni = buf("réglages", UNI_BYTES as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
@@ -325,6 +341,10 @@ impl Gpu {
             changed: [false; 128],
             tex: Default::default(),
             first2: true,
+            mixed,
+            mix_lines: Vec::new(),
+            mix_px: Vec::new(),
+            mix_of: ((0, 0), 0, 0),
             size: (320, 224),
             view: None,
             stats: Stats::default(),
@@ -365,6 +385,7 @@ impl Gpu {
 
     /// Envoie les travaux en attente.
     pub fn submit(&mut self) {
+        self.mix_flush();
         if self.jobs.is_empty() {
             return;
         }
@@ -622,6 +643,7 @@ impl Gpu {
 
     /// Travail de dessin : commandes de `cmds` (zones `boxes`, en points de l'image) rangées par tuiles.
     fn job(&mut self, fb: usize) {
+        self.mix_flush();
         let k = self.k as i32;
         let (gw, gh) = grid(self.layout[fb]);
         let (w, h) = (gw as i32 * k, gh as i32 * k);
@@ -891,6 +913,51 @@ impl Gpu {
         self.stats.flushes += 1;
     }
 
+    /// Avant d'ajouter des lignes à `mix_lines` et `mix_px` : celles d'avant partent si l'état partagé change.
+    pub fn mix_begin(&mut self, size: (usize, usize), pal: Option<&[u32; 2048]>, fb: usize, layout: u32, mem: &mut [Vec<u16>; 2]) {
+        if pal.is_some() || self.mix_of != (size, fb, layout) || self.layout[fb] != layout || self.dirty_rows[fb].is_some() || self.mix_px.len() > 4 << 20 {
+            self.mix_flush();
+        }
+        self.set_layout(fb, layout, mem);
+        self.sync_fb(fb, mem);
+        self.mix_of = (size, fb, layout);
+        if let Some(colors) = pal {
+            self.room();
+            let src = self.words.len() as u64 * 4;
+            self.words.extend_from_slice(&colors[..]);
+            self.jobs.push(Job::Page { which: 2, src, dst: 0, bytes: 2048 * 4 });
+        }
+    }
+    /// Passe de composition des lignes en attente.
+    fn mix_flush(&mut self) {
+        if self.mix_lines.is_empty() {
+            return;
+        }
+        let (lines, px) = (std::mem::take(&mut self.mix_lines), std::mem::take(&mut self.mix_px));
+        let (size, _, layout) = self.mix_of;
+        let k = self.k as usize;
+        let need = (size.0 * k * size.1 * k * 4) as u64;
+        if need > self.out_cap {
+            self.submit();
+            self.out_cap = need.next_power_of_two();
+            self.out = self.buffer("sortie", self.out_cap);
+            self.regroup();
+        }
+        self.room();
+        self.size = size;
+        let n = lines.len() / super::vdp2::MIX_LINE;
+        let base = self.words.len() as u32;
+        self.words.extend_from_slice(&lines);
+        let at = self.words.len() as u32;
+        self.words.extend_from_slice(&px);
+        let uoff = self.uniform([base, n as u32, size.0 as u32, self.k, (size.0 * k) as u32, (size.1 * k) as u32, grid(layout).0, at, 0, 0, 0, 0]);
+        self.jobs.push(Job::Vdp2 { uoff, nx: (size.0 as u32).div_ceil(8), ny: (n as u32).div_ceil(8) });
+        self.stats.flushes += 1;
+        (self.mix_lines, self.mix_px) = (lines, px);
+        self.mix_lines.clear();
+        self.mix_px.clear();
+    }
+
     // --- Affichage ---
 
     /// Vue pour montrer les images sans les relire (créée à la première demande).
@@ -914,6 +981,7 @@ impl Gpu {
         r
     }
     fn present_inner(&mut self, shot: &mut Vec<u32>) -> bool {
+        self.mix_flush();
         let (w, h) = self.out_size();
         let bytes = (w * h * 4) as u64;
         if bytes > self.out_cap {

@@ -37,6 +37,15 @@ struct Line {
     die: bool,
 }
 
+impl Line {
+    /// Un plan dépend de la fenêtre des sprites : ses points sont donnés avec et sans elle.
+    fn two_sets(&self) -> bool {
+        self.r[0] & 0x8000 != 0 && (self.r[0x6A] | self.r[0x68] | self.r[0x68] >> 8 | self.r[0x69] | self.r[0x69] >> 8) & 0x20 != 0
+    }
+}
+/// Mots de réglages d'une ligne pour gpu/mix.wgsl.
+pub const MIX_LINE: usize = 32;
+
 pub struct Vdp2 {
     pub vram: Box<[u8]>,
     pub cram: Box<[u8]>,
@@ -252,6 +261,43 @@ impl Vdp2 {
             self.update_colors();
         }
         self.flushes += 1;
+        let layout_of = |tvm: u16| match tvm & 7 {
+            1 => 1,
+            3 => 2,
+            _ => 0,
+        };
+        if v1.gpu.as_ref().is_some_and(|g| g.mixed) {
+            // Puces mobiles : plans calculés ici, sprites et composition là-bas (voir gpu/mix.wgsl).
+            let g = v1.gpu.as_mut().unwrap();
+            let lines = std::mem::take(&mut self.pending);
+            let w = self.size.0;
+            let pal = std::mem::take(&mut self.pal_dirty).then_some(&*self.colors);
+            let (fb, layout) = (lines[0].fb, layout_of(lines[0].tvm));
+            g.mix_begin(self.size, pal, fb, layout, &mut v1.fb);
+            let mut at = g.mix_px.len();
+            let first = g.mix_lines.len();
+            let mut places = Vec::with_capacity(lines.len());
+            for l in &lines {
+                places.push(at);
+                at += w * 4 * if l.two_sets() { 2 } else { 1 };
+            }
+            g.mix_px.resize(at, 0);
+            g.mix_lines.resize(first + lines.len() * MIX_LINE, 0);
+            let v = View { vram: &self.vram, cram: &self.cram, colors: &self.colors, fb: &v1.fb };
+            let (px, par) = (g.mix_px.as_mut_ptr() as usize, unsafe { g.mix_lines.as_mut_ptr().add(first) } as usize);
+            let f = |i: usize| {
+                let l = &lines[i];
+                let n = w * 4 * if l.two_sets() { 2 } else { 1 };
+                // SAFETY : chaque ligne écrit ses propres morceaux, réservés ci-dessus.
+                let (px, par) = unsafe { (std::slice::from_raw_parts_mut((px as *mut u32).add(places[i]), n), std::slice::from_raw_parts_mut((par as *mut u32).add(i * MIX_LINE), MIX_LINE)) };
+                par[28] = places[i] as u32;
+                Render::new(&v, l).mixed(w, px, par);
+            };
+            self.pool.run(lines.len(), &f);
+            self.pending = lines;
+            self.pending.clear();
+            return;
+        }
         if let Some(g) = &mut v1.gpu {
             // Processeur graphique : registres et paramètres de chaque ligne (voir gpu/vdp2.wgsl).
             let out = &mut self.packed;
@@ -266,11 +312,7 @@ impl Vdp2 {
                 }
             }
             let first = &self.pending[0];
-            let layout = match first.tvm & 7 {
-                1 => 1,
-                3 => 2,
-                _ => 0,
-            };
+            let layout = layout_of(first.tvm);
             let pal = if std::mem::take(&mut self.pal_dirty) { Some((&*self.colors, &self.cram[..])) } else { None };
             g.vdp2(out, self.pending.len(), self.size, &self.vram, &mut self.vdirty, pal, first.fb, layout, &mut v1.fb);
             self.pending.clear();
@@ -300,6 +342,29 @@ struct View<'a> {
 }
 
 type Row = [u32; MAX_W];
+
+/// Types de sprites : position et largeur de la priorité, du mélange, largeur de la couleur, bit d'ombre.
+const SPRITES: [(u32, u32, u32, u32, u32, bool); 16] = [
+    (14, 2, 11, 3, 11, false),
+    (13, 3, 11, 2, 11, false),
+    (14, 1, 11, 3, 11, true),
+    (13, 2, 11, 2, 11, true),
+    (13, 2, 10, 3, 10, true),
+    (12, 3, 11, 1, 11, true),
+    (12, 3, 10, 2, 10, true),
+    (12, 3, 9, 3, 9, true),
+    (7, 1, 0, 0, 7, false),
+    (7, 1, 6, 1, 6, false),
+    (6, 2, 0, 0, 6, false),
+    (0, 0, 6, 2, 6, false),
+    (7, 1, 0, 0, 8, false),
+    (7, 1, 6, 1, 8, false),
+    (6, 2, 0, 0, 8, false),
+    (0, 0, 6, 2, 8, false),
+];
+/// Bit de chaque plan dans les registres (0 sprites, 1 RBG0, 2 à 5 NBG0 à 3, 6 fond), et dans LNCLEN.
+const PLANE_BITS: [u32; 7] = [6, 4, 0, 1, 2, 3, 5];
+const LINE_BITS: [u32; 6] = [5, 4, 0, 1, 2, 3];
 
 struct Render<'a> {
     v: &'a View<'a>,
@@ -389,9 +454,22 @@ impl<'a> Render<'a> {
         self.windows();
         self.sprites(&mut spr, &mut ratio);
         let mut rows: [Row; 5] = [[0; MAX_W]; 5];
+        let mut active = [false; 5];
+        let lc_rot = self.planes(&mut rows, &mut active);
+        for (k, row) in rows.iter_mut().enumerate() {
+            if active[k] {
+                self.mask(self.window_of(k), &mut row[..w]);
+            }
+        }
+        self.mask(self.reg(0xD4) >> 8, &mut spr[..w]);
+        self.compose(out, &spr, &ratio, &rows, &active, lc_rot.as_ref());
+    }
+
+    /// Plans allumés de la ligne (RBG0, NBG0 ou RBG1, NBG1 à 3), mosaïque comprise, avant les fenêtres.
+    fn planes(&self, rows: &mut [Row; 5], active: &mut [bool; 5]) -> Option<Row> {
+        let w = self.w;
         let on = self.reg(0x20);
         let mut lc_rot: Option<Row> = None;
-        let mut active = [false; 5];
         if on & 0x30 == 0x30 && on & 0x20 != 0 {
             // RBG1 à la place de NBG0.
             let p = self.plane_rbg1();
@@ -425,13 +503,9 @@ impl<'a> Render<'a> {
             self.scrolled(i, &p, &mut rows[i + 1]);
             active[i + 1] = true;
         }
-        // Fenêtres et mosaïque.
         for (k, row) in rows.iter_mut().enumerate() {
-            if !active[k] {
-                continue;
-            }
             let n = if k == 0 { 4 } else { k - 1 };
-            if self.reg(0x22) >> n & 1 != 0 {
+            if active[k] && self.reg(0x22) >> n & 1 != 0 {
                 let s = (self.reg(0x22) >> 8 & 15) as usize + 1;
                 if s > 1 {
                     for x in 0..w {
@@ -439,17 +513,112 @@ impl<'a> Render<'a> {
                     }
                 }
             }
-            let ctl = match k {
-                0 => self.reg(0xD4),
-                1 => self.reg(0xD0),
-                2 => self.reg(0xD0) >> 8,
-                3 => self.reg(0xD2),
-                _ => self.reg(0xD2) >> 8,
-            };
-            self.mask(ctl, &mut row[..w]);
         }
-        self.mask(self.reg(0xD4) >> 8, &mut spr[..w]);
-        self.compose(out, &spr, &ratio, &rows, &active, lc_rot.as_ref());
+        lc_rot
+    }
+    /// Commande de fenêtre d'un plan.
+    fn window_of(&self, k: usize) -> u32 {
+        match k {
+            0 => self.reg(0xD4),
+            1 => self.reg(0xD0),
+            2 => self.reg(0xD0) >> 8,
+            3 => self.reg(0xD2),
+            _ => self.reg(0xD2) >> 8,
+        }
+    }
+
+    /// Pour gpu/mix.wgsl : réglages de la ligne, et par point les trois premiers plans (numéro dans les bits 28 à
+    /// 30) puis fenêtres et couleur de ligne ; suivis, si un plan en dépend, des mêmes sous la fenêtre des sprites.
+    fn mixed(&mut self, stride: usize, px: &mut [u32], o: &mut [u32]) {
+        let on = self.r[0] & 0x8000 != 0;
+        let b = |v: bool, n: u32| (v as u32) << n;
+        let y = if self.l.double && !self.l.die { self.l.y * 2 + self.l.field } else { self.l.y };
+        o[1] = self.l.out as u32 | (y as u32 & 255) << 16;
+        o[2] = self.w as u32 | (self.reg(0xE6) >> 4 & 7) << 24;
+        o[3] = if on || self.r[0] & 0x100 != 0 { self.back() } else { 0 };
+        if !on {
+            o[0] = 0;
+            return;
+        }
+        let ctl = self.reg(0xE0);
+        let (kind, cond) = (ctl & 15, ctl >> 12 & 3);
+        let ccctl = self.reg(0xEC);
+        let extended = ccctl & 0x400 != 0 && !self.hires();
+        o[0] = 1 | b(self.hires(), 1) | b(ctl & 0x20 != 0, 2) | b(ctl & 0x10 != 0, 3) | b(self.reg(0xE2) & 0x100 != 0, 4) | b(ccctl & 0x40 != 0, 5) | cond << 6 | (ctl >> 8 & 7) << 8;
+        o[0] |= b(ccctl & 0x100 != 0, 11) | b(ccctl & 0x200 != 0, 12) | b(extended, 13) | b(extended && ccctl & 0x20 != 0, 14) | (self.l.fb as u32) << 15 | (self.l.tvm as u32 & 7) << 16 | b((2..8).contains(&kind), 19);
+        let (prs, prn, ccs, ccw, dcn, _) = SPRITES[kind as usize];
+        o[4] = prs | prn << 4 | ccs << 8 | ccw << 12 | dcn << 16;
+        o[5] = (0..8).fold(0, |v, i| v | (self.reg(0xF0 + (i & 6)) >> (8 * (i & 1)) & 7) << (3 * i));
+        for i in 0..8 {
+            o[6 + i / 4] |= (self.reg(0x100 + (i & 6)) >> (8 * (i & 1)) & 31) << (8 * (i & 3));
+        }
+        let (ra, rb) = (self.reg(0x108), self.reg(0x10A));
+        let fixed = [0, self.reg(0x10C) & 31, ra & 31, ra >> 8 & 31, rb & 31, rb >> 8 & 31, self.reg(0x10E) >> 8 & 31, self.reg(0x10E) & 31];
+        for (i, f) in fixed.iter().enumerate() {
+            o[8 + i / 4] |= f << (8 * (i & 3));
+        }
+        let line_index = {
+            let a = (self.reg(0xA8) & 7) << 16 | self.reg(0xAA);
+            let a = a + if self.reg(0xA8) & 0x8000 != 0 { self.vy() as u32 } else { 0 };
+            self.v16(a << 1) & 0x7FF
+        };
+        o[10] = self.v.colors[line_index as usize] & 0xFF_FFFF;
+        let (lnc, sd, en, sel) = (self.reg(0xE8), self.reg(0xE2), self.reg(0x110), self.reg(0x112));
+        for (k, &n) in PLANE_BITS.iter().enumerate() {
+            let k = k as u32;
+            if k < 6 {
+                o[11] |= (lnc >> LINE_BITS[k as usize] & 1) << k;
+            }
+            o[11] |= (ccctl >> n & 1) << (8 + k) | (sd >> n.min(5) & 1) << (16 + k) | (en >> n & 1) << (24 + k);
+            o[12] |= (sel >> n & 1) << k;
+        }
+        o[12] |= (line_index & 0x780) << 16;
+        let two = self.l.two_sets();
+        o[13] = self.reg(0xD6) >> 8 | (self.reg(0xD4) >> 8) << 8 | b(two, 16);
+        for k in 0..2 {
+            o[14 + k] = (0..3).fold(0, |v, i| v | (self.reg(0x114 + 6 * k + 2 * i) & 0x1FF) << (9 * i));
+        }
+        let t = &self.l.rot[0];
+        for (i, v) in [t.x, t.dx, t.xp, t.y, t.dy, t.yp].into_iter().enumerate() {
+            (o[16 + 2 * i], o[17 + 2 * i]) = (v as u32, (v >> 32) as u32);
+        }
+        // Plans.
+        self.windows();
+        let mut rows: [Row; 5] = [[0; MAX_W]; 5];
+        let mut active = [false; 5];
+        let lc = self.planes(&mut rows, &mut active);
+        let w = self.w.min(stride);
+        let back = o[3] | 6 << 28;
+        for set in 0..1 + two as usize {
+            if set == 1 {
+                self.win[..w].iter_mut().for_each(|v| *v |= 4);
+            }
+            let dst = &mut px[set * stride * 4..][..w * 4];
+            for d in dst.chunks_exact_mut(4) {
+                d.copy_from_slice(&[back, back, back, 0]);
+            }
+            for k in (0..5).filter(|&k| active[k]) {
+                let ctl = self.window_of(k);
+                let cut = ctl & 0x2A != 0;
+                for (x, d) in dst.chunks_exact_mut(4).enumerate() {
+                    let v = rows[k][x];
+                    if v == 0 || cut && self.effect(ctl, x) {
+                        continue;
+                    }
+                    let (p, e) = (v >> 24 & 7, v | (k as u32 + 1) << 28);
+                    if p > d[0] >> 24 & 7 {
+                        (d[2], d[1], d[0]) = (d[1], d[0], e);
+                    } else if p > d[1] >> 24 & 7 {
+                        (d[2], d[1]) = (d[1], e);
+                    } else if p > d[2] >> 24 & 7 {
+                        d[2] = e;
+                    }
+                }
+            }
+            for (x, d) in dst.chunks_exact_mut(4).enumerate() {
+                d[3] = self.win[x] as u32 & 3 | lc.as_ref().map_or(0, |l| l[x] & 0xFF) << 8;
+            }
+        }
     }
 
     fn back(&self) -> u32 {
@@ -931,24 +1100,7 @@ impl<'a> Render<'a> {
         let cram = (self.reg(0xE6) >> 4 & 7) << 8;
         let tpsd = self.reg(0xE2) & 0x100 != 0;
         // (position et largeur de PR, de CC, largeur de DC, bit d'ombre).
-        let (prs, prn, ccs, ccw, dcn, sd): (u32, u32, u32, u32, u32, bool) = match kind {
-            0 => (14, 2, 11, 3, 11, false),
-            1 => (13, 3, 11, 2, 11, false),
-            2 => (14, 1, 11, 3, 11, true),
-            3 => (13, 2, 11, 2, 11, true),
-            4 => (13, 2, 10, 3, 10, true),
-            5 => (12, 3, 11, 1, 11, true),
-            6 => (12, 3, 10, 2, 10, true),
-            7 => (12, 3, 9, 3, 9, true),
-            8 => (7, 1, 0, 0, 7, false),
-            9 => (7, 1, 6, 1, 6, false),
-            10 => (6, 2, 0, 0, 6, false),
-            11 => (0, 0, 6, 2, 6, false),
-            12 => (7, 1, 0, 0, 8, false),
-            13 => (7, 1, 6, 1, 8, false),
-            14 => (6, 2, 0, 0, 8, false),
-            _ => (0, 0, 6, 2, 8, false),
-        };
+        let (prs, prn, ccs, ccw, dcn, sd) = SPRITES[kind as usize];
         let dcm = (1u32 << dcn) - 1;
         let hires = self.hires();
         for x in 0..self.w {
@@ -1057,8 +1209,7 @@ impl<'a> Render<'a> {
         let extended = ccctl & 0x400 != 0 && !self.hires();
         let sd = self.reg(0xE2);
         // Numéro de plan : 0 sprites, 1 RBG0, 2 à 5 NBG0 à 3, 6 fond ; bits correspondants des registres.
-        let bits = [6u32, 4, 0, 1, 2, 3, 5];
-        let lnc_bits = [5u32, 4, 0, 1, 2, 3];
+        let (bits, lnc_bits) = (PLANE_BITS, LINE_BITS);
         let rr = self.reg(0x10C) & 31;
         let (ra, rb) = (self.reg(0x108), self.reg(0x10A));
         let fixed = [0, rr, ra & 31, ra >> 8 & 31, rb & 31, rb >> 8 & 31, self.reg(0x10E) >> 8 & 31];
