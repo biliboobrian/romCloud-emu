@@ -164,11 +164,23 @@ fn cmpf(f: u32, a: f32, b: f32) -> bool {
     }
     return r;
 }
+// n × k (échelle, 1 à 7) sans multiplication entière, et reste positif de i par n en flottants (exact sous
+// 2^24) : le compilateur d'Adreno échoue sur les multiplications de 32 bits dans les grands programmes.
+fn mulk(n: i32, k: i32) -> i32 {
+    return select(0, n, (k & 1) != 0) + select(0, n << 1u, (k & 2) != 0) + select(0, n << 2u, (k & 4) != 0);
+}
+fn modp(i: i32, n: i32) -> i32 {
+    if (i >= 0 && i < n) { return i; }
+    var m = i - i32(floor(f32(i) / f32(n)) * f32(n));
+    if (m < 0) { m += n; }
+    if (m >= n) { m -= n; }
+    return m;
+}
 fn wrapc(i: i32, n: i32, mode: u32) -> i32 {
     var j = i;
     switch mode {
-        case 0u { j = ((i % n) + n) % n; }
-        case 1u { let m = ((i % (2 * n)) + 2 * n) % (2 * n); j = select(2 * n - 1 - m, m, m < n); }
+        case 0u { j = modp(i, n); }
+        case 1u { let m = modp(i, n << 1u); j = select((n << 1u) - 1 - m, m, m < n); }
         case 2u, 4u { j = clamp(i, 0, n - 1); }
         case 3u, 5u { j = clamp(select(i, -1 - i, i < 0), 0, n - 1); }
         case 6u { j = select(-1, i, i >= 0 && i < n); }
@@ -179,8 +191,8 @@ fn wrapc(i: i32, n: i32, mode: u32) -> i32 {
 fn tfetch(t: texture_2d_array<f32>, s: u32, lvl: u32, x: i32, y: i32, z: i32) -> vec4f {
     let d = U.v[s]; let c = U.v[s + 1u];
     let k = i32((c.w >> 16u) & 15u);
-    let xx = wrapc(x, i32(max(d.x >> lvl, 1u)) * k, c.x);
-    let yy = wrapc(y, i32(max(d.y >> lvl, 1u)) * k, c.y);
+    let xx = wrapc(x, mulk(i32(max(d.x >> lvl, 1u)), k), c.x);
+    let yy = wrapc(y, mulk(i32(max(d.y >> lvl, 1u)), k), c.y);
     if (xx < 0 || yy < 0 || z < 0 || z >= i32(d.z)) { return bitcast<vec4f>(U.v[s + 3u]); }
     return textureLoad(t, vec2i(xx, yy), z, i32(lvl));
 }
@@ -190,19 +202,22 @@ fn ttest(v: vec4f, c: u32, cmp: bool, r: f32) -> vec4f {
 }
 fn tplane(t: texture_2d_array<f32>, s: u32, lvl: u32, u: f32, v: f32, z: i32, lin: bool, cmp: bool, r: f32) -> vec4f {
     let c = U.v[s + 1u].w;
-    if (!lin) { return ttest(tfetch(t, s, lvl, i32(floor(u)), i32(floor(v)), z), c, cmp, r); }
-    let uu = u - 0.5; let vv = v - 0.5;
+    // Une seule lecture écrite, en boucle : dépliée, elle fait exploser la compilation des pilotes mobiles.
+    let h = select(0.0, 0.5, lin);
+    let uu = u - h; let vv = v - h;
     let x = floor(uu); let y = floor(vv);
-    let fx = floor((uu - x) * 256.0) / 256.0; let fy = floor((vv - y) * 256.0) / 256.0;
     let xi = i32(x); let yi = i32(y);
-    let a = ttest(tfetch(t, s, lvl, xi, yi, z), c, cmp, r);
-    let b = ttest(tfetch(t, s, lvl, xi + 1, yi, z), c, cmp, r);
     let dim = (c >> 8u) & 7u;
-    if (dim == 0u || dim == 4u) { return a + (b - a) * fx; }
-    let e = ttest(tfetch(t, s, lvl, xi, yi + 1, z), c, cmp, r);
-    let g = ttest(tfetch(t, s, lvl, xi + 1, yi + 1, z), c, cmp, r);
-    let p = a + (b - a) * fx; let q = e + (g - e) * fx;
-    return p + (q - p) * fy;
+    let one = dim == 0u || dim == 4u;
+    let n = select(1, select(4, 2, one), lin);
+    var q = array<vec4f, 4>();
+    for (var i = 0; i < n; i++) { q[i] = ttest(tfetch(t, s, lvl, xi + (i & 1), yi + (i >> 1u), z), c, cmp, r); }
+    if (!lin) { return q[0]; }
+    let fx = floor((uu - x) * 256.0) / 256.0; let fy = floor((vv - y) * 256.0) / 256.0;
+    let a = q[0] + (q[1] - q[0]) * fx;
+    if (one) { return a; }
+    let b = q[2] + (q[3] - q[2]) * fx;
+    return a + (b - a) * fy;
 }
 fn tlevel(t: texture_2d_array<f32>, s: u32, level: u32, c: vec3f, raw: u32, off: vec3f, lin: bool, cmp: bool, r: f32) -> vec4f {
     let d = U.v[s]; let cf = U.v[s + 1u].w; let sl = U.v[s + 5u];
@@ -237,19 +252,18 @@ fn tsample(t: texture_2d_array<f32>, s: u32, c: vec3f, raw: u32, off: vec3f, lod
     let lin = select((cf & 1u) != 0u, (cf & 2u) != 0u, lod > 0.0);
     let l = clamp(lod + first, first, max(last, first));
     let mip = (cf >> 2u) & 3u;
-    var o: vec4f;
-    if (mip == 0u) {
-        o = tlevel(t, s, u32(first), c, raw, off, lin, cmp, r);
-    } else if (mip == 1u) {
-        o = tlevel(t, s, u32(min(floor(l + 0.5), max(last, first))), c, raw, off, lin, cmp, r);
-    } else {
-        let a = floor(l);
-        let f = floor((l - a) * 256.0) / 256.0;
-        o = tlevel(t, s, u32(a), c, raw, off, lin, cmp, r);
-        if (f != 0.0 && a < last) {
-            let y = tlevel(t, s, u32(a) + 1u, c, raw, off, lin, cmp, r);
-            o = o + (y - o) * f;
-        }
+    var a = first; var f = 0.0;
+    if (mip == 1u) {
+        a = min(floor(l + 0.5), max(last, first));
+    } else if (mip > 1u) {
+        a = floor(l);
+        f = floor((l - a) * 256.0) / 256.0;
+    }
+    let n = select(1u, 2u, f != 0.0 && a < last);
+    var o = vec4f(0.0);
+    for (var i = 0u; i < n; i++) {
+        let y = tlevel(t, s, u32(a) + i, c, raw, off, lin, cmp, r);
+        if (i == 0u) { o = y; } else { o = o + (y - o) * f; }
     }
     return tsel(o, s);
 }
@@ -280,7 +294,7 @@ fn tld(t: texture_2d_array<f32>, s: u32, c: vec4i) -> vec4f {
     if (dim == 5u || dim == 7u) { z = c.z + i32(sl.z); }
     let y = select(c.y, 0, dim == 0u || dim == 4u);
     if (c.x < 0 || y < 0 || z < 0 || c.x >= i32(max(d.x >> lvl, 1u)) || y >= i32(max(d.y >> lvl, 1u)) || z >= i32(d.z)) { return tsel(vec4f(0.0), s); }
-    return tsel(textureLoad(t, vec2i(c.x * k + k / 2, y * k + k / 2), z, i32(lvl)), s);
+    return tsel(textureLoad(t, vec2i(mulk(c.x, k) + (k >> 1u), mulk(y, k) + (k >> 1u)), z, i32(lvl)), s);
 }
 fn tinfo(s: u32, l: u32) -> vec4u {
     let d = U.v[s];
@@ -313,6 +327,30 @@ struct Tr<'a> {
     regs: u32,
     /// Début de la clause en cours dans le texte (déclarations qui doivent lui survivre).
     exec_at: usize,
+    /// Pile des masques : profondeur à cet endroit, et la plus grande.
+    sp: u32,
+    sp_max: u32,
+}
+
+/// Cases `nom[12]` d'un tableau lu seulement à des places fixes : une variable chacune (les pilotes mobiles gardent
+/// les tableaux en mémoire). Renvoie leurs déclarations.
+fn split(text: &mut String, name: &str, n: u32) -> String {
+    let open = format!("{name}[");
+    let fixed = |t: &str| t.find(']').and_then(|e| t[..e].parse::<u32>().ok()).filter(|i| *i < n);
+    let mut used = vec![false; n as usize];
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(i) = rest.find(&open) {
+        let after = &rest[i + open.len()..];
+        let Some(k) = fixed(after) else { return format!("var {name}: array<vec4<u32>, {n}>;\n") };
+        used[k as usize] = true;
+        out.push_str(&rest[..i]);
+        let _ = write!(out, "{name}{k}_");
+        rest = &after[after.find(']').unwrap() + 1..];
+    }
+    out.push_str(rest);
+    *text = out;
+    used.iter().enumerate().filter(|(_, u)| **u).map(|(k, _)| format!("var {name}{k}_ = vec4u(0u);\n")).collect()
 }
 
 fn hex(v: u32) -> String {
@@ -654,16 +692,29 @@ impl Tr<'_> {
 
     fn pop(&mut self, n: u32) {
         for _ in 0..n {
-            let _ = writeln!(self.o, "if (sp > 0) {{ sp -= 1; m = st[sp] && live; }} else {{ m = live; }}");
+            if self.sp > 0 {
+                self.sp -= 1;
+                let _ = writeln!(self.o, "m = st{} && live;", self.sp);
+            } else {
+                let _ = writeln!(self.o, "m = live;");
+            }
             self.all = false;
         }
     }
     fn push(&mut self) {
-        let _ = writeln!(self.o, "if (sp < 32) {{ st[sp] = {}; sp += 1; }}", self.mask());
+        if self.sp < 32 {
+            let _ = writeln!(self.o, "st{} = {};", self.sp, self.mask());
+            self.sp += 1;
+            self.sp_max = self.sp_max.max(self.sp);
+        }
+    }
+
+    /// Haut de la pile des masques (sa profondeur est la même pour tous les points).
+    fn top(&self) -> String {
+        if self.sp == 0 { "true".into() } else { format!("st{}", self.sp - 1) }
     }
 
     fn block(&mut self, mut i: usize) -> usize {
-        const TOP: &str = "(sp == 0 || st[max(sp, 1) - 1])";
         while i < self.p.cf.len() {
             if self.ops > 6000 {
                 self.err = Some("nuanceur trop long".into());
@@ -677,8 +728,18 @@ impl Tr<'_> {
                     let _ = writeln!(self.o, "pv = vec4u(0u); ps = 0u; ar = vec4i(0); pred = true;");
                     let mut next = None;
                     self.exec_at = self.o.len();
+                    // Clause sautée par les points masqués (elle n'a pas de dérivées).
+                    let skip = !self.all && groups.len() > 1;
+                    if skip {
+                        let _ = writeln!(self.o, "if (m) {{");
+                        self.all = true;
+                    }
                     for g in groups {
                         self.group(g, &mut next);
+                    }
+                    if skip {
+                        self.o.push_str("}\n");
+                        self.all = false;
                     }
                     let m = self.mask();
                     if matches!(kind, 13 | 14) {
@@ -693,7 +754,7 @@ impl Tr<'_> {
                             let _ = writeln!(self.o, "{{ let gone = before{} && !{}; live = live && !gone;{} }}", self.id, self.mask(), if *kind == 14 { " broke = broke || gone;" } else { "" });
                         }
                         15 => {
-                            let _ = writeln!(self.o, "m = {TOP} && !{} && live;", self.mask());
+                            let _ = writeln!(self.o, "m = {} && !{} && live;", self.top(), self.mask());
                             self.all = false;
                         }
                         _ => {}
@@ -736,7 +797,12 @@ impl Tr<'_> {
                     let _ = writeln!(self.o, "{{\nlet sm{id} = {m}; let sl{id} = live; let sb{id} = broke;\nlet n{id} = {n}; var al{id} = {m}; var k{id} = 0u;\nloop {{\nif (k{id} >= n{id} || !al{id}) {{ break; }}\nm = al{id}; live = al{id}; broke = false;");
                     let was = self.all;
                     self.all = false;
+                    let sp = self.sp;
                     let end = self.block(i + 1);
+                    if self.sp != sp {
+                        self.err = Some("pile des masques changée par une boucle".into());
+                        return self.p.cf.len();
+                    }
                     let _ = writeln!(self.o, "al{id} = al{id} && !broke; k{id} += 1u;\n}}\nm = sm{id}; live = sl{id}; broke = sb{id};\n}}");
                     self.all = was;
                     i = end;
@@ -752,7 +818,7 @@ impl Tr<'_> {
                 }
                 Cf::Push => self.push(),
                 Cf::Else { .. } => {
-                    let _ = writeln!(self.o, "m = {TOP} && !{} && live;", self.mask());
+                    let _ = writeln!(self.o, "m = {} && !{} && live;", self.top(), self.mask());
                     self.all = false;
                 }
                 Cf::Pop { pops } => self.pop(*pops),
@@ -836,7 +902,8 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
         let _ = writeln!(o, "}}");
     }
     let _ = writeln!(o, "@fragment fn fs(i: VO, @builtin(front_facing) ff: bool) {}{{", if void { "" } else { "-> FO " });
-    let _ = writeln!(o, "var R: array<vec4<u32>, {regs}>;\nvar col: array<vec4<u32>, 8>;\nvar zout = vec4u(0u);\nvar pv = vec4u(0u); var ps = 0u; var ar = vec4i(0); var pred = true;\nvar m = true; var live = true; var broke = false; var killed = false;\nvar st: array<bool, 32>; var sp = 0;\nvar grad0 = vec3f(0.0); var grad1 = vec3f(0.0);");
+    let _ = writeln!(o, "var zout = vec4u(0u);\nvar pv = vec4u(0u); var ps = 0u; var ar = vec4i(0); var pred = true;\nvar m = true; var live = true; var broke = false; var killed = false;\nvar grad0 = vec3f(0.0); var grad1 = vec3f(0.0);");
+    let head = std::mem::take(&mut o);
     let mut n = 0;
     for (r, f) in k.inputs.iter().enumerate().take(regs as usize) {
         if f & IN_PARAM != 0 {
@@ -855,10 +922,13 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
     if let Some((r, c)) = k.face {
         let _ = writeln!(o, "R[{r}].{} = select(0xBF800000u, 0x3F800000u, ff);", CH[(c & 3) as usize]);
     }
-    let mut t = Tr { p, l, o: String::new(), all: true, depth: 0, id: 0, ops: 0, err: None, regs, exec_at: 0 };
+    let mut t = Tr { p, l, o: String::new(), all: true, depth: 0, id: 0, ops: 0, err: None, regs, exec_at: 0, sp: 0, sp_max: 0 };
     t.block(0);
     if let Some(e) = t.err {
         return Err(e);
+    }
+    for i in 0..t.sp_max {
+        let _ = writeln!(o, "var st{i} = false;");
     }
     o.push_str(&t.o);
     if p.kill {
@@ -869,7 +939,7 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
     }
     if void {
         let _ = writeln!(o, "}}");
-        return Ok(o);
+        return Ok(finish(head, o, regs));
     }
     let _ = writeln!(o, "var o: FO;");
     for (n, (src, kind)) in k.outs.iter().enumerate() {
@@ -892,5 +962,14 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
         _ => {}
     }
     let _ = writeln!(o, "return o;\n}}");
-    Ok(o)
+    Ok(finish(head, o, regs))
+}
+
+fn finish(mut head: String, mut body: String, regs: u32) -> String {
+    let r = split(&mut body, "R", regs);
+    let c = split(&mut body, "col", 8);
+    head.push_str(&r);
+    head.push_str(&c);
+    head.push_str(&body);
+    head
 }
