@@ -292,7 +292,7 @@ private fun SystemChoice(title: String, text: String, initial: EmuSystem?, confi
     )
 }
 
-/** Pilote Vulkan du dessin de la Nintendo 64 : celui du système, ou un pilote importé (Turnip…). */
+/** Pilote Vulkan du dessin de toutes les consoles 3D : celui du système, ou un pilote importé (Turnip…). */
 @Composable
 private fun DriverDialog(onDismiss: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -306,7 +306,11 @@ private fun DriverDialog(onDismiss: () -> Unit) {
             val r = withContext(Dispatchers.IO) {
                 runCatching { context.contentResolver.openInputStream(uri)!!.use { VulkanDrivers.import(context, it) } }
             }
-            r.onSuccess { list = VulkanDrivers.list(context) }.onFailure { error = it.message ?: "paquet illisible" }
+            r.onSuccess { d ->
+                VulkanDrivers.select(context, d)
+                chosen = d.id
+                list = VulkanDrivers.list(context)
+            }.onFailure { error = it.message ?: "paquet illisible" }
         }
     }
     fun choose(d: VulkanDriver?) {
@@ -318,7 +322,7 @@ private fun DriverDialog(onDismiss: () -> Unit) {
         title = { Text("Pilote Vulkan") },
         text = {
             Column {
-                Text("Dessin de la Nintendo 64 sur le processeur graphique. Un pilote importé (paquet .zip de Turnip pour Adreno) sert aux jeux lancés ensuite.", fontSize = 13.sp, color = Color.Gray)
+                Text("Dessin de toutes les consoles 3D sur le processeur graphique. Un pilote importé (paquet .zip de Turnip pour Adreno) est choisi aussitôt et sert aux jeux lancés ensuite.", fontSize = 13.sp, color = Color.Gray)
                 Spacer(Modifier.size(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     RadioButton(selected = chosen == null, onClick = { choose(null) })

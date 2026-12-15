@@ -11,7 +11,7 @@ import java.util.zip.ZipInputStream
 data class VulkanDriver(val id: String, val name: String, val version: String, val library: File)
 
 /**
- * Pilotes Vulkan de remplacement (Nintendo 64 : dessin sur le processeur graphique) : paquets « adpkg »
+ * Pilotes Vulkan de remplacement (toutes les consoles 3D dessinées par le processeur graphique) : paquets « adpkg »
  * (archive .zip avec meta.json et la bibliothèque du pilote, format des pilotes Turnip pour Adreno des
  * émulateurs), comme dans romcloud-native. Le pilote choisi est donné au moteur par des variables
  * d'environnement (RCE_VULKAN_DRIVER, RCE_ADRENOTOOLS_DIR), lues à l'ouverture de chaque jeu.

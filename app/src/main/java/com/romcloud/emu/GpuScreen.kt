@@ -9,7 +9,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 
 /**
- * Image du jeu montrée par le processeur graphique (Nintendo 64) : les images restent sur celui-ci (pas
+ * Image du jeu montrée par le processeur graphique (consoles 3D) : les images restent sur celui-ci (pas
  * de relecture ni de copie dans une Bitmap). Le fil de l'émulation range chaque image dans un
  * emplacement avec son heure ([submit]) ; un fil d'affichage, réglé sur l'écran (Choreographer), montre
  * la dernière dont l'heure est venue. Même mise en page que [GameScreen] (en haut en portrait, centrée
