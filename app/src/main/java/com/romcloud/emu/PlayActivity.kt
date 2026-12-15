@@ -452,7 +452,8 @@ class PlayActivity : Activity() {
             }.getOrNull()
             track?.play()
             val fps = Native.fpsMilli(handle).takeIf { it > 0 }?.div(1000.0) ?: 60.0
-            val period = (1_000_000_000.0 / fps).toLong()
+            var fpsMilli = Native.fpsMilli(handle)
+            var period = (1_000_000_000.0 / fps).toLong()
             var next = System.nanoTime()
             // Échantillons (stéréo) confiés au son, et perdus faute de place.
             var written = 0L
@@ -528,6 +529,15 @@ class PlayActivity : Activity() {
                         statMax = 0
                         statShow = 0
                         val end = System.nanoTime()
+                        // Cadence changée par le jeu (PS1 européen : 60 puis 50 Hz) : période et écran à revoir.
+                        val live = Native.fpsMilli(handle)
+                        if (live > 0 && live != fpsMilli) {
+                            fpsMilli = live
+                            period = 1_000_000_000_000L / live
+                            windowStart = end
+                            runOnUiThread { matchRefreshRate(live / 1000f) }
+                            if (android.os.Build.VERSION.SDK_INT >= 31) hint?.updateTargetWorkDuration(period)
+                        }
                         slowWindows = if (end - windowStart > 101 * period) slowWindows + 1 else 0
                         windowStart = end
                         // Trois fenêtres de suite : un à-coup (traduction, programmes graphiques) ne suffit pas.
