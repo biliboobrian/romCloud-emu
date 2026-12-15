@@ -184,7 +184,10 @@ mod kgsl {
     /// Dernier envoi fini (vu par le fil d'attente).
     static DONE: Mutex<u64> = Mutex::new(0);
     static DONE_CV: Condvar = Condvar::new();
-    type Job = (u64, u64, u64);
+    type Job = (u64, u64, u64, std::time::Instant);
+    /// Temps d'occupation du processeur graphique (ns) et nombre d'envois finis.
+    pub static BUSY: AtomicU64 = AtomicU64::new(0);
+    pub static SUBMITS: AtomicU64 = AtomicU64::new(0);
     static WAITER: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
 
     pub fn install(real: vk::PFN_vkGetInstanceProcAddr) -> vk::PFN_vkGetInstanceProcAddr {
@@ -261,7 +264,8 @@ mod kgsl {
             std::thread::Builder::new()
                 .name("kgsl fences".into())
                 .spawn(move || {
-                    for (dev, f, seq) in rx {
+                    let mut last = std::time::Instant::now();
+                    for (dev, f, seq, sent) in rx {
                         // SAFETY : fence vivante (wgpu ne la remet à zéro ni ne la détruit avant de la savoir
                         // finie, ce que seul ce fil annonce).
                         unsafe {
@@ -269,6 +273,11 @@ mod kgsl {
                             let f = vk::Fence::from_raw(f);
                             let _ = w(vk::Device::from_raw(dev), 1, &f, vk::TRUE, u64::MAX);
                         }
+                        // Occupé depuis l'envoi, ou depuis la fin du précédent s'il attendait son tour.
+                        let end = std::time::Instant::now();
+                        BUSY.fetch_add(end.saturating_duration_since(last.max(sent)).as_nanos() as u64, Relaxed);
+                        SUBMITS.fetch_add(1, Relaxed);
+                        last = end;
                         let mut d = DONE.lock().unwrap();
                         *d = (*d).max(seq);
                         DONE_CV.notify_all();
@@ -287,6 +296,7 @@ mod kgsl {
 
     unsafe extern "system" fn queue_submit(queue: vk::Queue, n: u32, infos: *const vk::SubmitInfo, fence: vk::Fence) -> vk::Result {
         let r: vk::PFN_vkQueueSubmit = real(&SUBMIT);
+        let sent = std::time::Instant::now();
         let res = if n == 1 && !*KEEP_RELAY.get_or_init(|| std::env::var("RCE_KGSL_RELAY").as_deref() == Ok("1")) {
             let info = without_relay(*infos);
             r(queue, 1, &info, fence)
@@ -301,7 +311,7 @@ mod kgsl {
                 st.fences.get_or_insert_with(HashMap::new).insert(fence.as_raw(), seq);
                 seq
             };
-            let _ = waiter().lock().unwrap().send((DEVICE.load(Relaxed), fence.as_raw(), seq));
+            let _ = waiter().lock().unwrap().send((DEVICE.load(Relaxed), fence.as_raw(), seq, sent));
         }
         res
     }
@@ -395,6 +405,18 @@ mod kgsl {
         let r: vk::PFN_vkDestroyFence = real(&DESTROY);
         r(device, fence, alloc)
     }
+}
+
+/// Avec le pilote fourni : secondes d'occupation du processeur graphique et envois finis depuis le début.
+pub fn gpu_time() -> Option<(f64, u64)> {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let n = kgsl::SUBMITS.load(Relaxed);
+        (n > 0).then(|| (kgsl::BUSY.load(Relaxed) as f64 / 1e9, n))
+    }
+    #[cfg(not(target_os = "android"))]
+    None
 }
 
 #[cfg(not(target_os = "android"))]

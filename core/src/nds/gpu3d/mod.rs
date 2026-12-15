@@ -386,7 +386,7 @@ impl Core {
             pass.set_bind_group(0, &bg, &[]);
             pass.dispatch_workgroups(ow.div_ceil(8), oh.div_ceil(8), 1);
         }
-        self.queue.submit([enc.finish()]);
+        view.submitted(self.queue.submit([enc.finish()]));
     }
 }
 

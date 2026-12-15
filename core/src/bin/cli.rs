@@ -199,6 +199,7 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     let mut buttons = 0;
     let mut next = 0;
     let mut audio = Vec::new();
+    let gpu0 = romcloud_emu::vk_driver::gpu_time().unwrap_or_default();
     let t = Instant::now();
     let mut slow: Vec<(u32, f64)> = Vec::new();
     let mut each = std::env::var_os("EMU_FILTER_EACH").map(|_| (Vec::new(), 0.0f64, 0xCBF2_9CE4_8422_2325u64));
@@ -234,6 +235,10 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     }
     let secs = t.elapsed().as_secs_f64();
     println!("{frames} images en {secs:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", frames as f64 / secs, frames as f64 / secs / info.fps);
+    if let Some((s, n)) = romcloud_emu::vk_driver::gpu_time() {
+        let per = frames.max(1) as f64;
+        println!("processeur graphique : {:.3} ms et {:.1} envois par image (image : {:.3} ms)", (s - gpu0.0) * 1000.0 / per, (n - gpu0.1) as f64 / per, secs * 1000.0 / per);
+    }
     if let Some(e) = &each {
         println!("rendu par plans à chaque image : {:.2} ms par image, empreinte {:016x}", e.1 * 1000.0 / frames.max(1) as f64, e.2);
     }

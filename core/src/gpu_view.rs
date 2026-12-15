@@ -1,7 +1,8 @@
 //! Affichage sur le processeur graphique : l'image du jeu ne revient pas au processeur.
 //!
 //! Le moteur écrit chaque image dans `cur` (le RDP de la Nintendo 64 y dessine directement ; une image
-//! faite par le processeur y est copiée). L'application la range dans un emplacement (`capture`), puis
+//! faite par le processeur y est copiée). L'application la range dans un emplacement (`capture` : les deux
+//! tampons sont échangés, sans copie ; une image déjà rangée et redemandée est copiée), puis
 //! la montre à son heure (`show`) : rendu dans la surface de la fenêtre (Android : SurfaceView ; PC :
 //! fenêtre), filtre compris (plus proche voisin, bilinéaire, ou plus proche voisin ×k suivi du bilinéaire).
 //! Les fils de l'émulation et de l'affichage s'en servent en même temps : tout passe par un verrou, et la
@@ -73,6 +74,11 @@ struct Inner {
     /// Image courante (0xAABBGGRR) et sa taille ; emplacements (tampon, capacité, taille).
     cur: Option<(wgpu::Buffer, u64)>,
     cur_wh: (u32, u32),
+    /// `cur` écrit depuis le dernier rangement ; sinon l'image courante est dans l'emplacement `last`.
+    fresh: bool,
+    last: Option<usize>,
+    /// Envoi qui a fait l'image courante, si le moteur l'a dit (`submitted`).
+    idx: Option<wgpu::SubmissionIndex>,
     slots: Vec<(Option<(wgpu::Buffer, u64)>, u32, u32)>,
     /// Images rangées pas encore finies par le processeur graphique (au plus `IN_FLIGHT`).
     flight: std::collections::VecDeque<wgpu::SubmissionIndex>,
@@ -98,6 +104,8 @@ pub struct GpuView {
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
     inner: Mutex<Inner>,
+    /// RCE_GPU_COPY=1 : images rangées par copie (comparaison).
+    copy: bool,
     /// Surface à part : une présentation qui attend l'écran ne bloque pas l'émulation.
     surf: Mutex<Option<Surf>>,
 }
@@ -135,7 +143,8 @@ impl GpuView {
             module,
             bgl,
             layout,
-            inner: Mutex::new(Inner { cur: None, cur_wh: (0, 0), slots: (0..SLOTS).map(|_| (None, 0, 0)).collect(), flight: Default::default(), seq_req: 0, seq_done: 0, deferred: Vec::new() }),
+            inner: Mutex::new(Inner { cur: None, cur_wh: (0, 0), fresh: false, last: None, idx: None, slots: (0..SLOTS).map(|_| (None, 0, 0)).collect(), flight: Default::default(), seq_req: 0, seq_done: 0, deferred: Vec::new() }),
+            copy: std::env::var("RCE_GPU_COPY").as_deref() == Ok("1"),
             surf: Mutex::new(None),
         }
     }
@@ -152,7 +161,14 @@ impl GpuView {
         let mut i = self.inner.lock().unwrap();
         Self::grow(&self.device, &mut i.cur, (w * h).max(1) as u64 * 4, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST);
         i.cur_wh = (w, h);
+        i.fresh = true;
+        i.idx = None;
         i.cur.as_ref().unwrap().0.clone()
+    }
+
+    /// L'image courante (`target`) est faite par l'envoi `idx` (évite un envoi vide pour le savoir).
+    pub fn submitted(&self, idx: Option<wgpu::SubmissionIndex>) {
+        self.inner.lock().unwrap().idx = idx;
     }
 
     /// Image faite par le processeur (0xAABBGGRR) : devient l'image courante.
@@ -186,19 +202,32 @@ impl GpuView {
     }
 
     fn capture_now(&self, i: &mut Inner, slot: usize) -> Option<wgpu::SubmissionIndex> {
-        let (cur, _) = i.cur.as_ref()?;
+        let slot = slot % SLOTS;
         let (w, h) = i.cur_wh;
         let bytes = (w * h) as u64 * 4;
-        let s = &mut i.slots[slot % SLOTS];
-        Self::grow(&self.device, &mut s.0, bytes.max(4), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
-        s.1 = w;
-        s.2 = h;
-        if bytes > 0 {
-            let mut enc = self.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(cur, 0, &s.0.as_ref().unwrap().0, 0, bytes);
-            if let Some(idx) = self.queue.submit([enc.finish()]) {
-                i.flight.push_back(idx);
+        let mut done = None;
+        if i.fresh && !self.copy {
+            // Échange : l'ancien tampon de l'emplacement servira à l'image suivante.
+            let old = i.slots[slot].0.take();
+            i.slots[slot] = (std::mem::replace(&mut i.cur, old), w, h);
+            i.fresh = false;
+            done = i.idx.take().or_else(|| self.queue.submit([]));
+        } else {
+            let src = if self.copy { i.cur.as_ref()?.0.clone() } else { i.slots[i.last?].0.as_ref()?.0.clone() };
+            if self.copy || i.last != Some(slot) {
+                let s = &mut i.slots[slot];
+                Self::grow(&self.device, &mut s.0, bytes.max(4), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC);
+                (s.1, s.2) = (w, h);
+                if bytes > 0 {
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    enc.copy_buffer_to_buffer(&src, 0, &s.0.as_ref().unwrap().0, 0, bytes);
+                    done = self.queue.submit([enc.finish()]);
+                }
             }
+        }
+        i.last = Some(slot);
+        if let Some(idx) = done {
+            i.flight.push_back(idx);
         }
         if i.flight.len() > IN_FLIGHT {
             i.flight.pop_front()

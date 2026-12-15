@@ -213,11 +213,18 @@ impl GpuRaster {
 
     /// Suite en attente envoyée au processeur graphique (sans attendre qu'il la dessine).
     pub fn flush(&mut self, r: &Raster) {
+        if let Some(enc) = self.record(r) {
+            self.queue.submit([enc.finish()]);
+        }
+    }
+
+    /// Suite en attente mise dans un encodeur (rien : pas de suite) ; à envoyer avant la suivante.
+    fn record(&mut self, r: &Raster) -> Option<wgpu::CommandEncoder> {
         self.close_upload(r);
         let n = self.seg.active.len();
         if n == 0 {
             self.seg.clear();
-            return;
+            return None;
         }
         let l = &mut self.lists;
         l.clear();
@@ -253,8 +260,8 @@ impl GpuRaster {
             pass.set_bind_group(0, self.bg.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups(n as u32, self.k * self.k, 1);
         }
-        self.queue.submit([enc.finish()]);
         self.seg.clear();
+        Some(enc)
     }
 
     /// Passe de sortie (`present` ou `pack`) vers `dst`.
@@ -309,20 +316,26 @@ impl GpuRaster {
     /// pixels de la console. Avec `seq` elle devient l'image courante de l'affichage (numéro donné par
     /// `GpuView::request`) ; sinon elle est ramenée dans `frame`. Rend la taille de l'image faite.
     pub fn present(&mut self, r: &Raster, mode: u32, sx: u32, sy: u32, w: u32, h: u32, seq: Option<u64>, frame: Option<&mut Vec<u32>>) -> (u32, u32) {
-        self.flush(r);
+        // Dessin et sortie dans un même envoi quand l'image reste sur le processeur graphique.
+        let drawn = self.record(r);
         // Vingt-quatre bits (films) : données du processeur, résolution de la console.
         let ko = if mode == 0 { self.k } else { 1 };
         let (ow, oh) = (w * ko, h * ko);
         let p = [self.k, sx, sy, ow, oh, mode, ko, 0];
         if let (Some(seq), Some(v)) = (seq, self.view.clone()) {
             let dst = v.target(ow, oh);
-            let mut enc = self.device.create_command_encoder(&Default::default());
+            let mut enc = drawn.unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
             self.io_pass(&self.present_pipe, &dst, p, &mut enc);
-            self.queue.submit([enc.finish()]);
+            v.submitted(self.queue.submit([enc.finish()]));
             v.presented(seq);
-        } else if let Some(f) = frame {
-            f.clear();
-            self.fetch(0, p, |d| f.extend_from_slice(d));
+        } else {
+            if let Some(enc) = drawn {
+                self.queue.submit([enc.finish()]);
+            }
+            if let Some(f) = frame {
+                f.clear();
+                self.fetch(0, p, |d| f.extend_from_slice(d));
+            }
         }
         (ow, oh)
     }

@@ -1835,7 +1835,7 @@ impl GpuRdp {
             pass.dispatch_workgroups(gx, gy, 1);
         }
         self.tq_end(&mut enc);
-        self.submit(enc.finish());
+        view.submitted(self.submit(enc.finish()));
         self.tq_collect(3);
         self.prof[3] += t0.elapsed();
         self.prof_n[3] += 1;
