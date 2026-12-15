@@ -187,8 +187,6 @@ pub struct Gpu {
     /// Réglages d'un tracé, et petit bloc (effacement, utilitaires), dans `ubuf`.
     ubg: wgpu::BindGroup,
     ubg_small: wgpu::BindGroup,
-    bgl0: wgpu::BindGroupLayout,
-    bgl_small: wgpu::BindGroupLayout,
     bgl_tex: wgpu::BindGroupLayout,
     bgl_util: wgpu::BindGroupLayout,
     pipes: Pipes,
@@ -354,8 +352,6 @@ impl Gpu {
             ubuf,
             ubg,
             ubg_small,
-            bgl0,
-            bgl_small,
             bgl_tex,
             bgl_util,
             pipes,

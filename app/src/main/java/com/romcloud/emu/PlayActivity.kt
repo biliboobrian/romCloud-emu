@@ -538,7 +538,7 @@ class PlayActivity : Activity() {
         val SMOOTH_2D = arrayOf("Aucun (console)", "Bilinéaire", "xBRZ")
         val SCALES_LABEL = arrayOf("×1 (résolution de la console)", "×2", "×4", "×6", "×8")
         /** Consoles dessinées par le processeur graphique (résolution interne réglable). */
-        private val GPU_SYSTEMS = setOf("n64", "dc", "gc", "psp")
+        private val GPU_SYSTEMS = setOf("n64", "dc", "gc", "psp", "psx", "xbox", "vita", "saturn", "wiiu")
 
         /** Images en 3D : indices 0 aucun, 1 bilinéaire (écran), 2 à 6 plus proche voisin ×2 à ×6 + bilinéaire. */
         val FILTERS_3D = arrayOf(
