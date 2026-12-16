@@ -424,6 +424,39 @@ fn echelles() {
     });
 }
 
+/// Banc, à la demande : empreinte des trois plans et temps de dessin aux échelles 1 à 4, pour comparer deux
+/// versions du programme. `cargo test --release --lib nds::gpu3d::tests::banc -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn banc() {
+    let mut r = Rng(0xBA2C_5EED);
+    let mut vram = vec![0u8; TEX + PAL];
+    r.bytes(&mut vram);
+    let scenes: Vec<_> = (0..40).map(|n| geometry_scene(&mut r, n % 2 == 0, n % 3)).collect();
+    with_core(|c, _| {
+        c.upload_vram(&vram, !0);
+        for k in 1..=4u32 {
+            let mut hash = 0xCBF2_9CE4_8422_2325u64;
+            for (polys, regs) in &scenes {
+                c.render(polys, regs, k, false).unwrap();
+                for i in 1..4 {
+                    for v in c.plane(k, i) {
+                        hash = (hash ^ v as u64).wrapping_mul(0x0100_0000_01B3);
+                    }
+                }
+            }
+            let t = std::time::Instant::now();
+            for _ in 0..5 {
+                for (polys, regs) in &scenes {
+                    c.render(polys, regs, k, false).unwrap();
+                }
+                c.plane(k, 3);
+            }
+            eprintln!("échelle {k} : empreinte {hash:016X}, {:.3} ms par scène", t.elapsed().as_secs_f64() * 5.0);
+        }
+    });
+}
+
 // --- Composition ---
 
 /// État au hasard des deux moteurs 2D (fonds, objets, fenêtres, mélanges, luminosité) avec la 3D en BG0 du

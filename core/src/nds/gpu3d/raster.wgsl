@@ -41,6 +41,8 @@ const F_CLEAR: u32 = 8u;
 const F_FULL: u32 = 16u;
 const F_ZW: u32 = 32u;
 const F_WBUF: u32 = 64u;
+const F_FIX: u32 = 128u;
+const F_EXACT: u32 = 256u;
 
 fn rd8(at: u32) -> u32 {
     let a = at & (TEXN - 1u);
@@ -463,7 +465,24 @@ fn raster(@builtin(global_invocation_id) gid: vec3<u32>) {
             w = recip(a_iw + nc(bitcast<f32>(spans[d0 + 3u]) * kf));
         }
         var z: u32;
-        if (fl & F_ZW) != 0u {
+        var fixed = false;
+        if (fl & F_FIX) != 0u {
+            // Virgule fixe (64 bits, 32 après la virgule) : départ + pente × pixels, sans passer par les flottants
+            // de 64 bits, sauf tout près d'un entier (voir `fixed_z`).
+            let kn = u32(x - xs);
+            let dl = spans[d0 + 23u];
+            let p0 = (dl & 0xFFFFu) * kn;
+            let p1 = (dl >> 16u) * kn;
+            let pl = p0 + (p1 << 16u);
+            let ph = (p1 >> 16u) + select(0u, 1u, pl < p0) + spans[d0 + 16u] * kn;
+            let zl = pl + spans[d0 + 21u];
+            let zh = ph + spans[d0 + 22u] + select(0u, 1u, zl < pl);
+            fixed = (fl & F_EXACT) != 0u || (zl + 8192u) >= 16384u;
+            z = u32(clamp(bitcast<i32>(zh), 0, 0xFFFFFF));
+        }
+        if fixed {
+            // Fait.
+        } else if (fl & F_ZW) != 0u {
             let t = kf * bitcast<f32>(spans[d0 + 16u]);
             z = d_trunc(d_mulf(d_add(d_load(d0 + 17u), d_mulf(d_load(d0 + 19u), bitcast<u32>(t))), bitcast<u32>(w)));
         } else {

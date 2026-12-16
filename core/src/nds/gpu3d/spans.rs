@@ -16,6 +16,9 @@ pub const F_CLEAR: u32 = 8;
 pub const F_FULL: u32 = 16;
 pub const F_ZW: u32 = 32;
 pub const F_WBUF: u32 = 64;
+/// Profondeur donnée aussi en virgule fixe (voir `fixed_z`) ; juste même tout près d'un entier.
+pub const F_FIX: u32 = 128;
+pub const F_EXACT: u32 = 256;
 
 #[derive(Default)]
 pub struct Spans {
@@ -32,6 +35,19 @@ fn edge_at(a: &Point, b: &Point, y: i32, k: i32, wbuf: bool) -> End {
     let x = a.x * k + (((b.x - a.x) * k) as i64 * (y - a.y * k) as i64).div_euclid(dy.max(1) as i64) as i32;
     let t = if dy > 0 { (y - a.y * k) as f32 / dy as f32 } else { 0.0 };
     mix(a, b, t, x, wbuf)
+}
+
+/// Départ et pente de la profondeur en virgule fixe (32 bits après la virgule), et vrai si le calcul en est
+/// toujours exact. Sinon il s'écarte de celui en flottants de 64 bits de moins de 2^-19 sur un segment (pente
+/// arrondie à 2^-33 près, 4096 pixels au plus) : même partie entière, sauf tout près d'un entier, où le nuanceur
+/// refait le calcul en flottants. Rien si les valeurs sont trop grandes.
+fn fixed_z(z0: f64, dz: f64, len: i32) -> Option<(i64, i64, bool)> {
+    const ONE: f64 = 4_294_967_296.0;
+    if len > 4096 || !(z0.abs() + dz.abs() * 4096.0 < 1_073_741_824.0) {
+        return None;
+    }
+    let coarse = |v: f64| (v * 65536.0).fract() == 0.0;
+    Some(((z0 * ONE).floor() as i64, (dz * ONE).round() as i64, dz == 0.0 || coarse(z0) && coarse(dz)))
 }
 
 impl Spans {
@@ -123,7 +139,8 @@ impl Spans {
         let (z0, dz) = if zw { (a.z * a.iw as f64, b.z * b.iw as f64 - a.z * a.iw as f64) } else { (a.z, (b.z - a.z) / len as f64) };
         let full = y < (p.top + 1) * k || y >= (p.bottom - 1) * k;
         let (clear, full) = (clear && self.fault != 7, full && self.fault != 8);
-        let flags = persp as u32 * F_PERSP | flat as u32 * F_FLAT | mask as u32 * F_MASK | clear as u32 * F_CLEAR | full as u32 * F_FULL | zw as u32 * F_ZW | p.wbuffer as u32 * F_WBUF;
+        let fix = if zw { None } else { fixed_z(z0, dz, xe - xs) };
+        let flags = fix.map_or(0, |f| F_FIX | f.2 as u32 * F_EXACT) | persp as u32 * F_PERSP | flat as u32 * F_FLAT | mask as u32 * F_MASK | clear as u32 * F_CLEAR | full as u32 * F_FULL | zw as u32 * F_ZW | p.wbuffer as u32 * F_WBUF;
         self.heads.push(x0 as u32 | (x1 as u32) << 16);
         self.heads.push(index as u32 | flags << 16);
         let o = self.data.len();
@@ -144,6 +161,13 @@ impl Spans {
         w[18] = (z0.to_bits() >> 32) as u32;
         w[19] = dz.to_bits() as u32;
         w[20] = (dz.to_bits() >> 32) as u32;
+        if let Some((z, d, _)) = fix {
+            // Le mot 16 ne sert qu'au mode W en perspective, jamais en virgule fixe.
+            w[16] = (d >> 32) as u32;
+            w[21] = z as u32;
+            w[22] = (z >> 32) as u32;
+            w[23] = d as u32;
+        }
         true
     }
 }
