@@ -1197,14 +1197,28 @@ impl Gpu {
             let start = at;
             while at < list.len() && (at == start || !list[at].native) {
                 let it = &list[at];
-                p.set_pipeline(&it.pipe);
-                p.set_bind_group(0, &self.ubg, &[it.uoff]);
+                // Seuls les réglages qui changent d'un dessin à l'autre sont redonnés (les groupes avec le programme,
+                // dont la disposition peut différer).
+                let l = (at > start).then(|| &list[at - 1]);
+                let pipe = l.is_none_or(|l| l.pipe != it.pipe);
+                if pipe {
+                    p.set_pipeline(&it.pipe);
+                }
+                if pipe || l.is_none_or(|l| l.uoff != it.uoff) {
+                    p.set_bind_group(0, &self.ubg, &[it.uoff]);
+                }
                 if let Some(g) = &it.bg {
-                    p.set_bind_group(1, g, &[]);
+                    if pipe || l.is_none_or(|l| l.bg.as_ref() != Some(g)) {
+                        p.set_bind_group(1, g, &[]);
+                    }
                 }
                 p.set_vertex_buffer(0, self.vbuf.slice(it.voff..));
-                p.set_scissor_rect(it.sc[0], it.sc[1], it.sc[2], it.sc[3]);
-                p.set_stencil_reference(it.sref);
+                if l.is_none_or(|l| l.sc != it.sc) {
+                    p.set_scissor_rect(it.sc[0], it.sc[1], it.sc[2], it.sc[3]);
+                }
+                if l.is_none_or(|l| l.sref != it.sref) {
+                    p.set_stencil_reference(it.sref);
+                }
                 p.draw(0..it.n, 0..1);
                 at += 1;
             }

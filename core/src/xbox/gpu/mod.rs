@@ -465,6 +465,10 @@ impl Gpu {
             multiview_mask: None,
         });
         rp.set_vertex_buffer(0, vbuf.slice(..));
+        // Seuls les réglages qui changent d'une commande à l'autre sont redonnés.
+        let mut lsc = None;
+        let mut lsref = None;
+        let mut last: Option<&Cmd> = None;
         for c in &p.cmds {
             let (sc, sref) = match c {
                 Cmd::Draw { sc, sref, .. } | Cmd::Clear { sc, sref, .. } => (*sc, *sref),
@@ -474,14 +478,32 @@ impl Gpu {
             if x1 <= x0 || y1 <= y0 {
                 continue;
             }
-            rp.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
-            rp.set_stencil_reference(sref);
+            if lsc.replace((x0, y0, x1, y1)) != Some((x0, y0, x1, y1)) {
+                rp.set_scissor_rect(x0, y0, x1 - x0, y1 - y0);
+            }
+            if lsref.replace(sref) != Some(sref) {
+                rp.set_stencil_reference(sref);
+            }
+            let before = last.replace(c);
             match c {
                 Cmd::Draw { pipe, uni, bg, bc, v0, n, .. } => {
-                    rp.set_pipeline(pipe);
-                    rp.set_bind_group(0, &ubg, &[*uni]);
-                    rp.set_bind_group(1, bg, &[]);
-                    rp.set_blend_constant(wgpu::Color { r: bc[0] as f64, g: bc[1] as f64, b: bc[2] as f64, a: bc[3] as f64 });
+                    // Après un effacement (autres dispositions), tout est redonné.
+                    let l = match before {
+                        Some(Cmd::Draw { pipe, uni, bg, bc, .. }) => Some((pipe, uni, bg, bc)),
+                        _ => None,
+                    };
+                    if l.is_none_or(|l| l.0 != pipe) {
+                        rp.set_pipeline(pipe);
+                    }
+                    if l.is_none_or(|l| l.1 != uni) {
+                        rp.set_bind_group(0, &ubg, &[*uni]);
+                    }
+                    if l.is_none_or(|l| l.2 != bg) {
+                        rp.set_bind_group(1, bg, &[]);
+                    }
+                    if l.is_none_or(|l| l.3.map(f32::to_bits) != bc.map(f32::to_bits)) {
+                        rp.set_blend_constant(wgpu::Color { r: bc[0] as f64, g: bc[1] as f64, b: bc[2] as f64, a: bc[3] as f64 });
+                    }
                     rp.draw(*v0..*v0 + *n, 0..1);
                 }
                 Cmd::Clear { pipe, uni, .. } => {
@@ -1170,7 +1192,12 @@ impl Gpu {
         let n = (self.verts.len() / VSIZE as usize) as u32 - v0;
         if n > 0 {
             let sref = d.st_ref & 0xFF;
-            self.pass.as_mut().unwrap().cmds.push(Cmd::Draw { pipe, uni, bg, sc, sref, bc, v0, n });
+            let cmds = &mut self.pass.as_mut().unwrap().cmds;
+            match cmds.last_mut() {
+                // Mêmes réglages, sommets à la suite : un seul dessin (les triangles gardent leur ordre).
+                Some(Cmd::Draw { pipe: p, uni: u, bg: g, sc: s, sref: r, bc: b, v0: v, n: m }) if *v + *m == v0 && *u == uni && *s == sc && *r == sref && b.map(f32::to_bits) == bc.map(f32::to_bits) && *p == pipe && *g == bg => *m += n,
+                _ => cmds.push(Cmd::Draw { pipe, uni, bg, sc, sref, bc, v0, n }),
+            }
         }
         self.stats.draws += 1;
         self.stats.time += t0.elapsed().as_secs_f64();
