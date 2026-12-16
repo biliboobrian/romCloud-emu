@@ -49,16 +49,46 @@ pub struct Disc {
 }
 
 pub(crate) struct Chd {
-    file: File,
+    core: std::sync::Arc<Blocks>,
     /// Taille des données, et leur empreinte SHA-1 (essais).
     pub(crate) logical: u64,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) sha1: [u8; 20],
     pub(crate) hunk_bytes: usize,
     pub(crate) codecs: [u32; 4],
-    map: Vec<(u8, u32, u64)>,
     /// Blocs décompressés gardés (numéro, contenu), le plus récent en dernier.
     cache: Vec<(usize, Vec<u8>)>,
+    /// Blocs décompressés d'avance par d'autres fils (au premier besoin), et dernier bloc lu.
+    ahead: Option<crate::chd::Ahead>,
+    last: usize,
+}
+
+/// Ce qu'il faut pour décompresser un bloc, partagé entre les fils.
+pub(crate) struct Blocks {
+    file: File,
+    pub(crate) hunk_bytes: usize,
+    codecs: [u32; 4],
+    map: Vec<(u8, u32, u64)>,
+}
+
+/// Lecture à une position donnée, sans toucher à celle du fichier (plusieurs fils à la fois).
+fn read_at(f: &File, mut at: u64, mut out: &mut [u8]) -> Option<()> {
+    while !out.is_empty() {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(f, out, at);
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(f, out, at);
+        match n {
+            Ok(0) => return None,
+            Ok(n) => {
+                at += n as u64;
+                out = &mut out[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
 }
 
 fn be32(d: &[u8], i: usize) -> u32 {
@@ -186,43 +216,87 @@ impl Chd {
             at = be64(&mh, 8);
         }
         let sha1 = h[64..84].try_into().unwrap();
-        Ok((Chd { file, logical, sha1, hunk_bytes, codecs, map, cache: Vec::new() }, metas))
+        let core = std::sync::Arc::new(Blocks { file, hunk_bytes, codecs, map });
+        Ok((Chd { core, logical, sha1, hunk_bytes, codecs, cache: Vec::new(), ahead: None, last: usize::MAX }, metas))
     }
 
     pub(crate) fn hunk(&mut self, n: usize) -> Option<&[u8]> {
-        if let Some(i) = self.cache.iter().position(|c| c.0 == n) {
-            let c = self.cache.remove(i);
-            self.cache.push(c);
-        } else {
-            let mut d = if self.cache.len() >= 24 { self.cache.remove(0).1 } else { vec![0; self.hunk_bytes] };
-            if self.decode(n, &mut d).is_none() {
-                d.fill(0);
-            }
-            self.cache.push((n, d));
+        if !self.load(n) {
+            let d = vec![0; self.hunk_bytes];
+            self.keep(n, d);
         }
         self.cache.last().map(|c| &c.1[..])
     }
 
     /// Bloc `n`, ou None s'il est illisible (`hunk` le rend vide).
     pub(crate) fn hunk_checked(&mut self, n: usize) -> Option<&[u8]> {
-        if let Some(i) = self.cache.iter().position(|c| c.0 == n) {
-            return Some(&self.cache[i].1);
+        if !self.load(n) {
+            return None;
         }
-        let mut d = if self.cache.len() >= 24 { self.cache.remove(0).1 } else { vec![0; self.hunk_bytes] };
-        self.decode(n, &mut d)?;
-        self.cache.push((n, d));
         self.cache.last().map(|c| &c.1[..])
+    }
+
+    fn keep(&mut self, n: usize, d: Vec<u8>) {
+        if self.cache.len() >= 24 {
+            self.cache.remove(0);
+        }
+        self.cache.push((n, d));
+    }
+
+    /// Bloc `n` mis en dernier dans la réserve ; faux s'il est illisible.
+    fn load(&mut self, n: usize) -> bool {
+        if let Some(i) = self.cache.iter().position(|c| c.0 == n) {
+            let c = self.cache.remove(i);
+            self.cache.push(c);
+            return true;
+        }
+        // Lecture à la suite : les blocs suivants sont préparés pendant que le jeu emploie celui-ci.
+        let follows = n == self.last.wrapping_add(1);
+        self.last = n;
+        if follows {
+            self.prefetch(n + 1, (FOLLOW / self.hunk_bytes).max(2));
+        }
+        let d = match self.ahead.as_mut().and_then(|a| a.take(n)) {
+            Some(d) => d,
+            None => {
+                let mut d = vec![0; self.hunk_bytes];
+                self.core.decode(n, &mut d).map(|_| d)
+            }
+        };
+        match d {
+            Some(d) => {
+                self.keep(n, d);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Blocs `n` et suivants, bientôt lus : décompressés d'avance.
+    pub(crate) fn prefetch(&mut self, n: usize, count: usize) {
+        let end = (n + count).min(self.core.map.len());
+        let want: Vec<usize> = (n..end).filter(|n| !self.cache.iter().any(|c| c.0 == *n)).collect();
+        if !want.is_empty() {
+            let core = &self.core;
+            self.ahead.get_or_insert_with(|| crate::chd::Ahead::new(core)).ask(&want);
+        }
     }
 
     /// Blocs par codec (0 à 3), sans compression (4), copies (5) (essais).
     #[cfg(test)]
     pub(crate) fn kinds(&self) -> [usize; 6] {
         let mut n = [0; 6];
-        self.map.iter().for_each(|m| n[m.0 as usize] += 1);
+        self.core.map.iter().for_each(|m| n[m.0 as usize] += 1);
         n
     }
 
-    fn decode(&mut self, n: usize, out: &mut [u8]) -> Option<()> {
+}
+
+/// Octets préparés d'avance quand les blocs sont lus à la suite.
+const FOLLOW: usize = 128 << 10;
+
+impl Blocks {
+    pub(crate) fn decode(&self, n: usize, out: &mut [u8]) -> Option<()> {
         let mut e = *self.map.get(n)?;
         for _ in 0..8 {
             if e.0 != 5 {
@@ -236,8 +310,7 @@ impl Chd {
             return Some(());
         }
         let mut src = vec![0u8; (len as usize).min(self.hunk_bytes * 2)];
-        self.file.seek(SeekFrom::Start(at)).ok()?;
-        self.file.read_exact(&mut src).ok()?;
+        read_at(&self.file, at, &mut src)?;
         if kind == 4 {
             out.copy_from_slice(&src);
             return Some(());

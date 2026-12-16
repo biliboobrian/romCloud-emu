@@ -49,9 +49,17 @@ impl Disc {
         Ok(Disc { file, cso: Some((idx, bs, h[21] as u32)), size: total, block: Vec::new(), block_n: usize::MAX })
     }
 
+    /// Lecture qui arrive : préparée d'avance (CHD).
+    pub fn prefetch(&mut self, at: u64, len: u64) {
+        if self.cso.is_none() {
+            self.file.prefetch(at, len);
+        }
+    }
+
     /// Lit `out.len()` octets à la position `at` de l'image ; ce qui dépasse la fin vaut zéro.
     pub fn read(&mut self, at: u64, out: &mut [u8]) {
         if self.cso.is_none() {
+            self.file.prefetch(at, out.len() as u64);
             let mut done = 0;
             if self.file.seek(SeekFrom::Start(at)).is_ok() {
                 while done < out.len() {

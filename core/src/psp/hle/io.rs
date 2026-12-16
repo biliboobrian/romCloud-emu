@@ -338,6 +338,12 @@ impl Psp {
 
     /// Opération asynchrone : exécutée à son échéance.
     fn io_start(&mut self, id: u32, op: Op) {
+        if let (Op::Read(_, n), Some(f), Some(d)) = (&op, self.k.io.fds.get(&id), self.k.disc.as_mut()) {
+            if let Kind::Disc { lba, raw, .. } = f.kind {
+                let unit = if raw { 2048 } else { 1 };
+                d.prefetch(lba as u64 * 2048 + f.pos.max(0) as u64 * unit, *n as u64 * unit);
+            }
+        }
         let us = match &op {
             Op::Read(_, n) | Op::Write(_, n) => 100 + (*n as u64) / 20,
             _ => 100,

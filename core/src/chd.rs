@@ -5,7 +5,10 @@ use std::fs::File;
 use std::io::{Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::Path;
 
-use crate::psx::disc::{field, Chd, CHD_FRAME};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, Mutex};
+
+use crate::psx::disc::{field, Blocks, Chd, CHD_FRAME};
 
 const SECTOR: u64 = 2048;
 
@@ -17,6 +20,103 @@ pub(crate) fn check_codecs(c: &Chd) -> std::result::Result<(), String> {
     match c.codecs.iter().map(|c| c.to_be_bytes()).find(|c| *c != [0; 4] && !CODECS.contains(&c)) {
         Some(c) => Err(format!("codec CHD non géré : {}", String::from_utf8_lossy(&c))),
         None => Ok(()),
+    }
+}
+
+/// Décompression d'avance : LZMA demande ~3 ms par 100 Ko sur un téléphone, et les jeux lisent des fichiers
+/// entiers (Ridge Racer 2 : arrêts de 110 ms quand le fil principal décompressait seul).
+pub(crate) struct Ahead {
+    s: Arc<(Mutex<Queue>, Condvar, Condvar)>,
+}
+
+enum Slot {
+    Queued,
+    Busy,
+    Ready(Option<Vec<u8>>),
+}
+
+#[derive(Default)]
+struct Queue {
+    slots: HashMap<usize, Slot>,
+    todo: VecDeque<usize>,
+    /// Blocs prêts pas encore lus, du plus ancien au plus récent.
+    ready: VecDeque<usize>,
+    stop: bool,
+}
+
+/// Octets prêts gardés au plus.
+const READY: usize = 16 << 20;
+
+impl Ahead {
+    pub(crate) fn new(core: &Arc<Blocks>) -> Ahead {
+        let s = Arc::new((Mutex::new(Queue::default()), Condvar::new(), Condvar::new()));
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 3);
+        for _ in 0..n {
+            let (s, core) = (s.clone(), core.clone());
+            let _ = std::thread::Builder::new().name("disque".into()).spawn(move || Self::work(&s, &core));
+        }
+        Ahead { s }
+    }
+
+    fn work(s: &(Mutex<Queue>, Condvar, Condvar), core: &Blocks) {
+        let mut g = s.0.lock().unwrap();
+        while !g.stop {
+            let Some(n) = g.todo.pop_front() else {
+                g = s.1.wait(g).unwrap();
+                continue;
+            };
+            // (Lu entre-temps par le fil principal : plus rien à faire.)
+            if !matches!(g.slots.get(&n), Some(Slot::Queued)) {
+                continue;
+            }
+            g.slots.insert(n, Slot::Busy);
+            drop(g);
+            let d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut d = vec![0; core.hunk_bytes];
+                core.decode(n, &mut d).map(|_| d)
+            }));
+            g = s.0.lock().unwrap();
+            g.slots.insert(n, Slot::Ready(d.unwrap_or(None)));
+            g.ready.push_back(n);
+            while g.ready.len() * core.hunk_bytes > READY {
+                let old = g.ready.pop_front().unwrap();
+                g.slots.remove(&old);
+            }
+            s.2.notify_all();
+        }
+    }
+
+    pub(crate) fn ask(&mut self, want: &[usize]) {
+        let mut g = self.s.0.lock().unwrap();
+        for &n in want {
+            if !g.slots.contains_key(&n) {
+                g.slots.insert(n, Slot::Queued);
+                g.todo.push_back(n);
+                self.s.1.notify_one();
+            }
+        }
+    }
+
+    /// Bloc préparé (attendu s'il est en cours ; Some(None) : illisible) ; None : à faire par l'appelant.
+    pub(crate) fn take(&mut self, n: usize) -> Option<Option<Vec<u8>>> {
+        let mut g = self.s.0.lock().unwrap();
+        while let Some(Slot::Busy) = g.slots.get(&n) {
+            g = self.s.2.wait(g).unwrap();
+        }
+        match g.slots.remove(&n)? {
+            Slot::Ready(d) => {
+                g.ready.retain(|&r| r != n);
+                Some(d)
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.s.0.lock().unwrap().stop = true;
+        self.s.1.notify_all();
     }
 }
 
@@ -61,6 +161,19 @@ impl DiscFile {
             }
         };
         Ok(DiscFile::Chd { chd: Box::new(chd), start, size, pos: 0 })
+    }
+
+    /// Octets [at, at + len) bientôt lus : décompressés d'avance.
+    pub fn prefetch(&mut self, at: u64, len: u64) {
+        let DiscFile::Chd { chd, start, size, .. } = self else { return };
+        let end = (at + len).min(*size);
+        if at >= end {
+            return;
+        }
+        let place = |p: u64| if start.is_some() { p / SECTOR * CHD_FRAME as u64 } else { p };
+        let hunk = chd.hunk_bytes as u64;
+        let (a, b) = (place(at) / hunk, place(end - 1) / hunk);
+        chd.prefetch(a as usize, ((b - a + 1) as usize).min(READY / 2 / chd.hunk_bytes));
     }
 
     pub fn size(&self) -> u64 {
