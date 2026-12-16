@@ -254,38 +254,6 @@ fn plot(old: u32, c0: u32, f: u32, g: vec3<i32>) -> u32 {
     return c;
 }
 
-// Ligne `i` du quadrilatère, dont les extrémités sont en `at`, appliquée au point `p`.
-fn line(h: u32, f: u32, i: u32, n: u32, at: u32, p: vec2<i32>, px: u32) -> u32 {
-    let l = pt(dat[at]);
-    if l.x == SKIP {
-        return px;
-    }
-    let r = pt(dat[at + 1u]);
-    let mn = min(l, r) - vec2<i32>(1, 1);
-    let mx = max(l, r) + vec2<i32>(1, 1);
-    if p.x < mn.x || p.y < mn.y || p.x > mx.x || p.y > mx.y {
-        return px;
-    }
-    let jt = hit(l, r, p, (f & F_AA) != 0u);
-    if jt < 0 {
-        return px;
-    }
-    let col = texel(h, f, i, n, u32(jt));
-    if (col & NONE) != 0u {
-        return px;
-    }
-    var g = vec3<i32>(0, 0, 0);
-    if (f & F_GOURAUD) != 0u {
-        let ga = unpack3(dat[at + 2u], dat[at + 3u]);
-        let gb = unpack3(dat[at + 4u], dat[at + 5u]);
-        g = ga;
-        if line_n > 0u {
-            g = ga + (gb - ga) / i32(line_n) * jt;
-        }
-    }
-    return plot(px, col, f, g);
-}
-
 fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
     let f = dat[h];
     let k = u.k;
@@ -319,13 +287,6 @@ fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
         return old;
     }
     let n = dat[h + 3u];
-    let stride = select(2u, 6u, (f & F_GOURAUD) != 0u);
-    let lines = dat[h + 4u];
-    if (f & (F_ROWS | F_COLS)) != 0u {
-        let d = abs(p - pt(dat[h + 9u]));
-        let i = min(u32(select(d.x, d.y, (f & F_ROWS) != 0u)), n);
-        return line(h, f, i, n, lines + i * stride, p, old);
-    }
     let aa = (f & F_AA) != 0u;
     // Écart du point à la ligne t (produit en croix), polynôme de degré 2 en t.
     let a = vec2<f32>(pt(dat[h + 9u]));
@@ -354,18 +315,52 @@ fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
     let m0 = max(t0, t2);
     let m1 = min(t1, t3);
     var bd = array<f32, 6>(0.0, lo, min(m0, m1), max(m0, m1), hi, 1.0);
+    let stride = select(2u, 6u, (f & F_GOURAUD) != 0u);
+    let lines = dat[h + 4u];
     let nf = f32(n);
+    // Une seule boucle pour les deux cas : le corps recopié deux fois coûte jusqu'à 48 % sur Adreno.
+    let straight = (f & (F_ROWS | F_COLS)) != 0u;
+    let d = abs(p - pt(dat[h + 9u]));
+    let own = min(select(d.x, d.y, (f & F_ROWS) != 0u), i32(n));
     var px = old;
     var next = 0;
     for (var z = 0u; z < 5u; z++) {
         let mid = 0.5 * (bd[z] + bd[z + 1u]);
-        if abs((a0 * mid + b0f) * mid + c0) > tol {
+        if !straight && abs((a0 * mid + b0f) * mid + c0) > tol {
             continue;
         }
-        var i = max(i32(floor(bd[z] * nf)) - 1, next);
-        let last = min(i32(ceil(bd[z + 1u] * nf)) + 1, i32(n));
+        var i = max(select(i32(floor(bd[z] * nf)) - 1, own, straight), next);
+        let last = select(min(i32(ceil(bd[z + 1u] * nf)) + 1, i32(n)), own, straight);
         for (; i <= last; i++) {
-            px = line(h, f, u32(i), n, lines + u32(i) * stride, p, px);
+            let at = lines + u32(i) * stride;
+            let l = pt(dat[at]);
+            if l.x == SKIP {
+                continue;
+            }
+            let r = pt(dat[at + 1u]);
+            let mn = min(l, r) - vec2<i32>(1, 1);
+            let mx = max(l, r) + vec2<i32>(1, 1);
+            if p.x < mn.x || p.y < mn.y || p.x > mx.x || p.y > mx.y {
+                continue;
+            }
+            let jt = hit(l, r, p, aa);
+            if jt < 0 {
+                continue;
+            }
+            let col = texel(h, f, u32(i), n, u32(jt));
+            if (col & NONE) != 0u {
+                continue;
+            }
+            var g = vec3<i32>(0, 0, 0);
+            if (f & F_GOURAUD) != 0u {
+                let ga = unpack3(dat[at + 2u], dat[at + 3u]);
+                let gb = unpack3(dat[at + 4u], dat[at + 5u]);
+                g = ga;
+                if line_n > 0u {
+                    g = ga + (gb - ga) / i32(line_n) * jt;
+                }
+            }
+            px = plot(px, col, f, g);
         }
         next = max(next, last + 1);
     }
