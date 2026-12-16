@@ -52,6 +52,7 @@ const ID_SYSTEM: usize = 210; // rouvrir le jeu avec un autre moteur
 const ID_FILTER: usize = 300; // 300..314
 const ID_SCALE: usize = 340; // 340..345
 const ID_RELIEF: usize = 350;
+const ID_AUTOSCALE: usize = 354;
 const ID_SMOOTH2D: usize = 351; // 351..354 : aucun, bilinéaire, xBRZ
 const ID_FULLSCREEN: usize = 320;
 const ID_SIZE: usize = 330; // 331..335 : ×1..×5
@@ -273,6 +274,58 @@ struct GpuOut {
     filter: u32,
 }
 
+/// Résolution automatique : durée réelle de 100 images contre celle voulue, fenêtres lentes de suite.
+struct AutoScale {
+    /// Résolution baissée (None : celle choisie) ; le choix gardé dans les réglages ne change pas.
+    lowered: Option<u32>,
+    start: Instant,
+    end: Instant,
+    images: u32,
+    wanted: f64,
+    slow: u32,
+}
+
+impl AutoScale {
+    fn new() -> AutoScale {
+        let now = Instant::now();
+        AutoScale { lowered: None, start: now, end: now, images: 0, wanted: 0.0, slow: 0 }
+    }
+    fn restart(&mut self, now: Instant) {
+        (self.start, self.images, self.wanted, self.slow) = (now, 0, 0.0, 0);
+    }
+    /// Une image de plus, de durée voulue `period` ; vrai après trois fenêtres lentes de suite (un à-coup de
+    /// traduction ou de programmes graphiques ne suffit pas).
+    fn image(&mut self, period: f64) -> bool {
+        self.images += 1;
+        self.wanted += period;
+        if self.images < 100 {
+            return false;
+        }
+        let slow = if (self.end - self.start).as_secs_f64() > 1.01 * self.wanted { self.slow + 1 } else { 0 };
+        self.restart(self.end);
+        self.slow = if slow >= 3 { 0 } else { slow };
+        slow >= 3
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_scale() {
+        let windows = |a: &mut AutoScale, ms: f64, n: usize| -> usize {
+            (0..n * 100).filter(|_| { a.end += Duration::from_secs_f64(ms / 1e3); a.image(0.0167) }).count()
+        };
+        let mut a = AutoScale::new();
+        assert_eq!(windows(&mut a, 16.7, 10), 0);
+        assert_eq!(windows(&mut a, 20.0, 2), 0);
+        assert_eq!(windows(&mut a, 16.7, 1), 0);
+        assert_eq!(windows(&mut a, 20.0, 3), 1);
+        assert_eq!(windows(&mut a, 20.0, 6), 2);
+    }
+}
+
 struct App {
     hwnd: HWND,
     gpu: Option<GpuOut>,
@@ -296,6 +349,7 @@ struct App {
     sound: Vec<i16>,
     deadline: Instant,
     fps_count: u32,
+    auto: AutoScale,
     fps_since: Instant,
     fps: f64,
     quit: bool,
@@ -417,6 +471,8 @@ impl App {
             for (i, (k, name)) in systems::SCALES.iter().enumerate() {
                 add(scales, ID_SCALE + i, name, check(cur == *k));
             }
+            sep(scales);
+            add(scales, ID_AUTOSCALE, "&Baisser la résolution si le jeu ralentit", check(self.autoscale_pref()));
             sub(view, scales, "&Résolution interne");
         }
         if self.game.as_ref().is_some_and(|g| g.sys.texture_options()) {
@@ -558,6 +614,7 @@ impl App {
         self.deadline = Instant::now();
         self.fps_since = Instant::now();
         self.fps_count = 0;
+        self.auto = AutoScale::new();
         Ok(())
     }
 
@@ -579,6 +636,11 @@ impl App {
         if systems::SCALES.iter().any(|s| s.0 == k) { k } else { 1 }
     }
 
+    /// Résolution baissée d'elle-même quand le jeu ralentit, par système (non par défaut).
+    fn autoscale_pref(&self) -> bool {
+        self.game.as_ref().is_some_and(|g| self.settings.int(&format!("résolution auto.{}", g.sys.id), 0) != 0)
+    }
+
     /// Lissage des images 2D gardé pour le système du jeu (non par défaut).
     fn smooth2d_pref(&self) -> u8 {
         let Some(g) = &self.game else { return 0 };
@@ -593,7 +655,7 @@ impl App {
 
     fn apply_filter(&mut self) {
         let i = self.filter_pref();
-        let scale = self.scale_pref();
+        let scale = self.auto.lowered.unwrap_or(self.scale_pref());
         let relief = self.relief_pref();
         let smooth2d = self.smooth2d_pref();
         if let Some(g) = &mut self.game {
@@ -664,7 +726,12 @@ impl App {
             if ms > 0 {
                 unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, ms, QS_ALLINPUT) };
             }
+            self.auto.end = Instant::now();
             return;
+        }
+        // Pause, menu ouvert, fenêtre déplacée, jeu accéléré : mesure à reprendre.
+        if self.fast || now - self.auto.end > Duration::from_millis(100) {
+            self.auto.restart(now);
         }
         let buttons = self.buttons();
         let t_run = Instant::now();
@@ -701,6 +768,19 @@ impl App {
         let t_show = Instant::now();
         self.present();
         frame_log(now, run_ms, t_show.elapsed().as_secs_f64() * 1e3);
+        self.auto.end = Instant::now();
+        if self.auto.image(period) && !self.fast && self.autoscale_pref() {
+            let cur = self.auto.lowered.unwrap_or(self.scale_pref());
+            if let (Some(k), Some(g)) = (systems::SCALES.iter().map(|s| s.0).filter(|&k| k < cur).max(), &mut self.game) {
+                if g.sys.three_d() {
+                    self.auto.lowered = Some(k);
+                    g.machine.set_internal_scale(k);
+                    if std::env::var_os("RCE_FRAME_LOG").is_some() {
+                        eprintln!("jeu trop lent : résolution interne ×{k}");
+                    }
+                }
+            }
+        }
         self.fps_count += 1;
         let el = self.fps_since.elapsed();
         if el >= Duration::from_secs(1) {
@@ -1106,6 +1186,18 @@ impl App {
                 if let Some(g) = &self.game {
                     let k = format!("résolution.{}", g.sys.id);
                     self.settings.set(&k, systems::SCALES[id - ID_SCALE].0.to_string());
+                    self.auto = AutoScale::new();
+                    self.apply_filter();
+                    unsafe { self.build_menu() };
+                }
+            }
+            ID_AUTOSCALE => {
+                if let Some(g) = &self.game {
+                    let k = format!("résolution auto.{}", g.sys.id);
+                    let on = !self.autoscale_pref();
+                    self.settings.set(&k, (on as i32).to_string());
+                    // Résolution choisie remise.
+                    self.auto = AutoScale::new();
                     self.apply_filter();
                     unsafe { self.build_menu() };
                 }
@@ -1224,6 +1316,7 @@ fn main() {
             sound: Vec::with_capacity(8192),
             deadline: Instant::now(),
             fps_count: 0,
+            auto: AutoScale::new(),
             fps_since: Instant::now(),
             fps: 0.0,
             quit: false,
