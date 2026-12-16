@@ -587,11 +587,18 @@ impl Sys {
             let len = if self.smpc.dot352 { 1820 } else { 1708 };
             self.line_start = self.time;
             if y == 0 {
-                self.vblank = false;
                 self.vdp2.flush(&mut self.vdp1);
                 self.vdp1.start_display();
                 self.vdp1_started();
                 self.scu.t0 = 0;
+            }
+            // Le retour vertical finit une ligne avant l'affichage : l'interruption passe avant l'échange des
+            // images du VDP1. Les jeux y lisent la fin du dessin précédent et y demandent l'échange (Radiant
+            // Silvergun : 30 images par seconde au lieu de 60 si l'échange est déjà fait).
+            if y == lines - 1 {
+                self.vblank = false;
+                self.vdp2.flush(&mut self.vdp1);
+                self.vdp2.field = if self.vdp2.interlaced() { self.vdp2.field ^ 1 } else { 0 };
                 self.scu_raise(scu::VBO);
             }
             if y == h {
@@ -619,7 +626,6 @@ impl Sys {
         self.cpus[1].onchip.vint = false;
         self.cpus[1].recalc();
         self.vdp2.flush(&mut self.vdp1);
-        self.vdp2.field = if self.vdp2.interlaced() { self.vdp2.field ^ 1 } else { 0 };
         self.frames += 1;
     }
 }
