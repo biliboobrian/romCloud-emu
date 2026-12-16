@@ -137,6 +137,18 @@ pub fn scene(r: &mut Rng, v: &mut Vdp1, n: usize, wild: bool, sw: i32, sh: i32) 
             }
             let _ = (w, h);
         }
+        if kind != 1 && r.one_in(4) {
+            // Côtés parcourus un point par rang ou par colonne : trapèze, ou rectangle tourné d'un quart.
+            let (w, h, m, n) = (r.range(0, ext), r.range(0, ext), r.range(-ext, ext), r.range(-ext, ext));
+            let (m, n) = (m.clamp(-h, h), n.clamp(-h, h));
+            p = [(cx, cy), (cx + w, cy), (cx + w + m, cy + h), (cx + n, cy + h)];
+            if r.one_in(2) {
+                p = p.map(|q| (cx + q.1 - cy, cy + q.0 - cx));
+            }
+            if r.one_in(3) {
+                p.reverse();
+            }
+        }
         let c = |x: i32| (x & 0x1FFF) as u16;
         let gt = 0x2000 + (r.below(0x200) as u16) * 8;
         let mut cmd = [ctrl, 0, pmod, color, (src >> 3) as u16, (w8 as u16) << 8 | h as u16, c(p[0].0), c(p[0].1), c(p[1].0), c(p[1].1), c(p[2].0), c(p[2].1), c(p[3].0), c(p[3].1), gt >> 3, 0];
@@ -252,6 +264,50 @@ fn vdp1_wild() {
 fn vdp1_modes() {
     if let Some(bad) = run_vdp1(&Opts::default(), 0x0BAD_CAFE_0001, 40, true, true) {
         assert_eq!(bad, 0);
+    }
+}
+
+/// Banc, à la demande : empreinte de l'image fine et temps de dessin du VDP1 aux échelles 1 à 4, pour
+/// comparer deux versions du programme. `... saturn::gpu::tests::banc -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn banc() {
+    for k in 1..=4u32 {
+        let Some(g) = gpu_with(&Opts::default()) else { return };
+        let mut v = Vdp1::new();
+        v.gpu = Some(g);
+        {
+            let Vdp1 { gpu, fb, .. } = &mut v;
+            gpu.as_mut().unwrap().set_scale(k, fb);
+        }
+        let mut r = Rng(0xBA2C_5EED);
+        fill_vram(&mut r, &mut v);
+        let (mut hash, mut time) = (0xCBF2_9CE4_8422_2325u64, [0.0f64; 2]);
+        for s in 0..80 {
+            let wild = s % 2 == 0;
+            scene(&mut r, &mut v, 60, wild, 352, 240);
+            for pass in 0..4 {
+                v.draw();
+                let i = v.shown ^ 1;
+                let g = v.gpu.as_mut().unwrap();
+                let t = std::time::Instant::now();
+                g.submit();
+                let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                time[wild as usize] += t.elapsed().as_secs_f64();
+                if pass == 0 {
+                    let dst = g.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: g.fb[i].size(), usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+                    let mut enc = g.device.create_command_encoder(&Default::default());
+                    enc.copy_buffer_to_buffer(&g.fb[i], 0, &dst, 0, dst.size());
+                    g.queue.submit([enc.finish()]);
+                    dst.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                    let _ = g.device.poll(wgpu::PollType::wait_indefinitely());
+                    for x in bytemuck::cast_slice::<u8, u32>(&dst.slice(..).get_mapped_range().unwrap()) {
+                        hash = (hash ^ *x as u64).wrapping_mul(0x0100_0000_01B3);
+                    }
+                }
+            }
+        }
+        eprintln!("échelle {k} : empreinte {hash:016X}, {:.3} ms par scène simple, {:.3} par grande scène", time[0] * 1e3 / 160.0, time[1] * 1e3 / 160.0);
     }
 }
 

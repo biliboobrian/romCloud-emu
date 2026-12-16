@@ -154,6 +154,10 @@ fn mixed(@builtin(global_invocation_id) gid: vec3<u32>) {
         fin = fx >= 0 && fx < 512 && fy >= 0 && fy < select(256, 512, byte);
         fxy = select(0u, bitcast<u32>(fy) * k * gw + bitcast<u32>(fx) * k, fin);
     }
+    // Pour un point de la console, le résultat ne dépend que de la valeur lue dans l'image du VDP1 : les
+    // points fins de même valeur que le précédent le reprennent.
+    var pv = 0xFFFFFFFFu;
+    var pc = 0u;
     for (var sy = 0u; sy < k; sy++) {
         for (var sx = 0u; sx < k; sx++) {
             // Point de l'image du VDP1.
@@ -169,6 +173,10 @@ fn mixed(@builtin(global_invocation_id) gid: vec3<u32>) {
                 v = fbr(second_fb, (row * k + sy) * gw + select(xs, xs / 2u, hires));
             }
             v &= select(0xFFFFu, 0xFFu, byte);
+            if v == pv {
+                outb[obase + sy * u.stride + sx] = pc;
+                continue;
+            }
             var s = 0u;
             var ratio = 0u;
             var win = a0.w & 3u;
@@ -297,7 +305,9 @@ fn mixed(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let b = u32(clamp(i32((c >> 16u) & 0xFFu) + o2, 0, 255));
                 c = r | (g << 8u) | (b << 16u);
             }
-            outb[obase + sy * u.stride + sx] = 0xFF000000u | c;
+            pv = v;
+            pc = 0xFF000000u | c;
+            outb[obase + sy * u.stride + sx] = pc;
         }
     }
 }

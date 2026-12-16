@@ -99,6 +99,8 @@ pub const F_ECD: u32 = 0x2_0000;
 pub const F_FLIPX: u32 = 0x4_0000;
 pub const F_FLIPY: u32 = 0x8_0000;
 pub const F_ENDS: u32 = 0x10_0000;
+pub const F_ROWS: u32 = 0x20_0000;
+pub const F_COLS: u32 = 0x40_0000;
 
 enum Job {
     Draw { fb: usize, uoff: u32, nx: u32, ny: u32 },
@@ -637,6 +639,13 @@ impl Gpu {
             endbase = self.words.len() as u32;
             self.words.extend_from_slice(t);
             flags |= F_ENDS;
+        }
+        // Lignes horizontales une par rang (rectangle droit, trapèze), ou verticales une par colonne :
+        // trouvées sans recherche par le programme.
+        if n == 0 || a.1 == b.1 && e.1 == c.1 && n == (e.1 - a.1).abs() {
+            flags |= F_ROWS;
+        } else if a.0 == b.0 && e.0 == c.0 && n == (e.0 - a.0).abs() {
+            flags |= F_COLS;
         }
         let user = [pack((d.user.0, d.user.1)), pack((d.user.2, d.user.3))];
         self.cmds.extend_from_slice(&[flags, d.colr | d.w << 16, d.src | d.h << 20, n as u32, lines, endbase, d.sys.0 as u32 | (d.sys.1 as u32) << 16, user[0], user[1], pack(a), pack(b), pack(c), pack(e), pack((x0, y0)), pack((x1, y1)), 0]);
