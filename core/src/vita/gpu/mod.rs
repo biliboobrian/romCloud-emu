@@ -179,6 +179,7 @@ pub struct Stats {
     pub patches: u64,
     pub copies: u64,
     pub textures: u64,
+    pub groups: u64,
     pub direct: u64,
     pub shows: u64,
     /// Parts du temps des vidages : programmes, préparation, tracés, envoi.
@@ -195,6 +196,8 @@ pub struct DepthSpec {
     pub s: u8,
     pub first: bool,
 }
+
+type BgKey = (wgpu::BindGroupLayout, Vec<(wgpu::TextureView, wgpu::Sampler)>, Option<wgpu::TextureView>);
 
 pub struct Gpu {
     instance: wgpu::Instance,
@@ -217,6 +220,8 @@ pub struct Gpu {
     free_depths: Vec<DTex>,
     scratch: Option<(u32, u32, wgpu::TextureView)>,
     texs: HashMap<usize, GTex>,
+    /// Groupes de liaison des dessins, et image de leur dernier emploi : les mêmes reviennent d'une image à l'autre.
+    bgs: crate::jit::MixMap<BgKey, (wgpu::BindGroup, u64)>,
     samplers: HashMap<u32, wgpu::Sampler>,
     pub pipes: Pipes,
     vbuf: wgpu::Buffer,
@@ -407,6 +412,7 @@ impl Gpu {
             free_depths: Vec::new(),
             scratch: None,
             texs: HashMap::new(),
+            bgs: Default::default(),
             samplers: HashMap::new(),
             pipes,
             vbuf,
@@ -1101,16 +1107,29 @@ impl Gpu {
                                 }
                             }
                             let cv = si.and_then(|i| self.surfs[i].copy.as_ref().map(|c| c.1.clone())).unwrap_or_else(|| self.dummy.clone());
-                            let mut e = Vec::new();
-                            for (j, (v, s)) in ents.iter().enumerate() {
-                                let v = if ids[j].0 == usize::MAX { &cv } else { v };
-                                e.push(wgpu::BindGroupEntry { binding: 2 * j as u32, resource: wgpu::BindingResource::TextureView(v) });
-                                e.push(wgpu::BindGroupEntry { binding: 2 * j as u32 + 1, resource: wgpu::BindingResource::Sampler(s) });
-                            }
-                            if b.native {
-                                e.push(wgpu::BindGroupEntry { binding: 2 * ents.len() as u32, resource: wgpu::BindingResource::TextureView(&cv) });
-                            }
-                            let g = self.device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: bgl, entries: &e });
+                            let views: Vec<_> = ents.iter().enumerate().map(|(j, (v, s))| (if ids[j].0 == usize::MAX { cv.clone() } else { v.clone() }, s.clone())).collect();
+                            let key = (bgl.clone(), views, b.native.then_some(cv));
+                            let (d, now, stats) = (&self.device, self.frame_no, &mut self.stats);
+                            let g = match self.bgs.get_mut(&key) {
+                                Some(g) => {
+                                    g.1 = now;
+                                    g.0.clone()
+                                }
+                                None => {
+                                    stats.groups += 1;
+                                    let mut e = Vec::new();
+                                    for (j, (v, s)) in key.1.iter().enumerate() {
+                                        e.push(wgpu::BindGroupEntry { binding: 2 * j as u32, resource: wgpu::BindingResource::TextureView(v) });
+                                        e.push(wgpu::BindGroupEntry { binding: 2 * j as u32 + 1, resource: wgpu::BindingResource::Sampler(s) });
+                                    }
+                                    if let Some(v) = &key.2 {
+                                        e.push(wgpu::BindGroupEntry { binding: 2 * key.1.len() as u32, resource: wgpu::BindingResource::TextureView(v) });
+                                    }
+                                    let g = d.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: bgl, entries: &e });
+                                    self.bgs.insert(key, (g.clone(), now));
+                                    g
+                                }
+                            };
                             last_bg = Some((ids, g.clone()));
                             Some(g)
                         }
@@ -1249,6 +1268,8 @@ impl Gpu {
             if self.texs.values().map(|t| t.bytes).sum::<u64>() > 256 << 20 {
                 self.texs.retain(|_, t| t.used + 2 >= frame);
             }
+            // Un groupe tient ses textures : il part dès qu'il ne sert plus.
+            self.bgs.retain(|_, g| g.1 + 2 >= frame);
         }
         if self.frame_no % 64 == 0 {
             let frame = self.frame_no;
@@ -1315,8 +1336,8 @@ impl Gpu {
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} ×{} : {} vidages ({} en logiciel), {} tracés ({} triangles), {} relectures ({:.2} s d'attente), {} envois de mémoire, {} fusions, {} retouches, {} copies, {} textures ({} prises d'une image), {} affichages, {:.2} s (programmes {:.2}, préparation {:.2}, tracés {:.2}, envoi {:.2}) ; {}",
-            self.name, self.k, s.flushes, s.soft, s.draws, s.tris, s.downloads, s.t_wait, s.uploads, s.merges, s.patches, s.copies, s.textures, s.direct, s.shows, s.time, s.t_parts[0], s.t_parts[1], s.t_parts[2], s.t_parts[3], self.pipes.stats()
+            "{} ×{} : {} vidages ({} en logiciel), {} tracés ({} triangles), {} relectures ({:.2} s d'attente), {} envois de mémoire, {} fusions, {} retouches, {} copies, {} textures ({} prises d'une image), {} groupes, {} affichages, {:.2} s (programmes {:.2}, préparation {:.2}, tracés {:.2}, envoi {:.2}) ; {}",
+            self.name, self.k, s.flushes, s.soft, s.draws, s.tris, s.downloads, s.t_wait, s.uploads, s.merges, s.patches, s.copies, s.textures, s.direct, s.groups, s.shows, s.time, s.t_parts[0], s.t_parts[1], s.t_parts[2], s.t_parts[3], self.pipes.stats()
         )
     }
 }
