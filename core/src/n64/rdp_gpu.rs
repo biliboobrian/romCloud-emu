@@ -2271,7 +2271,7 @@ mod tests {
                 for s in &mut set[..16] {
                     s.1 = Val::U(rnd() % 32);
                 }
-                for (i, m) in [(18, 8), (19, 8), (20, 4), (21, 64)] {
+                for (i, m) in [(18, 8), (19, 8), (20, 4), (21, 256)] {
                     set[i].1 = Val::U(rnd() % m);
                 }
                 set.push(("HW", Val::B(hw)));
