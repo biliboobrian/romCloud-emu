@@ -42,6 +42,9 @@ pub struct GeCb {
     pub gp: u32,
 }
 
+/// Pixels dessinés par microseconde (durée simulée du GE).
+const PIXELS_PER_US: u64 = 332;
+
 impl Psp {
     /// Avance les listes de la file.
     pub fn ge_advance(&mut self) {
@@ -73,7 +76,9 @@ impl Psp {
                 self.ge.flush();
             }
             self.ge_time += t.elapsed().as_secs_f64();
-            let us = 2 + self.ge.cost / 200 + self.ge.r.take_pixels() / 100;
+            // Pixels : 4 par cycle à 166 MHz au mieux sur la console ; 2 ici, pour les accès à la mémoire (textures,
+            // mélange). À 100 par microseconde, Ridge Racer 2 tombait à 12 images par seconde en course.
+            let us = 2 + self.ge.cost / 200 + self.ge.r.take_pixels() / PIXELS_PER_US;
             match stop {
                 Stop::Stall => {
                     l.state = STALLING;

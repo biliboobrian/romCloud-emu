@@ -194,7 +194,15 @@ impl Raster {
         }
         let n = ((x1.min(16 * 480) - x0.max(0)).max(0) as u64 / 16 + 1) * (b - a + 1) as u64;
         self.pixels += n;
-        self.total += n;
+        // Durée simulée : surface du triangle (son rectangle en compte le double), plus un pixel de bord par ligne.
+        self.total += if let Kind::Tri = p.kind {
+            let [v0, v1, v2] = &p.v;
+            let d = |a: i32, b: i32| a as i64 - b as i64;
+            let cross = d(v1.x, v0.x) * d(v2.y, v0.y) - d(v2.x, v0.x) * d(v1.y, v0.y);
+            n.min(cross.unsigned_abs() / 512 + (b - a + 1) as u64)
+        } else {
+            n
+        };
         if self.virt {
             self.vcount += 1;
             if self.vcount >= 16384 {
