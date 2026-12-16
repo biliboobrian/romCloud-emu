@@ -79,6 +79,7 @@ struct Target {
 
 pub struct Core {
     instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -151,6 +152,7 @@ impl Core {
         let cache_ok = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("ds"), required_limits: limits, required_features: if cache_ok { wgpu::Features::PIPELINE_CACHE } else { wgpu::Features::empty() }, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("ds, processeur graphique : {e}"))));
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "ds");
         let name = format!("{} ({:?})", info.name, info.backend);
         // Programmes compilés gardés sur disque : leur création est longue la première fois.
         let pcache = match (cache_ok, dir, wgpu::util::pipeline_cache_key(&info)) {
@@ -208,6 +210,7 @@ impl Core {
             compose,
             pcache,
             instance,
+            fixed,
             adapter,
             device,
             queue,
@@ -227,7 +230,7 @@ impl Core {
 
     pub fn view(&mut self) -> Arc<GpuView> {
         if self.view.is_none() {
-            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }

@@ -73,6 +73,7 @@ pub struct Gpu {
     thread: Option<std::thread::JoinHandle<()>>,
     view: Arc<Mutex<Option<Arc<GpuView>>>>,
     parts: (wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue),
+    fixed: crate::gpu_cache::Shared,
     pub name: String,
     next: u64,
     pub k: u32,
@@ -152,6 +153,7 @@ impl Gpu {
             (true, Some(d), Some(key)) => Some(d.join(format!("dc_{key}_{:08x}", crate::jit::hash_fast(format!("{}|{}", info.driver, info.driver_info).as_bytes()) as u32))),
             _ => None,
         };
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "dc");
         let view = Arc::new(Mutex::new(None));
         // Peu de commandes en avance : le fil de l'émulation attend si le dessin ne suit pas.
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -164,7 +166,7 @@ impl Gpu {
                 Worker::new(d, q, limits, want, cache_path, v, choices).run(rx)
             })
             .map_err(|e| e.to_string())?;
-        Ok(Gpu { tx: Some(tx), thread: Some(thread), view, parts: (instance, adapter, device, queue), name, next: 1, k: 1, max_dim })
+        Ok(Gpu { tx: Some(tx), thread: Some(thread), view, parts: (instance, adapter, device, queue), fixed, name, next: 1, k: 1, max_dim })
     }
     fn send(&self, c: Cmd) {
         let _ = self.tx.as_ref().unwrap().send(c);
@@ -193,7 +195,7 @@ impl Gpu {
         let mut v = self.view.lock().unwrap();
         v.get_or_insert_with(|| {
             let (i, a, d, q) = self.parts.clone();
-            Arc::new(GpuView::new(i, a, d, q))
+            Arc::new(GpuView::new(i, a, d, q, self.fixed.clone()))
         })
         .clone()
     }

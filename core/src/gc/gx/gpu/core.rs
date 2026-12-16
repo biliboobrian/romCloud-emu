@@ -28,6 +28,8 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
     pub caps: Caps,
     pub cache_ok: bool,
+    /// Programmes fixes (copies, affichage) gardés sur disque.
+    pub fixed: crate::gpu_cache::Shared,
     pub name: String,
 }
 
@@ -224,7 +226,7 @@ fn texture(d: &wgpu::Device, w: u32, h: u32, mips: u32, format: wgpu::TextureFor
 }
 
 impl Gpu {
-    pub fn open(opts: &super::Opts) -> Result<Gpu, String> {
+    pub fn open(opts: &super::Opts, dir: Option<&std::path::Path>) -> Result<Gpu, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = match opts.backend {
             super::Api::Auto => wgpu::Backends::VULKAN | wgpu::Backends::DX12,
@@ -250,6 +252,7 @@ impl Gpu {
         let down = adapter.get_downlevel_capabilities().flags;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("gx"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| super::log(&format!("gx, processeur graphique : {e}"))));
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "gx");
         let caps = Caps {
             dual: features.contains(wgpu::Features::DUAL_SOURCE_BLENDING),
             early: features.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST),
@@ -258,12 +261,12 @@ impl Gpu {
             exact_tex: opts.exact_tex,
             exact_blend: opts.exact_blend,
         };
-        Ok(Gpu { instance, adapter, device, queue, caps, cache_ok: features.contains(wgpu::Features::PIPELINE_CACHE), name: format!("{} ({:?}, {} {})", info.name, info.backend, info.driver, info.driver_info) })
+        Ok(Gpu { instance, adapter, device, queue, caps, fixed, cache_ok: features.contains(wgpu::Features::PIPELINE_CACHE), name: format!("{} ({:?}, {} {})", info.name, info.backend, info.driver, info.driver_info) })
     }
 }
 
 impl Util {
-    fn new(d: &wgpu::Device) -> Util {
+    fn new(d: &wgpu::Device, fixed: &crate::gpu_cache::Shared) -> Util {
         let m = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gx copies"), source: wgpu::ShaderSource::Wgsl(include_str!("util.wgsl").into()) });
         let c = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gx affichage"), source: wgpu::ShaderSource::Wgsl(include_str!("calcul.wgsl").into()) });
         let vis = wgpu::ShaderStages::FRAGMENT;
@@ -297,7 +300,7 @@ impl Util {
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState { module: &m, entry_point: Some(fs), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: COLOR, blend: None, write_mask: mask })] }),
                 multiview_mask: None,
-                cache: None,
+                cache: crate::gpu_cache::of(fixed),
             })
         };
         let quads = (0..8)
@@ -312,7 +315,7 @@ impl Util {
                 pipe("vs_quad", "fs_quad", Some(ds(i & 4 != 0)), mask, true)
             })
             .collect();
-        let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &c, entry_point: Some(e), compilation_options: Default::default(), cache: None });
+        let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &c, entry_point: Some(e), compilation_options: Default::default(), cache: crate::gpu_cache::of(fixed) });
         Util { copy: pipe("vs_full", "fs_copy", None, wgpu::ColorWrites::ALL, false), xfb: pipe("vs_full", "fs_xfb", None, wgpu::ColorWrites::ALL, false), blit: pipe("vs_full", "fs_blit", Some(ds(true)), wgpu::ColorWrites::ALL, false), quads, zdummy: texture(d, 1, 1, 1, DEPTH, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()), present: comp("present"), read: comp("read"), bgl, cbgl }
     }
 }
@@ -366,7 +369,8 @@ impl Core {
         let readback = (d.create_buffer(&wgpu::BufferDescriptor { label: Some("lecture"), size: 4 << 20, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), 4 << 20);
         let zero = Scr { x: 0.0, y: 0.0, z: 0.0, iw: 1.0, p: [0; 2] };
         let efb = make_efb(d, 16, 16, k);
-        let util = Util::new(d);
+        let util = Util::new(d, &g.fixed);
+        crate::gpu_cache::save(&g.fixed);
         let quad_bg = d.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &util.bgl,

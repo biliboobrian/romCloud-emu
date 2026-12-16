@@ -129,7 +129,7 @@ impl Sys {
         }
         // Dessin : processeur graphique s'il y en a un (SATURN_GPU=0 : logiciel) ; les essais restent en logiciel.
         if !cfg!(test) && std::env::var("SATURN_GPU").as_deref() != Ok("0") {
-            match gpu::Gpu::new(&gpu::Opts::from_env()) {
+            match gpu::Gpu::new(dir, &gpu::Opts::from_env()) {
                 Ok(g) => {
                     gpu::log(&format!("[saturn] dessin sur le processeur graphique : {}", g.name));
                     s.vdp1.gpu = Some(g);

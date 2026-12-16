@@ -48,6 +48,7 @@ impl Gx2 {
         self.gpu.shaders.lock().unwrap().save();
         if let Some(h) = &self.gpu.hw {
             h.pipes.save();
+            crate::gpu_cache::save(&h.fixed);
         }
     }
     pub fn describe(&self) -> String {

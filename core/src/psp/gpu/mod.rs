@@ -222,6 +222,7 @@ pub struct Stats {
 
 pub struct Gpu {
     pub(crate) instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     pub(crate) adapter: wgpu::Adapter,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
@@ -286,6 +287,7 @@ pub struct Gpu {
 pub(crate) struct Util {
     module: wgpu::ShaderModule,
     layout: wgpu::PipelineLayout,
+    fixed: crate::gpu_cache::Shared,
     pub up_color: wgpu::RenderPipeline,
     pub up_depth: wgpu::RenderPipeline,
     pub a2s: Vec<wgpu::RenderPipeline>,
@@ -306,7 +308,7 @@ unsafe fn hook(data: *mut u8, off: u32, n: u32, kind: u8) {
     g.need(VRAM_BASE + off, n, kind);
 }
 
-fn util_pipe(d: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, fs: &str, color: Option<(wgpu::ColorWrites, Option<wgpu::BlendState>)>, depth: wgpu::DepthStencilState) -> wgpu::RenderPipeline {
+fn util_pipe(d: &wgpu::Device, fixed: &crate::gpu_cache::Shared, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, fs: &str, color: Option<(wgpu::ColorWrites, Option<wgpu::BlendState>)>, depth: wgpu::DepthStencilState) -> wgpu::RenderPipeline {
     let targets = color.map(|(write_mask, blend)| [Some(wgpu::ColorTargetState { format: COLOR, blend, write_mask })]);
     d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(fs),
@@ -325,13 +327,13 @@ fn util_pipe(d: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::Pipel
             },
         }),
         multiview_mask: None,
-        cache: None,
+        cache: crate::gpu_cache::of(fixed),
     })
 }
 
 impl Util {
     fn pipe(&self, d: &wgpu::Device, fs: &str, color: Option<(wgpu::ColorWrites, Option<wgpu::BlendState>)>, depth: wgpu::DepthStencilState) -> wgpu::RenderPipeline {
-        util_pipe(d, &self.module, &self.layout, fs, color, depth)
+        util_pipe(d, &self.fixed, &self.module, &self.layout, fs, color, depth)
     }
     /// Programmes des synchronisations, faits à la première demande.
     pub fn sync_pipes(&mut self, d: &wgpu::Device) {
@@ -393,6 +395,7 @@ impl Gpu {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("ge"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("ge, processeur graphique : {e}"))));
         let dual = features.contains(wgpu::Features::DUAL_SOURCE_BLENDING);
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "ge");
         let d = &device;
         let uni = |visibility, size: u64| wgpu::BindGroupLayoutEntry { binding: 0, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(size) }, count: None };
         let tex = |binding, visibility, sample_type| wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
@@ -420,12 +423,12 @@ impl Gpu {
         let cpl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&cbgl)], ..Default::default() });
         let um = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ge copies"), source: wgpu::ShaderSource::Wgsl(shader::UTIL.into()) });
         let cm = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ge calcul"), source: wgpu::ShaderSource::Wgsl(shader::CALC.into()) });
-        let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &cm, entry_point: Some(e), compilation_options: Default::default(), cache: None });
+        let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &cm, entry_point: Some(e), compilation_options: Default::default(), cache: crate::gpu_cache::of(&fixed) });
         let (read_pipe, show_pipe) = (comp("read"), comp("show"));
         let plain = |write: bool| wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(write), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() };
-        let up_color = util_pipe(d, &um, &upl, "up_color", Some((wgpu::ColorWrites::ALL, None)), plain(false));
-        let up_depth = util_pipe(d, &um, &upl, "up_depth", Some((wgpu::ColorWrites::empty(), None)), plain(true));
-        let util = Util { module: um, layout: upl, up_color, up_depth, a2s: Vec::new(), s2a: Vec::new() };
+        let up_color = util_pipe(d, &fixed, &um, &upl, "up_color", Some((wgpu::ColorWrites::ALL, None)), plain(false));
+        let up_depth = util_pipe(d, &fixed, &um, &upl, "up_depth", Some((wgpu::ColorWrites::empty(), None)), plain(true));
+        let util = Util { module: um, layout: upl, fixed: fixed.clone(), up_color, up_depth, a2s: Vec::new(), s2a: Vec::new() };
         let am = |c: bool| if c { wgpu::AddressMode::ClampToEdge } else { wgpu::AddressMode::Repeat };
         let samplers: Vec<wgpu::Sampler> = (0..8u32)
             .map(|i| {
@@ -448,6 +451,7 @@ impl Gpu {
         soft.virt = false;
         let mut g = Box::new(Gpu {
             instance,
+            fixed,
             adapter,
             device,
             queue,
@@ -1289,7 +1293,7 @@ impl Gpu {
     /// Vue pour montrer les images sans les relire (créée à la première demande).
     pub fn view(&mut self) -> Arc<GpuView> {
         if self.view.is_none() {
-            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }
@@ -1391,6 +1395,7 @@ impl Gpu {
     /// Réglages et code compilé gardés pour la prochaine fois.
     pub fn save(&mut self) {
         self.pipes.save(false);
+        crate::gpu_cache::save(&self.fixed);
     }
 
     pub fn soft_flush(&mut self) {

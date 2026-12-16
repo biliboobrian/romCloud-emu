@@ -103,6 +103,7 @@ pub struct GpuView {
     module: wgpu::ShaderModule,
     bgl: wgpu::BindGroupLayout,
     layout: wgpu::PipelineLayout,
+    fixed: crate::gpu_cache::Shared,
     inner: Mutex<Inner>,
     /// RCE_GPU_COPY=1 : images rangées par copie (comparaison).
     copy: bool,
@@ -115,7 +116,7 @@ unsafe impl Send for GpuView {}
 unsafe impl Sync for GpuView {}
 
 impl GpuView {
-    pub fn new(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue) -> GpuView {
+    pub fn new(instance: wgpu::Instance, adapter: wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, fixed: crate::gpu_cache::Shared) -> GpuView {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("affichage"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("affichage"),
@@ -143,6 +144,7 @@ impl GpuView {
             module,
             bgl,
             layout,
+            fixed,
             inner: Mutex::new(Inner { cur: None, cur_wh: (0, 0), fresh: false, last: None, idx: None, slots: (0..SLOTS).map(|_| (None, 0, 0)).collect(), flight: Default::default(), seq_req: 0, seq_done: 0, deferred: Vec::new() }),
             copy: std::env::var("RCE_GPU_COPY").as_deref() == Ok("1"),
             surf: Mutex::new(None),
@@ -338,8 +340,9 @@ impl GpuView {
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::gpu_cache::of(&self.fixed),
         });
+        crate::gpu_cache::save(&self.fixed);
         let uni = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("affichage"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         // SAFETY : la surface ne vit pas plus longtemps que la fenêtre (voir plus haut).
         let surface: wgpu::Surface<'static> = std::mem::transmute(surface);

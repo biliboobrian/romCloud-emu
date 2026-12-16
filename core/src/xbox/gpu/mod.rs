@@ -167,6 +167,7 @@ pub struct Stats {
 pub struct Gpu {
     pub name: String,
     instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -291,6 +292,7 @@ impl Gpu {
         let max_dim = limits.max_texture_dimension_2d;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("nv2a"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("nv2a, processeur graphique : {e}"))));
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "nv2a");
         let d = &device;
         let uni = |visibility, size: u64| wgpu::BindGroupLayoutEntry { binding: 0, visibility, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(size) }, count: None };
         let tex = |binding, sample_type, view_dimension| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Texture { sample_type, view_dimension, multisampled: false }, count: None };
@@ -319,7 +321,7 @@ impl Gpu {
             ],
         });
         let show_layout = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("nv2a affichage"), bind_group_layouts: &[Some(&show_bgl)], ..Default::default() });
-        let show_pipe = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("nv2a affichage"), layout: Some(&show_layout), module: &show_mod, entry_point: Some("show"), compilation_options: Default::default(), cache: None });
+        let show_pipe = d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("nv2a affichage"), layout: Some(&show_layout), module: &show_mod, entry_point: Some("show"), compilation_options: Default::default(), cache: crate::gpu_cache::of(&fixed) });
         let show_uni = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a affichage"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let lut_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a table"), size: 1024, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let vbuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a sommets"), size: 4 << 20, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -336,6 +338,7 @@ impl Gpu {
         Ok(Box::new(Gpu {
             name: format!("{} ({:?})", info.name, info.backend),
             instance,
+            fixed,
             adapter,
             ram,
             ram_len,
@@ -637,7 +640,7 @@ impl Gpu {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState { module, entry_point: Some(fs), compilation_options: Default::default(), targets: if color.is_some() { &targets } else { &[] } }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::gpu_cache::of(&self.fixed),
         });
         self.util_pipes.insert(id, p.clone());
         p
@@ -1240,7 +1243,7 @@ impl Gpu {
 
     pub fn view(&mut self) -> Arc<GpuView> {
         if self.view.is_none() {
-            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }
@@ -1331,6 +1334,7 @@ impl Gpu {
     /// Réglages et code compilé gardés pour la prochaine fois.
     pub fn save(&mut self) {
         self.pipes.save(false);
+        crate::gpu_cache::save(&self.fixed);
     }
 
     pub fn stats_line(&self) -> String {

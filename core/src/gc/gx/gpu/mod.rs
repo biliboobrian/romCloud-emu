@@ -235,7 +235,7 @@ const TILE: u32 = 32;
 
 impl Front {
     pub fn new(opts: &Opts, dir: Option<&std::path::Path>) -> Result<Front, String> {
-        let gpu = Arc::new(Gpu::open(opts)?);
+        let gpu = Arc::new(Gpu::open(opts, dir)?);
         let (tx, rx) = channel::<Box<Packet>>();
         let (ptx, back) = channel::<Box<Packet>>();
         let done = Arc::new((Mutex::new(0u64), Condvar::new()));
@@ -563,7 +563,7 @@ impl Front {
 
     pub fn view(&mut self) -> Arc<GpuView> {
         let g = &self.gpu;
-        self.view.get_or_insert_with(|| Arc::new(GpuView::new(g.instance.clone(), g.adapter.clone(), g.device.clone(), g.queue.clone()))).clone()
+        self.view.get_or_insert_with(|| Arc::new(GpuView::new(g.instance.clone(), g.adapter.clone(), g.device.clone(), g.queue.clone(), g.fixed.clone()))).clone()
     }
     /// Affichage donné à l'application, s'il y en a un ; ses images en attente sont réputées faites.
     pub fn taken_view(&mut self) -> Option<Arc<GpuView>> {

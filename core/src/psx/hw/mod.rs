@@ -34,6 +34,7 @@ pub struct Stats {
 
 pub struct GpuRaster {
     instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -125,6 +126,7 @@ impl GpuRaster {
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("psx"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.set_device_lost_callback(|r, m| log(&format!("[psx] processeur graphique perdu ({r:?} : {m})")));
         let info = adapter.get_info();
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "psx");
         let name = format!("{} ({:?})", info.name, info.backend);
         let cache = match (features.contains(wgpu::Features::PIPELINE_CACHE), dir, wgpu::util::pipeline_cache_key(&info)) {
             (true, Some(d), Some(key)) => {
@@ -163,6 +165,7 @@ impl GpuRaster {
         let vram = Self::vram_buffer(&device, 1);
         Ok(Box::new(GpuRaster {
             instance,
+            fixed,
             adapter,
             name,
             k: 1,
@@ -197,7 +200,7 @@ impl GpuRaster {
 
     /// Affichage sur le processeur graphique (même appareil : l'image n'est pas relue).
     pub fn view(&mut self) -> Arc<GpuView> {
-        self.view.get_or_insert_with(|| Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone()))).clone()
+        self.view.get_or_insert_with(|| Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone()))).clone()
     }
 
     /// Programmes compilés gardés dans le dossier du jeu.

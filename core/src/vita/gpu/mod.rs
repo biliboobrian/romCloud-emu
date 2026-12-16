@@ -213,6 +213,7 @@ pub struct DepthSpec {
 
 pub struct Gpu {
     instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -249,6 +250,11 @@ pub struct Gpu {
     storage: Option<(wgpu::Buffer, u64)>,
     readback: Option<(wgpu::Buffer, u64)>,
     view: Option<Arc<GpuView>>,
+    /// Dessins enregistrés pas encore envoyés : partent avec l'image montrée (un envoi au lieu de deux), ou
+    /// avant toute autre écriture dans les tampons et les textures (`send`).
+    held: Option<wgpu::CommandEncoder>,
+    /// Sommets et réglages d'un vidage : place reprise d'un vidage à l'autre.
+    room: (Vec<f32>, Vec<u8>),
     shown: Option<(u32, u64)>,
     frame_no: u64,
     /// Numéro du vidage (ou de l'affichage) en cours : la mémoire ne change pas pendant ce temps.
@@ -355,6 +361,7 @@ impl Gpu {
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("gxm, processeur graphique : {e}"))));
         let depth_fmt = if features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8) { wgpu::TextureFormat::Depth32FloatStencil8 } else { wgpu::TextureFormat::Depth24PlusStencil8 };
         let clamp = features.contains(wgpu::Features::DEPTH_CLIP_CONTROL);
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "gxm");
         let d = &device;
         let tex = |binding, visibility| wgpu::BindGroupLayoutEntry { binding, visibility, ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }, count: None };
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
@@ -380,12 +387,13 @@ impl Gpu {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState { module: &um, entry_point: Some("fs"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: COLOR, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             multiview_mask: None,
-            cache: None,
+            cache: crate::gpu_cache::of(&fixed),
         });
         let cm = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gxm calcul"), source: wgpu::ShaderSource::Wgsl(CALC.into()) });
         let cpl = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&cbgl)], ..Default::default() });
-        let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &cm, entry_point: Some(e), compilation_options: Default::default(), cache: None });
+        let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &cm, entry_point: Some(e), compilation_options: Default::default(), cache: crate::gpu_cache::of(&fixed) });
         let (read_pipe, show_pipe) = (comp("read"), comp("show"));
+        crate::gpu_cache::save(&fixed);
         let cbuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("gxm calcul"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let nearest = d.create_sampler(&wgpu::SamplerDescriptor::default());
         let dt = texture(d, 1, 1, 1, COLOR, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[]);
@@ -396,6 +404,7 @@ impl Gpu {
         let name = format!("{} ({:?}{}{})", info.name, info.backend, if clamp { "" } else { ", sans profondeur bornée" }, if depth_fmt == wgpu::TextureFormat::Depth32FloatStencil8 { "" } else { ", profondeur de 24 bits" });
         Ok(Box::new(Gpu {
             instance,
+            fixed,
             adapter,
             device,
             queue,
@@ -431,6 +440,8 @@ impl Gpu {
             storage: None,
             readback: None,
             view: None,
+            held: None,
+            room: Default::default(),
             shown: None,
             frame_no: 0,
             tick: 0,
@@ -550,8 +561,16 @@ impl Gpu {
         out
     }
 
+    /// Dessins gardés envoyés.
+    fn send(&mut self) {
+        if let Some(enc) = self.held.take() {
+            self.queue.submit([enc.finish()]);
+        }
+    }
+
     /// Mémoire envoyée à la texture de la surface.
     fn upload(&mut self, i: usize, rects: Option<&[[u32; 4]]>) {
+        self.send();
         self.stats.uploads += 1;
         let px = self.pixels_of(i);
         let s = &self.surfs[i];
@@ -604,14 +623,14 @@ impl Gpu {
         s.version += 1;
     }
 
-    fn calc(&mut self, pipe: wgpu::ComputePipeline, p: [u32; 8], a: &wgpu::TextureView, out: &wgpu::Buffer, w: u32, h: u32, copy: Option<(&wgpu::Buffer, u64)>) {
+    fn calc(&mut self, pipe: wgpu::ComputePipeline, p: [u32; 8], a: &wgpu::TextureView, out: &wgpu::Buffer, w: u32, h: u32, copy: Option<(&wgpu::Buffer, u64)>) -> Option<wgpu::SubmissionIndex> {
         self.queue.write_buffer(&self.cbuf, 0, bytemuck::cast_slice(&p));
         let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.cbgl,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.cbuf.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(a) }, wgpu::BindGroupEntry { binding: 2, resource: out.as_entire_binding() }],
         });
-        let mut enc = self.device.create_command_encoder(&Default::default());
+        let mut enc = self.held.take().unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
         {
             let mut q = enc.begin_compute_pass(&Default::default());
             q.set_pipeline(&pipe);
@@ -621,7 +640,7 @@ impl Gpu {
         if let Some((dst, bytes)) = copy {
             enc.copy_buffer_to_buffer(out, 0, dst, 0, bytes);
         }
-        self.queue.submit([enc.finish()]);
+        self.queue.submit([enc.finish()])
     }
 
     /// Pixels (de la console) d'une surface, relus : couleurs, octet faible rouge.
@@ -964,6 +983,8 @@ impl Gpu {
                 self.scratch.as_ref().unwrap().2.clone()
             }
         };
+        // Tampons et textures bientôt réécrits : les dessins d'avant partent.
+        self.send();
         // Données : sommets, réglages, liaisons.
         struct Item {
             pipe: wgpu::RenderPipeline,
@@ -975,8 +996,10 @@ impl Gpu {
             sref: u32,
             native: bool,
         }
-        let mut verts: Vec<f32> = Vec::new();
-        let mut unis: Vec<u8> = Vec::new();
+        let (mut verts, mut unis) = std::mem::take(&mut self.room);
+        verts.clear();
+        unis.clear();
+        let mut ents: Vec<(wgpu::TextureView, wgpu::Sampler)> = Vec::new();
         let mut list: Vec<Item> = Vec::with_capacity(items.len());
         let mut need_copy = false;
         let mut last_bg: Option<(Vec<(usize, u32, u64)>, wgpu::BindGroup)> = None;
@@ -1012,7 +1035,7 @@ impl Gpu {
             // Réglages : taille, textures, registres secondaires.
             let uoff = unis.len();
             unis.extend_from_slice(bytemuck::cast_slice(&[2.0 / t.w as f32, 2.0 / t.h as f32, k as f32, 0.0]));
-            let mut ents: Vec<(wgpu::TextureView, wgpu::Sampler)> = Vec::new();
+            ents.clear();
             let mut ids: Vec<(usize, u32, u64)> = Vec::new();
             for j in 0..b.units.len().max(1) {
                 let s = b.units.get(j).and_then(|&u| d.samplers.get(u as usize)).and_then(|s| s.as_ref());
@@ -1137,6 +1160,7 @@ impl Gpu {
             self.queue.write_buffer(&self.vbuf, 0, bytemuck::cast_slice(&verts));
             self.queue.write_buffer(&self.ubuf, 0, &unis);
         }
+        self.room = (verts, unis);
         let t2 = std::time::Instant::now();
         self.stats.t_parts[1] += (t2 - t1).as_secs_f64();
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -1187,7 +1211,7 @@ impl Gpu {
             first = false;
         }
         let t3 = std::time::Instant::now();
-        self.queue.submit([enc.finish()]);
+        self.held = Some(enc);
         self.stats.t_parts[3] += t3.elapsed().as_secs_f64();
         self.stats.t_parts[2] += (t3 - t2).as_secs_f64();
         if let Some(i) = si {
@@ -1205,7 +1229,7 @@ impl Gpu {
     /// Vue pour montrer les images sans les relire (créée à la première demande).
     pub fn view(&mut self) -> Arc<GpuView> {
         if self.view.is_none() {
-            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }
@@ -1260,7 +1284,8 @@ impl Gpu {
             let out = v.target(ow, oh);
             let (cv, sw) = (s.view.clone(), s.fmt >> 20 & 3);
             self.shown = Some((s.id, s.version));
-            self.calc(self.show_pipe.clone(), [ow, oh, sw, 0, 0, 0, 0, 0], &cv, &out, ow, oh, None);
+            let idx = self.calc(self.show_pipe.clone(), [ow, oh, sw, 0, 0, 0, 0, 0], &cv, &out, ow, oh, None);
+            v.submitted(idx);
             self.stats.shows += 1;
         }
         self.stats.time += t0.elapsed().as_secs_f64();

@@ -24,7 +24,7 @@ impl Rng {
 }
 
 pub fn gpu_with(o: &Opts) -> Option<Box<Gpu>> {
-    match Gpu::new(o) {
+    match Gpu::new(None, o) {
         Ok(g) => Some(g),
         Err(e) => {
             eprintln!("essai passé, pas de processeur graphique : {e}");

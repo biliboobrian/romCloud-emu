@@ -100,7 +100,13 @@ struct Hw {
     /// Pixels changés par le processeur reportés dans les textures de couleur et de profondeur.
     upload_c: wgpu::RenderPipeline,
     upload_z: wgpu::RenderPipeline,
-    variants: HashMap<([u32; 22], bool), wgpu::RenderPipeline>,
+    /// Programmes par réglages (23e mot : avec profondeur) ; ceux des parties précédentes sont créés d'avance au
+    /// premier emploi d'une échelle qui s'en sert.
+    variants: HashMap<[u32; 23], wgpu::RenderPipeline>,
+    prebuilt: std::sync::Arc<std::sync::Mutex<HashMap<[u32; 23], wgpu::RenderPipeline>>>,
+    keys_path: Option<std::path::PathBuf>,
+    known: Vec<[u32; 23]>,
+    asked: bool,
     /// Textures de chaque image (par adresse) : elles font foi tant qu'elles ont des zones pas repliées.
     imgs: HashMap<u32, HwImg>,
     /// Textures d'une case (groupe du repli quand une des deux manque).
@@ -136,6 +142,7 @@ pub struct GpuRdp {
     hw: Option<Hw>,
     tq: Option<Tq>,
     instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     adapter: wgpu::Adapter,
     /// Affichage sur le processeur graphique (créé à la demande de l'application) : l'image affichée
     /// n'est plus relue.
@@ -152,6 +159,8 @@ pub struct GpuRdp {
     prebuilt: std::sync::Arc<std::sync::Mutex<HashMap<[u32; 22], wgpu::ComputePipeline>>>,
     keys_path: Option<std::path::PathBuf>,
     keys_new: bool,
+    /// Réglages lus de la liste (certains peut-être pas encore créés).
+    known: Vec<[u32; 22]>,
     resolve: wgpu::ComputePipeline,
     upload: wgpu::ComputePipeline,
     present: wgpu::ComputePipeline,
@@ -204,6 +213,9 @@ pub struct GpuRdp {
     /// 2 s après le dernier ou 10 s après le premier (un arrêt brutal de l'application, sans pause, le
     /// perdait).
     new_at: Option<(std::time::Instant, std::time::Instant)>,
+    /// Dernier segment gardé pour partir avec l'image affichée (un envoi au lieu de deux) ; vrai : il attend.
+    hold: bool,
+    waiting: std::cell::Cell<bool>,
     readback: std::cell::RefCell<(wgpu::Buffer, u64)>,
     pending: std::collections::VecDeque<Pending>,
     /// Compteur des écritures possibles en RDRAM (instructions du processeur + écritures du runtime et
@@ -310,6 +322,7 @@ impl GpuRdp {
             // vide si elles ne conviennent pas.
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("rdp"), data: data.as_deref(), fallback: true }) }
         });
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "rdp");
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("rdp"),
             source: wgpu::ShaderSource::Wgsl(include_str!("rdp_gpu.wgsl").into()),
@@ -335,26 +348,19 @@ impl GpuRdp {
                 module: &module,
                 entry_point: Some(name),
                 compilation_options: Default::default(),
-                cache: None,
+                cache: crate::gpu_cache::of(&fixed),
             })
         };
         let (resolve, upload, present) = (pipe("resolve"), pipe("upload"), pipe("present"));
-        let hw = if hw_ok { Some(Hw::new(&device, &layout)) } else { None };
+        let hw = if hw_ok { Some(Hw::new(&device, &layout, &fixed, dir)) } else { None };
+        crate::gpu_cache::save(&fixed);
         // Programmes employés aux parties précédentes : créés d'avance (fil à part, pendant le démarrage du jeu).
         let keys_path = dir.map(|d| d.join("programmes-rdp.bin"));
         let prebuilt = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
-        if let Some(bytes) = keys_path.as_ref().and_then(|p| std::fs::read(p).ok()) {
-            let keys: Vec<[u32; 22]> = bytes
-                .chunks_exact(88)
-                .map(|c| std::array::from_fn(|i| u32::from_le_bytes([c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]])))
-                .collect();
-            let (dev, m, l, c, out) = (device.clone(), module.clone(), pl.clone(), pcache.clone(), prebuilt.clone());
-            let _ = std::thread::Builder::new().name("programmes rdp".into()).spawn(move || {
-                for k in keys {
-                    let p = make_variant(&dev, &l, &m, c.as_ref(), &k);
-                    out.lock().unwrap().insert(k, p);
-                }
-            });
+        let known: Vec<[u32; 22]> = read_keys(keys_path.as_deref());
+        {
+            let (dev, m, l, c) = (device.clone(), module.clone(), pl.clone(), pcache.clone());
+            prebuild(known.clone(), prebuilt.clone(), move |k| make_variant(&dev, &l, &m, c.as_ref(), k));
         }
         // Arène des images : autant que le processeur graphique le permet (256 Mo au plus).
         let max = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size).min(256 << 20);
@@ -409,6 +415,7 @@ impl GpuRdp {
             hw,
             tq,
             instance,
+            fixed,
             adapter,
             view: None,
             device,
@@ -420,6 +427,7 @@ impl GpuRdp {
             prebuilt,
             keys_path,
             keys_new: false,
+            known,
             resolve,
             upload,
             present,
@@ -459,6 +467,8 @@ impl GpuRdp {
             cache_path,
             cache_new: false,
             new_at: None,
+            hold: false,
+            waiting: Default::default(),
             readback: std::cell::RefCell::new((readback, 8 << 20)),
             pending: std::collections::VecDeque::new(),
             epoch: 0,
@@ -488,16 +498,28 @@ impl GpuRdp {
         }
     }
 
+    /// Listes des réglages (dessin par calcul, dessin matériel) : ceux de cette partie et des précédentes.
+    fn key_files(&self) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut v = Vec::new();
+        if let Some(p) = &self.keys_path {
+            v.push((p.clone(), key_bytes(self.variants.keys().chain(&self.known))));
+        }
+        if let Some((h, p)) = self.hw.as_ref().and_then(|h| Some((h, h.keys_path.as_ref()?))) {
+            let mut keys: Vec<[u32; 23]> = h.variants.keys().copied().collect();
+            keys.extend(&h.known);
+            if !keys.is_empty() {
+                v.push((p.clone(), key_bytes(keys.iter())));
+            }
+        }
+        v
+    }
+
     /// Programmes compilés nouveaux écrits dans le dossier du jeu.
     pub fn save_cache(&mut self) {
         self.log_stats();
         if self.keys_new {
-            if let Some(p) = &self.keys_path {
-                // Liste complète : programmes de cette partie et ceux créés d'avance pas encore employés.
-                let mut keys: Vec<[u32; 22]> = self.variants.keys().copied().collect();
-                keys.extend(self.prebuilt.lock().unwrap().keys().copied());
-                let bytes: Vec<u8> = keys.iter().flat_map(|k| k.iter().flat_map(|v| v.to_le_bytes())).collect();
-                let _ = std::fs::write(p, bytes);
+            for (p, d) in self.key_files() {
+                let _ = std::fs::write(p, d);
             }
             self.keys_new = false;
         }
@@ -516,11 +538,7 @@ impl GpuRdp {
     fn save_cache_background(&mut self) {
         let mut files: Vec<(std::path::PathBuf, Vec<u8>)> = Vec::new();
         if self.keys_new {
-            if let Some(p) = &self.keys_path {
-                let mut keys: Vec<[u32; 22]> = self.variants.keys().copied().collect();
-                keys.extend(self.prebuilt.lock().unwrap().keys().copied());
-                files.push((p.clone(), keys.iter().flat_map(|k| k.iter().flat_map(|v| v.to_le_bytes())).collect()));
-            }
+            files.extend(self.key_files());
             self.keys_new = false;
         }
         if self.cache_new {
@@ -551,6 +569,11 @@ impl GpuRdp {
             self.images.clear();
             if let Some(h) = self.hw.as_mut() {
                 h.imgs.clear();
+                // Dessin matériel bientôt employé : programmes des parties précédentes créés d'avance.
+                if self.k >= HW_MIN_K && !std::mem::replace(&mut h.asked, true) {
+                    let (dev, m, l, c) = (self.device.clone(), h.module.clone(), h.rpl.clone(), self.pcache.clone());
+                    prebuild(h.known.clone(), h.prebuilt.clone(), move |k| make_hw(&dev, &m, &l, c.as_ref(), k));
+                }
             }
             self.next_off = 0;
         }
@@ -639,29 +662,29 @@ impl GpuRdp {
             grown = true;
         }
         if !data.is_empty() {
+            // Le segment gardé lit l'ancien contenu.
+            self.kick();
             self.queue.write_buffer(&self.pool[i].as_ref().unwrap().0, 0, bytemuck::cast_slice(data));
         }
         grown
     }
 
-    /// Programme de dessin pour ces réglages (créé d'avance, ou à la première fois).
-    fn variant(&mut self, key: &[u32; 22]) -> wgpu::ComputePipeline {
-        if let Some(p) = self.variants.get(key) {
-            return p.clone();
+    /// Programmes de dessin pour ces réglages : créés d'avance, ou maintenant (tous à la fois, par plusieurs
+    /// fils : une scène nouvelle en demande des dizaines).
+    fn variants_of(&mut self, keys: &[[u32; 22]]) -> Vec<wgpu::ComputePipeline> {
+        let (d, l, m, c) = (&self.device, &self.pipeline_layout, &self.module, self.pcache.as_ref());
+        if gather(&mut self.variants, &self.prebuilt, keys, &|k| make_variant(d, l, m, c, k)) {
+            self.new_programs();
         }
-        let ready = self.prebuilt.lock().unwrap().remove(key);
-        let p = match ready {
-            Some(p) => p,
-            None => {
-                self.cache_new = true;
-                let now = std::time::Instant::now();
-                self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
-                self.keys_new = true;
-                make_variant(&self.device, &self.pipeline_layout, &self.module, self.pcache.as_ref(), key)
-            }
-        };
-        self.variants.insert(*key, p.clone());
-        p
+        keys.iter().map(|k| self.variants[k].clone()).collect()
+    }
+
+    /// Programmes nouveaux : leur liste et le cache sont à écrire.
+    fn new_programs(&mut self) {
+        self.cache_new = true;
+        self.keys_new = true;
+        let now = std::time::Instant::now();
+        self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
     }
 
     fn params(&self, v: [u32; 16]) -> wgpu::Buffer {
@@ -824,9 +847,21 @@ impl GpuRdp {
 
     /// Envoi de `cb`, précédé du travail gardé.
     fn submit(&self, cb: wgpu::CommandBuffer) -> Option<wgpu::SubmissionIndex> {
+        if self.hold {
+            self.held.borrow_mut().push(cb);
+            self.waiting.set(true);
+            return None;
+        }
+        self.waiting.set(false);
         let mut v = std::mem::take(&mut *self.held.borrow_mut());
         v.push(cb);
         self.queue.submit(v)
+    }
+    /// Segment gardé envoyé, s'il y en a un.
+    fn kick(&self) {
+        if self.waiting.replace(false) {
+            self.queue.submit(std::mem::take(&mut *self.held.borrow_mut()));
+        }
     }
 
     /// Début d'une primitive sur l'image `color` (adresse, largeur, octets) et la profondeur `z` ; le
@@ -1063,7 +1098,8 @@ impl GpuRdp {
         self.st_runs += dispatch.len() as u64;
         if !dispatch.is_empty() {
             let tc = std::time::Instant::now();
-            let pipes: Vec<wgpu::ComputePipeline> = dispatch.iter().map(|d| self.variant(&d.2)).collect();
+            let keys: Vec<[u32; 22]> = dispatch.iter().map(|d| d.2).collect();
+            let pipes = self.variants_of(&keys);
             self.t_compile += tc.elapsed();
             // Tampons gardés d'un envoi à l'autre (agrandis au besoin) : en créer à chaque envoi coûtait
             // cher sur le téléphone.
@@ -1266,7 +1302,6 @@ impl GpuRdp {
         if let Some(za) = za.filter(|_| has_z) {
             self.hw_img(za, true);
         }
-        let device = self.device.clone();
         let mut v = [0u32; 64];
         v[..16].copy_from_slice(&[coff, iw, (bpp == 4) as u32, zoff, k, width, ROWS, iw, ih, 0, 0, iw, 0, ih, 0, 0]);
         let prims = std::mem::take(&mut self.prims);
@@ -1285,14 +1320,14 @@ impl GpuRdp {
             self.hw_bind_groups();
         }
         let tc = std::time::Instant::now();
-        let pcache = self.pcache.clone();
-        let before = self.hw.as_ref().unwrap().variants.len();
-        let pipes: Vec<wgpu::RenderPipeline> = runs.iter().map(|r| self.hw.as_mut().unwrap().variant(&device, pcache.as_ref(), &r.2, has_z)).collect();
-        if self.hw.as_ref().unwrap().variants.len() != before {
-            // Programmes nouveaux : cache des programmes à écrire (sinon recompilés à chaque partie).
-            self.cache_new = true;
-            let now = std::time::Instant::now();
-            self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
+        let keys: Vec<[u32; 23]> = runs.iter().map(|r| std::array::from_fn(|i| if i < 22 { r.2[i] } else { has_z as u32 })).collect();
+        let (d, c) = (&self.device, self.pcache.as_ref());
+        let hw = self.hw.as_mut().unwrap();
+        let (m, l) = (&hw.module, &hw.rpl);
+        let new = gather(&mut hw.variants, &hw.prebuilt, &keys, &|k| make_hw(d, m, l, c, k));
+        let pipes: Vec<wgpu::RenderPipeline> = keys.iter().map(|k| hw.variants[k].clone()).collect();
+        if new {
+            self.new_programs();
         }
         self.t_compile += tc.elapsed();
         let hw = self.hw.as_ref().unwrap();
@@ -1783,7 +1818,7 @@ impl GpuRdp {
     /// Affichage sur le processeur graphique (le même pour toute la partie).
     pub fn view(&mut self) -> std::sync::Arc<crate::gpu_view::GpuView> {
         if self.view.is_none() {
-            self.view = Some(std::sync::Arc::new(crate::gpu_view::GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(std::sync::Arc::new(crate::gpu_view::GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }
@@ -1795,7 +1830,14 @@ impl GpuRdp {
 
     /// Comme `present`, mais l'image va dans celle de l'affichage, sans relecture ; rend sa taille.
     pub fn present_view(&mut self, origin: u32, bpp: u32, fb_w: u32, w: u32, h: u32) -> Option<(u32, u32)> {
+        let r = self.present_view_inner(origin, bpp, fb_w, w, h);
+        self.kick();
+        r
+    }
+    fn present_view_inner(&mut self, origin: u32, bpp: u32, fb_w: u32, w: u32, h: u32) -> Option<(u32, u32)> {
+        self.hold = self.tq.is_none();
         self.flush();
+        self.hold = false;
         let t0 = std::time::Instant::now();
         let view = self.view.clone()?;
         let addr = *self.images.iter().filter(|(a, i)| i.bpp == bpp && i.width == fb_w && origin >= **a && origin < **a + i.width * ROWS * i.bpp).max_by_key(|(a, _)| **a)?.0;
@@ -1985,7 +2027,8 @@ fn hw_texture(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32
 }
 
 impl Hw {
-    fn new(device: &wgpu::Device, compute_layout: &wgpu::BindGroupLayout) -> Hw {
+    fn new(device: &wgpu::Device, compute_layout: &wgpu::BindGroupLayout, fixed: &crate::gpu_cache::Shared, dir: Option<&std::path::Path>) -> Hw {
+        let cache = crate::gpu_cache::of(fixed);
         let src = format!("enable dual_source_blending;\nenable clip_distances;\n{}\n{}", include_str!("rdp_gpu.wgsl"), include_str!("rdp_gpu_hw.wgsl"));
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rdp matériel"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
@@ -2013,7 +2056,7 @@ impl Hw {
         });
         let rpl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp matériel"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let ppl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("rdp repli"), bind_group_layouts: &[Some(compute_layout), Some(&tex_layout)], ..Default::default() });
-        let cpipe = |name: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&ppl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache: None });
+        let cpipe = |name: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&ppl), module: &module, entry_point: Some(name), compilation_options: Default::default(), cache });
         let (pack, resolve_tex, present_tex) = (cpipe("pack"), cpipe("resolve_tex"), cpipe("present_tex"));
         // (profondeur jointe, programme, couleur écrite, profondeur écrite)
         let unpack_pipe = |z: bool, entry: &str, color: bool, depth: bool| {
@@ -2031,7 +2074,7 @@ impl Hw {
                 depth_stencil: z.then(|| wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(depth), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let unpack = unpack_pipe(false, "fs_unpack", true, false);
@@ -2048,7 +2091,7 @@ impl Hw {
             depth_stencil: Some(wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
         let simple = |entry: &str, color: bool| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -2065,7 +2108,7 @@ impl Hw {
                 depth_stencil: (!color).then(|| wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
                 multisample: Default::default(),
                 multiview_mask: None,
-                cache: None,
+                cache,
             })
         };
         let (upload_c, upload_z) = (simple("fs_upload", true), simple("fs_upload_z", false));
@@ -2078,16 +2121,16 @@ impl Hw {
             depth_stencil: Some(wgpu::DepthStencilState { format: HW_DEPTH, depth_write_enabled: Some(true), depth_compare: Some(wgpu::CompareFunction::Always), stencil: Default::default(), bias: Default::default() }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: None,
+            cache,
         });
-        Hw { module, layout, tex_layout, rpl, pack, resolve_tex, present_tex, unpack, unpack_cz, unpack_c, unpack_d, fill_z, unpack_dz, upload_c, upload_z, variants: HashMap::new(), imgs: HashMap::new(), dummy, bg: None }
+        let keys_path = dir.map(|d| d.join("programmes-rdp-materiel.bin"));
+        Hw { module, layout, tex_layout, rpl, pack, resolve_tex, present_tex, unpack, unpack_cz, unpack_c, unpack_d, fill_z, unpack_dz, upload_c, upload_z, known: read_keys(keys_path.as_deref()), keys_path, asked: false, prebuilt: Default::default(), variants: HashMap::new(), imgs: HashMap::new(), dummy, bg: None }
     }
+}
 
-    /// Programme de rendu pour ces réglages (avec ou sans profondeur).
-    fn variant(&mut self, device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>, key: &[u32; 22], z: bool) -> wgpu::RenderPipeline {
-        if let Some(p) = self.variants.get(&(*key, z)) {
-            return p.clone();
-        }
+/// Programme du dessin matériel pour ces réglages (dernier mot : avec profondeur).
+fn make_hw(device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, cache: Option<&wgpu::PipelineCache>, key: &[u32; 23]) -> wgpu::RenderPipeline {
+        let z = key[22] != 0;
         let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
         let mut consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
         consts.push(("HW", 1.0));
@@ -2101,12 +2144,12 @@ impl Hw {
             color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Src1Alpha, dst_factor: wgpu::BlendFactor::OneMinusSrc1Alpha, operation: wgpu::BlendOperation::Add },
             alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::Zero, operation: wgpu::BlendOperation::Add },
         };
-        let p = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("dessin matériel"),
-            layout: Some(&self.rpl),
-            vertex: wgpu::VertexState { module: &self.module, entry_point: Some("vs_prim"), compilation_options: opts.clone(), buffers: &[] },
+            layout: Some(layout),
+            vertex: wgpu::VertexState { module, entry_point: Some("vs_prim"), compilation_options: opts.clone(), buffers: &[] },
             fragment: Some(wgpu::FragmentState {
-                module: &self.module,
+                module,
                 entry_point: Some("fs_prim"),
                 compilation_options: opts,
                 targets: &[Some(wgpu::ColorTargetState { format: HW_COLOR, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
@@ -2122,8 +2165,57 @@ impl Hw {
             multisample: Default::default(),
             multiview_mask: None,
             cache,
-        });
-        self.variants.insert((*key, z), p.clone());
-        p
+        })
+}
+
+/// Réglages d'une liste gardée (mots de 32 bits, `N` par réglage).
+fn read_keys<const N: usize>(p: Option<&std::path::Path>) -> Vec<[u32; N]> {
+    let Some(b) = p.and_then(|p| std::fs::read(p).ok()) else { return Vec::new() };
+    let w: Vec<u32> = b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    w.chunks_exact(N).map(|c| c.try_into().unwrap()).collect()
+}
+fn key_bytes<'a, const N: usize>(keys: impl Iterator<Item = &'a [u32; N]>) -> Vec<u8> {
+    let mut k: Vec<[u32; N]> = keys.copied().collect();
+    k.sort_unstable();
+    k.dedup();
+    k.iter().flatten().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+/// Crée les programmes `keys` par des fils à part, rangés dans `out` au fur et à mesure.
+fn prebuild<K: Copy + Eq + std::hash::Hash + Send + Sync + 'static, P: Send + 'static>(keys: Vec<K>, out: std::sync::Arc<std::sync::Mutex<HashMap<K, P>>>, make: impl Fn(&K) -> P + Send + Sync + 'static) {
+    if keys.is_empty() {
+        return;
     }
+    let job = std::sync::Arc::new((keys, std::sync::atomic::AtomicUsize::new(0), make));
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(1, 4);
+    for _ in 0..n {
+        let (job, out) = (job.clone(), out.clone());
+        let _ = std::thread::Builder::new().name("programmes rdp".into()).spawn(move || {
+            while let Some(k) = job.0.get(job.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                let p = (job.2)(k);
+                out.lock().unwrap().insert(*k, p);
+            }
+        });
+    }
+}
+
+/// Programmes de `keys` mis dans `have` : pris dans ceux faits d'avance, sinon créés ici, tous à la fois par
+/// plusieurs fils. Vrai s'il a fallu en créer.
+fn gather<K: Copy + Eq + std::hash::Hash + Send + Sync, P: Send>(have: &mut HashMap<K, P>, ready: &std::sync::Mutex<HashMap<K, P>>, keys: &[K], make: &(dyn Fn(&K) -> P + Sync)) -> bool {
+    let mut miss: Vec<K> = Vec::new();
+    for k in keys {
+        if have.contains_key(k) || miss.contains(k) {
+            continue;
+        }
+        match ready.lock().unwrap().remove(k) {
+            Some(p) => drop(have.insert(*k, p)),
+            None => miss.push(*k),
+        }
+    }
+    let made: Vec<std::sync::Mutex<Option<P>>> = miss.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    crate::pool::run(miss.len(), &|i| *made[i].lock().unwrap() = Some(make(&miss[i])));
+    for (k, p) in miss.iter().zip(made) {
+        have.insert(*k, p.into_inner().unwrap().expect("programme créé"));
+    }
+    !miss.is_empty()
 }

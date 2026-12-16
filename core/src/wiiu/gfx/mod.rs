@@ -234,6 +234,7 @@ struct P { src: vec2u, dst: vec2u, org: vec2u, mode: u32, pad: u32 }
 
 pub struct Hw {
     pub(crate) instance: wgpu::Instance,
+    pub(crate) fixed: crate::gpu_cache::Shared,
     pub(crate) adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -255,6 +256,9 @@ pub struct Hw {
     verts: Vec<u32>,
     unis: Vec<u32>,
     last_uni: Option<(u32, usize)>,
+    /// Travail encodé pas encore envoyé, et place de ses sommets et constantes dans les tampons (octets).
+    held: Vec<wgpu::CommandBuffer>,
+    base: (u64, u64),
     clears: Vec<(Arc<SurfTex>, ClearV)>,
     texs: HashMap<usize, (Weak<Texture>, TexRef)>,
     bgs: HashMap<Vec<u64>, wgpu::BindGroup>,
@@ -310,6 +314,7 @@ impl Hw {
         let max_k = (limits.max_texture_dimension_2d / 2048).clamp(1, 4);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("gx2"), required_limits: limits, required_features: features, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("gx2, processeur graphique : {e}"))));
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "gx2");
         let d = &device;
         let fr = wgpu::ShaderStages::FRAGMENT;
         let uni = |dynamic| wgpu::BindGroupLayoutEntry { binding: 0, visibility: fr, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: dynamic, min_binding_size: None }, count: None };
@@ -331,6 +336,7 @@ impl Hw {
         let name = format!("{} ({:?}, {} {})", info.name, info.backend, info.driver, info.driver_info);
         Ok(Box::new(Hw {
             instance,
+            fixed,
             adapter,
             d32s8: features.contains(wgpu::Features::DEPTH32FLOAT_STENCIL8),
             device,
@@ -351,6 +357,8 @@ impl Hw {
             verts: Vec::new(),
             unis: Vec::new(),
             last_uni: None,
+            held: Vec::new(),
+            base: (0, 0),
             clears: Vec::new(),
             texs: HashMap::new(),
             bgs: HashMap::new(),
@@ -476,7 +484,7 @@ impl Hw {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::UNIFORM })
     }
     fn blit_pipe(&mut self, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        let (d, u) = (&self.device, &mut self.util);
+        let (d, u, fixed) = (&self.device, &mut self.util, &self.fixed);
         u.blits
             .entry(format)
             .or_insert_with(|| {
@@ -489,7 +497,7 @@ impl Hw {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState { module: &u.module, entry_point: Some("blit"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::gpu_cache::of(fixed),
                 })
             })
             .clone()
@@ -555,7 +563,7 @@ impl Hw {
                     multisample: Default::default(),
                     fragment: Some(wgpu::FragmentState { module: &self.utilz, entry_point: Some("zread"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rg32Float, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
                     multiview_mask: None,
-                    cache: None,
+                    cache: crate::gpu_cache::of(&self.fixed),
                 })
             }).clone();
             let zv = s.tex.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
@@ -616,7 +624,7 @@ impl Hw {
             let big: Vec<u8> = if k == 1 { ss.clone() } else { (0..h * k).flat_map(|y| (0..w * k).map(move |x| (x, y))).map(|(x, y)| ss[((y / k) * w + x / k) as usize]).collect() };
             self.queue.write_texture(whole(&s.tex, wgpu::TextureAspect::StencilOnly), &big, lay(w * k), ext(w * k, h * k));
             let fmt = s.fmt;
-            let (d, u) = (&self.device, &mut self.util);
+            let (d, u, fixed) = (&self.device, &mut self.util, &self.fixed);
             let pipe = u
                 .zwrites
                 .entry(fmt)
@@ -630,7 +638,7 @@ impl Hw {
                         multisample: Default::default(),
                         fragment: Some(wgpu::FragmentState { module: &u.module, entry_point: Some("zwrite"), compilation_options: Default::default(), targets: &[] }),
                         multiview_mask: None,
-                        cache: None,
+                        cache: crate::gpu_cache::of(fixed),
                     })
                 })
                 .clone();
@@ -777,12 +785,29 @@ impl Hw {
 
     /// Envoie tout ce qui est enregistré.
     pub fn submit(&mut self) {
+        self.record();
+        self.send();
+    }
+    /// Travail encodé envoyé, en une fois.
+    fn send(&mut self) {
+        self.base = (0, 0);
+        if !self.held.is_empty() {
+            self.stats.submits += 1;
+            self.queue.submit(self.held.drain(..));
+        }
+    }
+    /// Passes enregistrées encodées, gardées pour le prochain envoi. Leurs sommets et constantes suivent ceux des
+    /// passes déjà gardées (les écritures de tampons sont faites avant tout le travail d'un envoi).
+    fn record(&mut self) {
         self.end_pass();
         if self.passes.is_empty() {
             return;
         }
         let t0 = std::time::Instant::now();
-        self.stats.submits += 1;
+        if self.base != (0, 0) && (self.vbuf.as_ref().is_none_or(|b| b.1 < self.base.0 + self.verts.len() as u64 * 4) || self.ubuf.as_ref().is_none_or(|b| b.1 < self.base.1 + self.unis.len() as u64 * 4)) {
+            self.send();
+        }
+        let (v0, u0) = self.base;
         self.stats.uni_bytes += self.unis.len() as u64 * 4;
         self.stats.vert_bytes += self.verts.len() as u64 * 4;
         let d = &self.device;
@@ -802,10 +827,10 @@ impl Hw {
         let (vb, _) = self.vbuf.as_ref().unwrap();
         let (ub, _, ubg) = self.ubuf.as_ref().unwrap();
         if !self.verts.is_empty() {
-            self.queue.write_buffer(vb, 0, bytemuck::cast_slice(&self.verts));
+            self.queue.write_buffer(vb, v0, bytemuck::cast_slice(&self.verts));
         }
         if !self.unis.is_empty() {
-            self.queue.write_buffer(ub, 0, bytemuck::cast_slice(&self.unis));
+            self.queue.write_buffer(ub, u0, bytemuck::cast_slice(&self.unis));
         }
         let mut enc = d.create_command_encoder(&Default::default());
         for p in self.passes.drain(..) {
@@ -818,18 +843,19 @@ impl Hw {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &ca, depth_stencil_attachment: da, ..Default::default() });
             for r in &p.draws {
                 rp.set_pipeline(&r.pipe);
-                rp.set_bind_group(0, ubg, &[r.uni]);
+                rp.set_bind_group(0, ubg, &[u0 as u32 + r.uni]);
                 if let Some(bg) = &r.bg {
                     rp.set_bind_group(1, bg, &[]);
                 }
-                rp.set_vertex_buffer(0, vb.slice(r.v0..r.v1));
+                rp.set_vertex_buffer(0, vb.slice(v0 + r.v0..v0 + r.v1));
                 rp.set_scissor_rect(r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
                 rp.set_stencil_reference(r.sref);
                 rp.set_blend_constant(wgpu::Color { r: r.bconst[0] as f64, g: r.bconst[1] as f64, b: r.bconst[2] as f64, a: r.bconst[3] as f64 });
                 rp.draw(0..r.n, 0..1);
             }
         }
-        self.queue.submit([enc.finish()]);
+        self.held.push(enc.finish());
+        self.base = (v0 + self.verts.len() as u64 * 4, (u0 + self.unis.len() as u64 * 4).next_multiple_of(self.ualign as u64));
         self.verts.clear();
         self.unis.clear();
         self.last_uni = None;
@@ -840,7 +866,8 @@ impl Hw {
 
     /// Copie d'une surface (largeur et hauteur visibles, à la taille de la console) pour une sortie.
     pub fn shot(&mut self, s: &Arc<SurfTex>, w: u32, h: u32) -> Arc<Shot> {
-        self.ready(s.id);
+        self.settle(s.id);
+        self.record();
         let (aw, ah) = (w.min(s.w) * s.k, h.min(s.h) * s.k);
         let o = self.shot_tex(aw, ah);
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -850,7 +877,7 @@ impl Hw {
         } else {
             self.blit(&mut enc, &s.raw.clone(), aw, ah, &o.view.clone(), wgpu::TextureFormat::Rgba8Unorm, [0, 0, aw, ah], 0, false);
         }
-        self.queue.submit([enc.finish()]);
+        self.held.push(enc.finish());
         o
     }
     fn shot_tex(&mut self, w: u32, h: u32) -> Arc<Shot> {
@@ -869,7 +896,7 @@ impl Hw {
     /// Vue pour montrer les images sans les relire (créée à la première demande).
     pub fn view(&mut self) -> Arc<GpuView> {
         if self.view.is_none() {
-            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }
@@ -880,7 +907,7 @@ impl Hw {
     /// Image montrée : chaque source dans son rectangle (x, y, largeur, hauteur) d'une image de `w × h`, au plus
     /// proche. Avec une vue elle y reste, à la résolution interne ; sinon elle est rendue dans `out`.
     pub fn compose(&mut self, items: &[(Src, [u32; 4])], w: u32, h: u32, out: &mut [u32]) {
-        self.submit();
+        self.record();
         let t0 = std::time::Instant::now();
         self.compose_now(items, w, h, out);
         self.stats.t_show += t0.elapsed().as_secs_f64();
@@ -901,6 +928,8 @@ impl Hw {
             match s {
                 Src::Shot(s) => self.blit(&mut enc, &s.view.clone(), s.w, s.h, &f.view, wgpu::TextureFormat::Rgba8Unorm, r, 1, first),
                 Src::Cpu(px, sw, sh) => {
+                    // La texture reprise peut être écrite par du travail gardé.
+                    self.send();
                     let t = self.shot_tex(*sw, *sh);
                     self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &t.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, bytemuck::cast_slice(px), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(sw * 4), rows_per_image: None }, wgpu::Extent3d { width: *sw, height: *sh, depth_or_array_layers: 1 });
                     self.blit(&mut enc, &t.view.clone(), *sw, *sh, &f.view, wgpu::TextureFormat::Rgba8Unorm, r, 1, first);
@@ -915,10 +944,12 @@ impl Hw {
         if let Some(v) = self.view.clone() {
             let b = v.target(fw, fh);
             enc.copy_texture_to_buffer(wgpu::TexelCopyTextureInfo { texture: &f.tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, wgpu::TexelCopyBufferInfo { buffer: &b, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(fw * 4), rows_per_image: None } }, wgpu::Extent3d { width: fw, height: fh, depth_or_array_layers: 1 });
-            self.queue.submit([enc.finish()]);
+            self.held.push(enc.finish());
+            self.send();
             return;
         }
-        self.queue.submit([enc.finish()]);
+        self.held.push(enc.finish());
+        self.send();
         let d = self.read(&f.tex, wgpu::TextureAspect::All, fw, fh, 4);
         let n = out.len().min(d.len() / 4);
         out[..n].copy_from_slice(&bytemuck::pod_collect_to_vec::<u8, u32>(&d)[..n]);

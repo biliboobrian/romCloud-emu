@@ -131,6 +131,7 @@ pub struct Stats {
 
 pub struct Gpu {
     instance: wgpu::Instance,
+    fixed: crate::gpu_cache::Shared,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -229,7 +230,7 @@ fn entry(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
 
 impl Gpu {
     /// Err (avec la raison) si aucun processeur graphique utilisable.
-    pub fn new(o: &Opts) -> Result<Box<Gpu>, String> {
+    pub fn new(dir: Option<&std::path::Path>, o: &Opts) -> Result<Box<Gpu>, String> {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = match o.api {
             1 => wgpu::Backends::VULKAN,
@@ -260,8 +261,9 @@ impl Gpu {
         // Le plus grand tampon : l'image de sortie (704 × 512 points de la console).
         let max_k = (1..=4u32).rev().find(|k| 704 * 512 * 4 * (k * k) as u64 <= bind).unwrap_or(1);
         let ualign = (limits.min_uniform_buffer_offset_alignment as usize).max(64);
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("saturn"), required_limits: limits, required_features: wgpu::Features::empty(), ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { label: Some("saturn"), required_limits: limits, required_features: adapter.features() & wgpu::Features::PIPELINE_CACHE, ..Default::default() })).map_err(|e| format!("processeur graphique refusé : {e}"))?;
         device.on_uncaptured_error(Arc::new(|e: wgpu::Error| log(&format!("saturn, processeur graphique : {e}"))));
+        let fixed = crate::gpu_cache::open(&device, &info, dir, "saturn");
         let d = &device;
         let cs = wgpu::ShaderStages::COMPUTE;
         let uni_entry = |size: u64| wgpu::BindGroupLayoutEntry { binding: 0, visibility: cs, ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: true, min_binding_size: wgpu::BufferSize::new(size) }, count: None };
@@ -277,8 +279,9 @@ impl Gpu {
                 log(&format!("saturn, nuanceur {n} : {} ({:?})", msg.message, msg.location.map(|l| (l.line_number, l.line_position))));
             }
         }
-        let comp = |e: &str, l: &wgpu::PipelineLayout, m: &wgpu::ShaderModule| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(l), module: m, entry_point: Some(e), compilation_options: Default::default(), cache: None });
+        let comp = |e: &str, l: &wgpu::PipelineLayout, m: &wgpu::ShaderModule| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(l), module: m, entry_point: Some(e), compilation_options: Default::default(), cache: crate::gpu_cache::of(&fixed) });
         let (draw_pipe, pack_pipe, vdp2_pipe) = (comp("draw", &pl1, &m1), comp("pack", &pl1, &m1), comp(if mixed { "mixed" } else { "compose" }, &pl2, &m2));
+        crate::gpu_cache::save(&fixed);
         let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let buf = |label: &str, size: u64, usage| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
         let uni = buf("réglages", UNI_BYTES as u64, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST);
@@ -297,6 +300,7 @@ impl Gpu {
         let name = format!("{} ({:?}, {} {})", info.name, info.backend, info.driver, info.driver_info);
         Ok(Box::new(Gpu {
             instance,
+            fixed,
             adapter,
             device,
             queue,
@@ -963,7 +967,7 @@ impl Gpu {
     /// Vue pour montrer les images sans les relire (créée à la première demande).
     pub fn view(&mut self) -> Arc<GpuView> {
         if self.view.is_none() {
-            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone())));
+            self.view = Some(Arc::new(GpuView::new(self.instance.clone(), self.adapter.clone(), self.device.clone(), self.queue.clone(), self.fixed.clone())));
         }
         self.view.clone().unwrap()
     }
