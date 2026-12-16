@@ -434,6 +434,15 @@ impl Pass {
         }
         v
     }
+    /// Octets [r.0, r.1) changés par la passe, ou par une plus ancienne dans les mêmes images ? Exact : Ridge Racer 2
+    /// range des textures dans la bande de droite de son image, et chacune coupait la passe.
+    pub fn hits(&self, surfs: &[Surf], r: (u32, u32)) -> bool {
+        if !self.head.is_empty() {
+            return self.zones(surfs).iter().any(|z| z.0 < r.1 && r.0 < z.1);
+        }
+        let one = |s: &Surf, b: [u32; 4]| s.dirty_hits(r) || s.rect_hits(b, r);
+        one(&surfs[self.c], self.bbox) || self.d.is_some_and(|d| one(&surfs[d], self.zbox))
+    }
 }
 
 fn join(b: &mut [u32; 4], r: [u32; 4]) {

@@ -150,7 +150,10 @@ impl Surf {
     /// Le rectangle plus récent ici touche-t-il les octets [r.0, r.1) ? Exact : les colonnes hors du rectangle
     /// (bande de droite d'une image de 512 colonnes, où des jeux rangent des palettes) ne comptent pas.
     pub fn dirty_hits(&self, r: (u32, u32)) -> bool {
-        let Some([x0, y0, x1, y1]) = self.dirty else { return false };
+        self.dirty.is_some_and(|d| self.rect_hits(d, r))
+    }
+    /// De même pour un rectangle quelconque de l'image.
+    pub fn rect_hits(&self, [x0, y0, x1, y1]: [u32; 4], r: (u32, u32)) -> bool {
         let (x1, y1) = (x1.min(self.cols()), y1.min(self.rows()));
         if x0 >= x1 || y0 >= y1 || r.1 <= self.addr {
             return false;
@@ -680,7 +683,7 @@ impl Gpu {
         }
         let o = a & (VRAM_SIZE - 1);
         let r = (o, o.saturating_add(n));
-        if self.pass.as_ref().is_some_and(|p| p.zones(&self.surfs).iter().any(|z| hit(*z, r))) {
+        if self.pass.as_ref().is_some_and(|p| if write { p.zones(&self.surfs).iter().any(|z| hit(*z, r)) } else { p.hits(&self.surfs, r) }) {
             self.end_pass();
         }
         let mut list: Vec<usize> = (0..self.surfs.len()).filter(|&i| if write { self.surfs[i].dirty.is_some() && hit(self.surfs[i].range(), r) } else { self.surfs[i].dirty_hits(r) }).collect();
