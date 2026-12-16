@@ -177,6 +177,7 @@ pub struct Stats {
     pub uploads: u64,
     pub downloads: u64,
     pub textures: u64,
+    pub created: u64,
     /// Dessins ajoutés au précédent (mêmes réglages).
     pub merged: u64,
     pub uni_bytes: u64,
@@ -239,6 +240,15 @@ struct P { src: vec2u, dst: vec2u, org: vec2u, mode: u32, pad: u32 }
 }
 "#;
 
+/// Format, taille, tranches, niveaux.
+type Shape = (wgpu::TextureFormat, [u32; 4]);
+/// Texture envoyée par l'hôte.
+struct Sent {
+    tex: wgpu::Texture,
+    shape: Shape,
+    r: TexRef,
+}
+
 pub struct Hw {
     pub(crate) instance: wgpu::Instance,
     pub(crate) fixed: crate::gpu_cache::Shared,
@@ -267,7 +277,12 @@ pub struct Hw {
     held: Vec<wgpu::CommandBuffer>,
     base: (u64, u64),
     clears: Vec<(Arc<SurfTex>, ClearV)>,
-    texs: crate::jit::MixMap<usize, (Weak<Texture>, TexRef)>,
+    texs: crate::jit::MixMap<usize, (Weak<Texture>, Sent)>,
+    /// Textures que l'hôte a oubliées : `dead` sert peut-être encore à un dessin pas envoyé, `pool` peut resservir
+    /// (même forme), avec ses groupes de liaison. Nombre : ménage où elle y est entrée.
+    dead: Vec<Sent>,
+    pool: HashMap<Shape, Vec<(u32, Sent)>>,
+    tidies: u32,
     bgs: crate::jit::MixMap<Vec<u64>, wgpu::BindGroup>,
     dummy: TexRef,
     util: Util,
@@ -368,6 +383,9 @@ impl Hw {
             base: (0, 0),
             clears: Vec::new(),
             texs: Default::default(),
+            dead: Vec::new(),
+            pool: HashMap::new(),
+            tidies: 0,
             bgs: Default::default(),
             dummy,
             util,
@@ -688,7 +706,7 @@ impl Hw {
         let key = Arc::as_ptr(t) as usize;
         if let Some((w, r)) = self.texs.get(&key) {
             if w.upgrade().is_some_and(|x| Arc::ptr_eq(&x, t)) {
-                return Some(r.clone());
+                return Some(r.r.clone());
             }
         }
         let l0 = t.levels.first()?;
@@ -709,7 +727,9 @@ impl Hw {
             }
             n += 1;
         }
-        let tx = tex2d(&self.device, l0.w, l0.h, l0.d, n, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[]);
+        let shape = (format, [l0.w, l0.h, l0.d, n]);
+        let old = self.pool.get_mut(&shape).and_then(|v| v.pop()).map(|v| v.1);
+        let tx = old.as_ref().map_or_else(|| tex2d(&self.device, l0.w, l0.h, l0.d, n, format, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, &[]), |o| o.tex.clone());
         for (i, l) in t.levels.iter().enumerate().take(n as usize) {
             let (bytes, bpp): (&[u8], u32) = match &l.px {
                 Texels::Rgba(v) => (bytemuck::cast_slice(&v[..]), 4),
@@ -721,8 +741,17 @@ impl Hw {
             self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tx, mip_level: i as u32, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(l.w * bpp), rows_per_image: Some(l.h) }, wgpu::Extent3d { width: l.w, height: l.h, depth_or_array_layers: l.d });
         }
         self.stats.textures += 1;
-        let r = TexRef { view: array_view(&tx, None), id: self.id() << 1, w: l0.w, h: l0.h, d: l0.d, levels: n, k: 1, surf: None };
-        self.texs.insert(key, (Arc::downgrade(t), r.clone()));
+        let r = match old {
+            Some(o) => o.r,
+            None => {
+                self.stats.created += 1;
+                TexRef { view: array_view(&tx, None), id: self.id() << 1, w: l0.w, h: l0.h, d: l0.d, levels: n, k: 1, surf: None }
+            }
+        };
+        // Même adresse qu'une texture oubliée.
+        if let Some((_, o)) = self.texs.insert(key, (Arc::downgrade(t), Sent { tex: tx, shape, r: r.clone() })) {
+            self.dead.push(o);
+        }
         Some(r)
     }
     pub fn dummy(&self) -> TexRef {
@@ -731,7 +760,13 @@ impl Hw {
 
     /// Ménage : textures que l'hôte a oubliées, groupes de liaison.
     pub fn tidy(&mut self) {
-        self.texs.retain(|_, (w, _)| w.strong_count() > 0);
+        // Réserve : rendue si elle n'a pas servi depuis le ménage d'avant.
+        self.tidies += 1;
+        let now = self.tidies;
+        self.pool.retain(|_, v| {
+            v.retain(|e| now - e.0 < 2);
+            !v.is_empty()
+        });
         self.bgs.clear();
         self.shots.retain(|s| Arc::strong_count(s) > 1);
     }
@@ -811,6 +846,14 @@ impl Hw {
         if !self.held.is_empty() {
             self.stats.submits += 1;
             self.queue.submit(self.held.drain(..));
+        }
+        // Plus rien en attente : les textures oubliées peuvent être réécrites (la file garde l'ordre).
+        if self.passes.is_empty() && self.pass.is_none() {
+            let (dead, now) = (&mut self.dead, self.tidies);
+            dead.extend(self.texs.extract_if(|_, (w, _)| w.strong_count() == 0).map(|(_, (_, o))| o));
+            for o in dead.drain(..) {
+                self.pool.entry(o.shape).or_default().push((now, o));
+            }
         }
     }
     /// Passes enregistrées encodées, gardées pour le prochain envoi. Leurs sommets et constantes suivent ceux des
@@ -991,6 +1034,6 @@ impl Hw {
 
     pub fn describe(&self) -> String {
         let s = &self.stats;
-        format!("{} : {} dessins ({} regroupés) en {} passes, {} envois ({} Mo de sommets, {} Mo de constantes), {} textures, {} surfaces envoyées, {} relues ; envois {:.2} s, relectures {:.2} s, image montrée {:.2} s ; {}", self.name, s.draws, s.merged, s.passes, s.submits, s.vert_bytes >> 20, s.uni_bytes >> 20, s.textures, s.uploads, s.downloads, s.t_submit, s.t_read, s.t_show, self.pipes.stats())
+        format!("{} : {} dessins ({} regroupés) en {} passes, {} envois ({} Mo de sommets, {} Mo de constantes), {} textures ({} créées), {} surfaces envoyées, {} relues ; envois {:.2} s, relectures {:.2} s, image montrée {:.2} s ; {}", self.name, s.draws, s.merged, s.passes, s.submits, s.vert_bytes >> 20, s.uni_bytes >> 20, s.textures, s.created, s.uploads, s.downloads, s.t_submit, s.t_read, s.t_show, self.pipes.stats())
     }
 }
