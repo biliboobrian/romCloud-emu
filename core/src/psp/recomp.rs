@@ -24,7 +24,7 @@ use super::vfpu;
 
 pub const MAX_INSTRUCTIONS: usize = 320;
 /// Distance maximale suivie par un saut à l'intérieur d'une région.
-const WINDOW: u32 = 0x1000;
+pub const WINDOW: u32 = 0x1000;
 
 /// (état, adresse, genre) → valeur.
 pub const H_LOAD: usize = 0;
@@ -125,6 +125,38 @@ pub struct Region {
     pub hi: u32,
     pub instructions: usize,
     pub hash: u64,
+}
+
+impl Region {
+    /// Adresses connues où la région mène : sauts au-dehors, appels et leur retour, suite d'une région coupée.
+    pub fn exits(&self, mem: &Mem) -> Vec<u32> {
+        let mut v = Vec::new();
+        for b in &self.bbs {
+            let Some(p) = b.branch else {
+                v.push(b.pc.wrapping_add(4 * b.n));
+                continue;
+            };
+            let op = mem.r32(p);
+            let call = match op >> 26 {
+                0 => op & 63 == 9,
+                1 => op >> 16 & 16 != 0,
+                o => o == 3,
+            };
+            match op >> 26 {
+                0 => {}
+                1 => v.push(near(op, p)),
+                3 => v.push((p.wrapping_add(4) & 0xF000_0000) | (op & 0x03FF_FFFF) << 2),
+                _ => v.extend(static_target(op, p)),
+            }
+            if call || !always(op) {
+                v.push(p.wrapping_add(8));
+            }
+        }
+        v.retain(|t| !self.bbs.iter().any(|b| b.pc == *t));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
 }
 
 fn near(op: u32, pc: u32) -> u32 {

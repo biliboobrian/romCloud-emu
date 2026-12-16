@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use crate::system::{Machine, SystemInfo};
 
+mod ahead;
 pub mod cpu;
 pub mod disc;
 pub mod engine;
@@ -116,7 +117,9 @@ impl Psp {
         let mut vram = vec![0u8; VRAM_SIZE as usize + 64];
         let mut scratch = vec![0u8; SCRATCH_SIZE as usize + 64];
         let mem = Mem { ram: ram.as_mut_ptr(), vram: vram.as_mut_ptr(), scratch: scratch.as_mut_ptr(), ram_size: size, pad: 0, watch: std::ptr::null() };
-        let e = Engine::new(mem, dir)?;
+        let mut e = Engine::new(mem, dir)?;
+        // SAFETY : `e` est le premier champ de la machine, donc détruit avant la mémoire.
+        unsafe { e.start_ahead() };
         let mut p = Box::new(Psp {
             e,
             mem,
@@ -191,6 +194,12 @@ impl Psp {
     pub fn open_path(path: &Path, dir: Option<&Path>) -> Result<Box<Psp>, String> {
         let mut p = Psp::empty(dir)?;
         p.boot(path)?;
+        // Premier lancement du jeu : tout son programme est traduit sans attendre qu'il s'en serve.
+        if p.e.blocks() < 1000 {
+            if let Some(a) = &p.e.ahead {
+                a.kick(p.e.cpu.s.pc);
+            }
+        }
         Ok(p)
     }
 
@@ -395,6 +404,7 @@ impl Machine for Psp {
         self.run_to_vblank();
         self.frames += 1;
         self.present();
+        self.e.save_maybe();
     }
     fn frame(&self) -> &[u32] {
         &self.frame
@@ -425,12 +435,13 @@ impl Machine for Psp {
     }
     fn stats(&self) -> String {
         format!(
-            "{} : {} régions ({} traduites, {} instructions, {:.2} s), GE {:.2} s (pixels {:.2} s, {} vidages, {} Mpixels, {} primitives, {} sommets, {} textures), {} images affichées{}{}",
+            "{} : {} régions ({} traduites, {} instructions, {:.2} s, d'avance {:?}), GE {:.2} s (pixels {:.2} s, {} vidages, {} Mpixels, {} primitives, {} sommets, {} textures), {} images affichées{}{}",
             self.title,
             self.e.blocks(),
             self.e.compiled,
             self.e.translated,
             self.e.compile_time,
+            self.e.ahead.as_ref().map(|a| a.stats),
             self.ge_time,
             self.ge.r.time,
             self.ge.r.flushes,

@@ -417,6 +417,30 @@ fn fs(i: VO) -> FO {
 
 /// Source WGSL du réglage `k` ; `dual` : deuxième sortie de mélange.
 pub fn wgsl(k: &Key, dual: bool) -> String {
+    if k[0] & UBER == 0 {
+        if let Some(t) = reduced(k, dual) {
+            return t;
+        }
+    }
+    whole(k, dual)
+}
+
+/// Programme réduit à ce réglage (`wgsl_spec`) : bien plus vite préparé par le pilote que le programme entier avec
+/// ses mots en constantes. None : réduction impossible (ou PSP_SPEC=0), le programme entier sert.
+fn reduced(k: &Key, dual: bool) -> Option<String> {
+    use crate::wgsl_spec::{Source, Val};
+    static SRC: [std::sync::OnceLock<Option<Source>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let src = SRC[dual as usize].get_or_init(|| {
+        if std::env::var("PSP_SPEC").as_deref() == Ok("0") {
+            return None;
+        }
+        let text = whole(&[0; 4], dual).replace("const M0:", "override M0:").replace("const M1:", "override M1:");
+        Source::parse(&text).map_err(|e| eprintln!("[psp] programme de dessin : {e}")).ok()
+    });
+    src.as_ref()?.reduce(&[("M0", Val::U(k[0])), ("M1", Val::U(k[1]))], &["vs", "fs"]).map_err(|e| eprintln!("[psp] programme de dessin : {e}")).ok()
+}
+
+fn whole(k: &Key, dual: bool) -> String {
     let mut s = String::new();
     if dual {
         s.push_str("enable dual_source_blending;\n");
@@ -519,3 +543,34 @@ fn show(@builtin(global_invocation_id) g: vec3<u32>) {
     out[g.y * p.a.x + g.x] = v | 0xFF000000u;
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Programmes réduits à des réglages au hasard : acceptés par naga, plus courts que le programme entier.
+    #[test]
+    fn programmes_reduits() {
+        let mut x = 0x1234_5678u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for n in 0..600 {
+            let mut k = [rnd() & !UBER, rnd(), 0, 0];
+            k[0] = k[0] & !3 | rnd() % 3;
+            if n % 4 != 0 {
+                k[0] &= !CLEAR;
+            }
+            if n % 3 != 0 {
+                k[1] &= !(EXACT | DNEG);
+            }
+            let t = reduced(&k, n % 2 == 1).unwrap();
+            assert!(t.len() < whole(&k, n % 2 == 1).len());
+            let m = wgpu::naga::front::wgsl::parse_str(&t).unwrap_or_else(|e| panic!("{}\n{t}", e.emit_to_string(&t)));
+            wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all()).validate(&m).unwrap_or_else(|e| panic!("{e:?}\n{t}"));
+        }
+    }
+}

@@ -1053,6 +1053,10 @@ impl Gpu {
             let f = key[2];
             let f0 = 3 << F_OP_SHIFT | 6 << F_DST_SHIFT | (f >> F_MASK_SHIFT & 7) << F_MASK_SHIFT | f & 7 << F_ZFUNC_SHIFT | if f & F_STENCIL != 0 { F_STENCIL | f & 7 << F_SFUNC_SHIFT } else { 0 };
             let key2 = [key[0], DNEG, f0, key[3] & 0xFF00];
+            if self.o.mode != 2 {
+                self.pipes.hint(&key);
+                self.pipes.hint(&key2);
+            }
             pass.draws.push(Draw { key, uni, bg: bg.clone(), bg_id, sc, sref, bc: cur.bc, dst: None, v0, n });
             pass.draws.push(Draw { key: key2, uni: u2 + lu, bg, bg_id, sc, sref, bc: u32::MAX, dst: None, v0, n });
             return;
@@ -1062,6 +1066,9 @@ impl Gpu {
                 d.n += n;
                 return;
             }
+        }
+        if self.o.mode != 2 {
+            self.pipes.hint(&key);
         }
         pass.draws.push(Draw { key, uni, bg, bg_id, sc, sref, bc: cur.bc, dst: cur.dst.clone(), v0, n });
     }

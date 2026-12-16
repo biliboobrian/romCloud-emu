@@ -39,11 +39,13 @@ pub struct Pipes {
     keys_path: Option<PathBuf>,
     pub waits: u64,
     pub ubers: u64,
+    /// Dernier réglage annoncé (`hint`).
+    last: Key,
 }
 
 /// Version des programmes : les réglages gardés d'une autre version sont oubliés.
 fn version() -> u32 {
-    let t = [include_str!("shader.rs"), include_str!("pipes.rs")];
+    let t = [include_str!("shader.rs"), include_str!("pipes.rs"), include_str!("../../wgsl_spec.rs")];
     t.iter().fold(1, |h, s| h * 31 ^ crate::jit::hash_fast(s.as_bytes())) as u32
 }
 
@@ -139,7 +141,7 @@ impl Pipes {
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("ge"), data: data.as_deref(), fallback: true }) }
         });
         let s = Arc::new(Shared { device: device.clone(), layout, cache, dual, w: Default::default(), start: Condvar::new(), done: Condvar::new() });
-        let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 3).clamp(1, 4);
+        let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 4);
         for _ in 0..n {
             let s = s.clone();
             let _ = std::thread::Builder::new().name("programmes ge".into()).spawn(move || loop {
@@ -164,7 +166,7 @@ impl Pipes {
                 s.done.notify_all();
             });
         }
-        let mut p = Pipes { s, cache_path, keys_path: dir.map(|d| d.join("programmes-ge.bin")), waits: 0, ubers: 0 };
+        let mut p = Pipes { s, cache_path, keys_path: dir.map(|d| d.join("programmes-ge.bin")), waits: 0, ubers: 0, last: [u32::MAX; 4] };
         p.load();
         p
     }
@@ -226,6 +228,21 @@ impl Pipes {
             let _ = std::thread::Builder::new().name("programmes ge (écriture)".into()).spawn(job);
         } else {
             job();
+        }
+    }
+
+    /// Réglage dont un tracé de la passe en cours aura besoin : préparé dès maintenant.
+    pub fn hint(&mut self, k: &Key) {
+        if self.last == *k {
+            return;
+        }
+        self.last = *k;
+        let mut w = self.s.w.lock().unwrap();
+        if !w.map.contains_key(k) {
+            w.map.insert(*k, None);
+            w.fresh += 1;
+            w.queue.push_front(*k);
+            self.s.start.notify_one();
         }
     }
 

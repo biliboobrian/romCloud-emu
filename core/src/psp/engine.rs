@@ -2,6 +2,7 @@
 //! du code, qui est toujours en RAM), vérification par l'interpréteur.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::cpu::*;
 use super::recomp::{self, Mode};
@@ -24,8 +25,10 @@ pub struct Engine {
     other: HashMap<(u32, bool), (usize, u64)>,
     /// Régions déjà traduites, par contenu.
     by_hash: HashMap<(u32, u64), usize>,
-    code: HashMap<(u32, u64), Vec<u8>>,
+    code: HashMap<(u32, u64), Arc<[u8]>>,
     unsaved: usize,
+    /// Première et dernière régions pas encore écrites (voir `save_maybe`).
+    new_at: Option<(std::time::Instant, std::time::Instant)>,
     dir: Option<PathBuf>,
     tramp: usize,
     /// Instructions restantes avec suivi des drapeaux de FCR31.
@@ -39,6 +42,8 @@ pub struct Engine {
     pub compiled: u64,
     pub translated: u64,
     pub compile_time: f64,
+    /// Traduction d'avance (`start_ahead`).
+    pub ahead: Option<super::ahead::Ahead>,
 }
 
 unsafe extern "C" fn h_load(c: *mut Cpu, a: u32, kind: u32) -> u32 {
@@ -170,6 +175,7 @@ impl Engine {
             by_hash: HashMap::new(),
             code: HashMap::new(),
             unsaved: 0,
+            new_at: None,
             dir: dir.map(Path::to_path_buf),
             tramp: t as usize,
             tracking: 0,
@@ -182,9 +188,20 @@ impl Engine {
             compiled: 0,
             translated: 0,
             compile_time: 0.0,
+            ahead: None,
         };
         e.load_cache();
         Ok(e)
+    }
+
+    /// Régions traduites d'avance par d'autres fils (PSP_AHEAD=0 : non).
+    ///
+    /// # Safety
+    /// La mémoire de la console reste en place tant que ce moteur existe.
+    pub unsafe fn start_ahead(&mut self) {
+        if std::env::var("PSP_AHEAD").as_deref() != Ok("0") {
+            self.ahead = Some(unsafe { super::ahead::Ahead::new(&self.jit.isa, &self.cpu.mem, self.by_hash.keys().copied()) });
+        }
     }
 
     /// Variante où la FPU passe par le runtime : arrondi ou FS de FCR31, ou drapeaux suivis. Le suivi
@@ -243,10 +260,18 @@ impl Engine {
         if let Some(&f) = self.by_hash.get(&key) {
             return Ok(f);
         }
-        let func = recomp::build(&*self.jit.isa, &self.cpu.mem, &region, mode);
-        let (f, bytes) = self.jit.compile_code(0, func)?;
+        let ready = match &mut self.ahead {
+            Some(a) if !mode.verify => a.take(key, mode.fpu_soft, &region.exits(&self.cpu.mem)),
+            _ => None,
+        };
+        let (f, bytes) = match ready {
+            Some(b) => (self.jit.place(&b)?, b),
+            None => self.jit.compile_code(0, recomp::build(&*self.jit.isa, &self.cpu.mem, &region, mode))?,
+        };
         if !mode.verify {
-            self.code.insert(key, bytes);
+            self.code.insert(key, bytes.into());
+            let now = std::time::Instant::now();
+            self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
             self.unsaved += 1;
         }
         self.compiled += 1;
@@ -406,7 +431,7 @@ impl Engine {
             }
             if let Ok(f) = self.jit.place(&d[at..at + n]) {
                 self.by_hash.insert((pc, h), f as usize);
-                self.code.insert((pc, h), d[at..at + n].to_vec());
+                self.code.insert((pc, h), d[at..at + n].into());
             }
             at += n;
         }
@@ -416,21 +441,40 @@ impl Engine {
         if self.unsaved == 0 {
             return;
         }
-        let mut out = Self::version().to_le_bytes().to_vec();
-        for ((pc, h), b) in &self.code {
-            out.extend_from_slice(&pc.to_le_bytes());
-            out.extend_from_slice(&h.to_le_bytes());
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+        self.new_at = None;
+        if write_code(&p, "tmp", &self.code) {
             self.unsaved = 0;
         }
+    }
+
+    /// Code écrit aussi en cours de partie, par un autre fil (3 s sans région nouvelle, 30 s au plus) : un arrêt
+    /// brutal le perdait.
+    pub fn save_maybe(&mut self) {
+        let Some((first, last)) = self.new_at else { return };
+        if last.elapsed().as_secs() < 3 && first.elapsed().as_secs() < 30 {
+            return;
+        }
+        self.new_at = None;
+        let Some(p) = self.cache_file() else { return };
+        // (Le code est partagé, pas recopié.) `unsaved` reste : la sortie du jeu l'écrit encore si ceci échoue.
+        let code = self.code.clone();
+        let _ = std::thread::Builder::new().name("cache code".into()).spawn(move || write_code(&p, "tmp2", &code));
     }
     pub fn blocks(&self) -> usize {
         self.by_hash.len()
     }
+}
+
+fn write_code(p: &Path, ext: &str, code: &HashMap<(u32, u64), Arc<[u8]>>) -> bool {
+    let mut out = Engine::version().to_le_bytes().to_vec();
+    for ((pc, h), b) in code {
+        out.extend_from_slice(&pc.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+        out.extend_from_slice(b);
+    }
+    let tmp = p.with_extension(ext);
+    std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, p).is_ok()
 }
 
 /// Première différence entre deux états, bit à bit. `flags` : drapeaux et cause de FCR31 compris (ils ne sont
