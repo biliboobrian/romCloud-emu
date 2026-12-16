@@ -188,7 +188,58 @@ impl Mdec {
         }
     }
 
+    /// Deux passes exactes, un seul arrondi à la fin. Huit colonnes à la fois ; coefficients et lignes nuls sautés.
     fn idct(&self) -> [i8; 64] {
+        let mut out = [0i8; 64];
+        // Première passe : |coefficient| ≤ 2^10, |matrice| ≤ 2^15, huit termes : 2^28 au plus.
+        let mut t = [[0i32; 8]; 8];
+        let mut used = [false; 8];
+        for (v, t) in t.iter_mut().enumerate() {
+            for u in 0..8 {
+                let c = self.coef[v * 8 + u];
+                if c != 0 {
+                    used[v] = true;
+                    let m: &[i32; 8] = self.scale[u * 8..u * 8 + 8].try_into().unwrap();
+                    for x in 0..8 {
+                        t[x] += c * m[x];
+                    }
+                }
+            }
+        }
+        for (y, out) in out.chunks_exact_mut(8).enumerate() {
+            let mut s = [0i64; 8];
+            for v in (0..8).filter(|&v| used[v]) {
+                let m = self.scale[v * 8 + y] as i64;
+                for x in 0..8 {
+                    s[x] += t[v][x] as i64 * m;
+                }
+            }
+            for x in 0..8 {
+                out[x] = clamp9(((s[x] >> 32) + (s[x] >> 31 & 1)) as i32);
+            }
+        }
+        out
+    }
+
+    fn push(&mut self, b: &[u8]) {
+        let mut b = b;
+        if self.partial.is_empty() {
+            let (w, r) = b.split_at(b.len() & !3);
+            self.out.extend(w.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+            b = r;
+        }
+        for &x in b {
+            self.partial.push(x);
+            if self.partial.len() == 4 {
+                self.out.push_back(u32::from_le_bytes(self.partial[..4].try_into().unwrap()));
+                self.partial.clear();
+            }
+        }
+    }
+
+    /// La formule, telle quelle.
+    #[cfg(test)]
+    fn idct_ref(&self) -> [i8; 64] {
         // Deux passes exactes, un seul arrondi à la fin.
         let mut t = [0i64; 64];
         let mut out = [0i8; 64];
@@ -211,16 +262,6 @@ impl Mdec {
             }
         }
         out
-    }
-
-    fn push(&mut self, b: &[u8]) {
-        for &x in b {
-            self.partial.push(x);
-            if self.partial.len() == 4 {
-                self.out.push_back(u32::from_le_bytes(self.partial[..4].try_into().unwrap()));
-                self.partial.clear();
-            }
-        }
     }
 
     fn emit_luma(&mut self) {
@@ -259,5 +300,31 @@ impl Mdec {
             }
         }
         self.push(&d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idct_exacte() {
+        let mut x = 0x2545_F491u32;
+        let mut r = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut m = Mdec::new();
+        for i in 0..4000 {
+            for v in m.scale.iter_mut() {
+                *v = if i % 5 == 0 { [-0x8000, 0x7FFF][r() as usize & 1] } else { r() as i16 as i32 };
+            }
+            for v in m.coef.iter_mut() {
+                *v = if r() % 4 < i % 5 { 0 } else if i % 7 == 0 { [-0x400, 0x3FF][r() as usize & 1] } else { (r() % 0x800) as i32 - 0x400 };
+            }
+            assert_eq!(m.idct(), m.idct_ref(), "cas {i}");
+        }
     }
 }
