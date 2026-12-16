@@ -41,7 +41,23 @@ pub struct Link {
     pub alpha: bool,
     /// Profondeur : 0 celle du triangle, 1 bornée ici (variable à part), 2 écrite par le nuanceur.
     pub zmode: u8,
+    /// Réglages figés dans le programme (voir `frozen`) : test alpha, puis un par place de texture. Vide : tout est lu
+    /// dans les constantes du dessin.
+    pub spec: Vec<u64>,
 }
+
+/// Genre d'une place de texture, figé dans un programme : tout ce qui n'est pas une taille, un niveau ou une couleur.
+/// `w` : les données de la place (None : pas de texture).
+pub fn frozen(w: Option<&[u32; 24]>) -> u64 {
+    let Some(w) = w else { return 1 << 62 };
+    // Filtre des tranches : sans effet ici ; des niveaux : sans objet s'il n'y en a qu'un.
+    let cf = w[7] & !(16 | if w[3] == 1 { 12 } else { 0 });
+    let sel = (0..4).fold(0, |a, i| a | (w[16 + i] as u64 & 7) << (3 * i));
+    1 << 63 | cf as u64 | (w[4] as u64 & 7) << 24 | (w[5] as u64 & 7) << 27 | sel << 30
+}
+/// Dans le mot de réglages (`flags`) : un seul niveau, une seule tranche.
+pub const ONE_LEVEL: u32 = 1 << 20;
+pub const ONE_SLICE: u32 = 1 << 21;
 impl Link {
     /// Entrées interpolées, dans l'ordre : (registre, drapeaux).
     pub fn varyings(&self) -> Vec<(usize, u8)> {
@@ -188,20 +204,23 @@ fn wrapc(i: i32, n: i32, mode: u32) -> i32 {
     }
     return j;
 }
-fn tfetch(t: texture_2d_array<f32>, s: u32, lvl: u32, x: i32, y: i32, z: i32) -> vec4f {
-    let d = U.v[s]; let c = U.v[s + 1u];
-    let k = i32((c.w >> 16u) & 15u);
-    let xx = wrapc(x, mulk(i32(max(d.x >> lvl, 1u)), k), c.x);
-    let yy = wrapc(y, mulk(i32(max(d.y >> lvl, 1u)), k), c.y);
-    if (xx < 0 || yy < 0 || z < 0 || z >= i32(d.z)) { return bitcast<vec4f>(U.v[s + 3u]); }
+// Réglages d'une place de texture (`cf` drapeaux, `cl` débordements, `e` composantes) : figés dans le programme, ou lus
+// dans les constantes. Une place à un seul niveau ou une seule tranche le dit dans `cf`.
+fn levels(s: u32, cf: u32) -> u32 { return select(U.v[s].w, 1u, (cf & 0x100000u) != 0u); }
+fn slices(s: u32, cf: u32) -> u32 { return select(U.v[s].z, 1u, (cf & 0x200000u) != 0u); }
+fn tfetch(t: texture_2d_array<f32>, s: u32, cf: u32, cl: vec2u, lvl: u32, x: i32, y: i32, z: i32) -> vec4f {
+    let d = U.v[s]; let dz = slices(s, cf);
+    let k = i32((cf >> 16u) & 15u);
+    let xx = wrapc(x, mulk(i32(max(d.x >> lvl, 1u)), k), cl.x);
+    let yy = wrapc(y, mulk(i32(max(d.y >> lvl, 1u)), k), cl.y);
+    if ((cl.x >= 6u && xx < 0) || (cl.y >= 6u && yy < 0) || z < 0 || z >= i32(dz)) { return bitcast<vec4f>(U.v[s + 3u]); }
     return textureLoad(t, vec2i(xx, yy), z, i32(lvl));
 }
 fn ttest(v: vec4f, c: u32, cmp: bool, r: f32) -> vec4f {
     if (!cmp) { return v; }
     return vec4f(select(0.0, 1.0, cmpf((c >> 12u) & 7u, r, v.x)));
 }
-fn tplane(t: texture_2d_array<f32>, s: u32, lvl: u32, u: f32, v: f32, z: i32, lin: bool, cmp: bool, r: f32) -> vec4f {
-    let c = U.v[s + 1u].w;
+fn tplane(t: texture_2d_array<f32>, s: u32, c: u32, cl: vec2u, lvl: u32, u: f32, v: f32, z: i32, lin: bool, cmp: bool, r: f32) -> vec4f {
     // Une seule lecture écrite, en boucle : dépliée, elle fait exploser la compilation des pilotes mobiles.
     let h = select(0.0, 0.5, lin);
     let uu = u - h; let vv = v - h;
@@ -211,7 +230,7 @@ fn tplane(t: texture_2d_array<f32>, s: u32, lvl: u32, u: f32, v: f32, z: i32, li
     let one = dim == 0u || dim == 4u;
     let n = select(1, select(4, 2, one), lin);
     var q = array<vec4f, 4>();
-    for (var i = 0; i < n; i++) { q[i] = ttest(tfetch(t, s, lvl, xi + (i & 1), yi + (i >> 1u), z), c, cmp, r); }
+    for (var i = 0; i < n; i++) { q[i] = ttest(tfetch(t, s, c, cl, lvl, xi + (i & 1), yi + (i >> 1u), z), c, cmp, r); }
     if (!lin) { return q[0]; }
     let fx = floor((uu - x) * 256.0) / 256.0; let fy = floor((vv - y) * 256.0) / 256.0;
     let a = q[0] + (q[1] - q[0]) * fx;
@@ -219,35 +238,34 @@ fn tplane(t: texture_2d_array<f32>, s: u32, lvl: u32, u: f32, v: f32, z: i32, li
     let b = q[2] + (q[3] - q[2]) * fx;
     return a + (b - a) * fy;
 }
-fn tlevel(t: texture_2d_array<f32>, s: u32, level: u32, c: vec3f, raw: u32, off: vec3f, lin: bool, cmp: bool, r: f32) -> vec4f {
-    let d = U.v[s]; let cf = U.v[s + 1u].w; let sl = U.v[s + 5u];
-    let lvl = min(level, d.w - 1u);
+fn tlevel(t: texture_2d_array<f32>, s: u32, cf: u32, cl: vec2u, level: u32, c: vec3f, raw: u32, off: vec3f, lin: bool, cmp: bool, r: f32) -> vec4f {
+    let d = U.v[s]; let sl = U.v[s + 5u]; let dz = slices(s, cf);
+    let lvl = min(level, levels(s, cf) - 1u);
     let k = f32((cf >> 16u) & 15u);
     let lw = f32(max(d.x >> lvl, 1u)); let lh = f32(max(d.y >> lvl, 1u));
     let u = (select(c.x * lw, c.x, (raw & 1u) != 0u) + off.x) * k;
     let v = (select(c.y * lh, c.y, (raw & 2u) != 0u) + off.y) * k;
-    var uu = u; var vv = v; var z = i32(min(sl.z, d.z - 1u));
+    var uu = u; var vv = v; var z = i32(min(sl.z, dz - 1u));
     switch ((cf >> 8u) & 7u) {
         case 3u { uu = (c.x - 1.0) * lw * k; vv = (c.y - 1.0) * lh * k; z = i32(clamp(floor(c.z + 0.5), 0.0, 5.0)); }
-        case 4u { vv = 0.5 * k; z = i32(min(min(u32(max(floor(c.y + 0.5), 0.0)) + sl.z, sl.w), d.z - 1u)); }
-        case 5u, 7u { z = i32(min(min(u32(max(floor(c.z + 0.5), 0.0)) + sl.z, sl.w), d.z - 1u)); }
+        case 4u { vv = 0.5 * k; z = i32(min(min(u32(max(floor(c.y + 0.5), 0.0)) + sl.z, sl.w), dz - 1u)); }
+        case 5u, 7u { z = i32(min(min(u32(max(floor(c.z + 0.5), 0.0)) + sl.z, sl.w), dz - 1u)); }
         case 0u { vv = 0.5 * k; z = 0; }
         default { }
     }
-    return tplane(t, s, lvl, uu, vv, z, lin, cmp, r);
+    return tplane(t, s, cf, cl, lvl, uu, vv, z, lin, cmp, r);
 }
 fn tpick(c: vec4f, k: u32) -> f32 {
     if (k < 4u) { return c[k]; }
     return select(0.0, 1.0, k == 5u);
 }
-fn tsel(c: vec4f, s: u32) -> vec4f {
-    let e = U.v[s + 4u];
+fn tsel(c: vec4f, e: vec4u) -> vec4f {
     return vec4f(tpick(c, e.x), tpick(c, e.y), tpick(c, e.z), tpick(c, e.w));
 }
-fn tsample(t: texture_2d_array<f32>, s: u32, c: vec3f, raw: u32, off: vec3f, lod0: f32, cmp: bool, r: f32) -> vec4f {
-    let d = U.v[s]; let cf = U.v[s + 1u].w; let lo = bitcast<vec4f>(U.v[s + 2u]); let sl = U.v[s + 5u];
+fn tsample(t: texture_2d_array<f32>, s: u32, cf: u32, cl: vec2u, e: vec4u, c: vec3f, raw: u32, off: vec3f, lod0: f32, cmp: bool, r: f32) -> vec4f {
+    let lo = bitcast<vec4f>(U.v[s + 2u]); let sl = U.v[s + 5u];
     let lod = clamp(lod0, lo.x, max(lo.y, lo.x));
-    let nl = f32(d.w - 1u);
+    let nl = f32(levels(s, cf) - 1u);
     let last = min(f32(sl.y), nl); let first = min(f32(sl.x), nl);
     let lin = select((cf & 1u) != 0u, (cf & 2u) != 0u, lod > 0.0);
     let l = clamp(lod + first, first, max(last, first));
@@ -262,13 +280,13 @@ fn tsample(t: texture_2d_array<f32>, s: u32, c: vec3f, raw: u32, off: vec3f, lod
     let n = select(1u, 2u, f != 0.0 && a < last);
     var o = vec4f(0.0);
     for (var i = 0u; i < n; i++) {
-        let y = tlevel(t, s, u32(a) + i, c, raw, off, lin, cmp, r);
+        let y = tlevel(t, s, cf, cl, u32(a) + i, c, raw, off, lin, cmp, r);
         if (i == 0u) { o = y; } else { o = o + (y - o) * f; }
     }
-    return tsel(o, s);
+    return tsel(o, e);
 }
-fn tlod(s: u32, dx: vec3f, dy: vec3f, raw: u32) -> f32 {
-    let d = U.v[s]; let dim = (U.v[s + 1u].w >> 8u) & 7u;
+fn tlod(s: u32, cf: u32, dx: vec3f, dy: vec3f, raw: u32) -> f32 {
+    let d = U.v[s]; let dim = (cf >> 8u) & 7u;
     var n = vec3f(f32(d.x), f32(d.y), 0.0);
     if (dim == 0u || dim == 4u) { n.y = 0.0; }
     let sc = vec3f(select(n.x, 1.0, (raw & 1u) != 0u && n.x != 0.0), select(n.y, 1.0, (raw & 2u) != 0u && n.y != 0.0), 0.0);
@@ -278,37 +296,36 @@ fn tlod(s: u32, dx: vec3f, dy: vec3f, raw: u32) -> f32 {
     return -16.0;
 }
 // LOD d'un échantillon ordinaire : nulle si elle ne change rien.
-fn tauto(s: u32, dx: vec3f, dy: vec3f, raw: u32) -> f32 {
-    let d = U.v[s]; let cf = U.v[s + 1u].w;
-    if ((((cf >> 2u) & 3u) == 0u || d.w == 1u) && ((cf & 1u) != 0u) == ((cf & 2u) != 0u)) { return 0.0; }
-    return tlod(s, dx, dy, raw);
+fn tauto(s: u32, cf: u32, dx: vec3f, dy: vec3f, raw: u32) -> f32 {
+    if ((((cf >> 2u) & 3u) == 0u || levels(s, cf) == 1u) && ((cf & 1u) != 0u) == ((cf & 2u) != 0u)) { return 0.0; }
+    return tlod(s, cf, dx, dy, raw);
 }
-fn tld(t: texture_2d_array<f32>, s: u32, c: vec4i) -> vec4f {
-    let d = U.v[s]; let cf = U.v[s + 1u].w; let sl = U.v[s + 5u];
+fn tld(t: texture_2d_array<f32>, s: u32, cf: u32, e: vec4u, c: vec4i) -> vec4f {
+    let d = U.v[s]; let sl = U.v[s + 5u]; let dz = slices(s, cf);
     let k = i32((cf >> 16u) & 15u);
     let dim = (cf >> 8u) & 7u;
     let lvl = u32(max(c.w, 0)) + sl.x;
-    if (lvl >= d.w) { return tsel(vec4f(0.0), s); }
-    var z = i32(min(sl.z, d.z - 1u));
+    if (lvl >= levels(s, cf)) { return tsel(vec4f(0.0), e); }
+    var z = i32(min(sl.z, dz - 1u));
     if (dim == 4u) { z = c.y + i32(sl.z); }
     if (dim == 5u || dim == 7u) { z = c.z + i32(sl.z); }
     let y = select(c.y, 0, dim == 0u || dim == 4u);
-    if (c.x < 0 || y < 0 || z < 0 || c.x >= i32(max(d.x >> lvl, 1u)) || y >= i32(max(d.y >> lvl, 1u)) || z >= i32(d.z)) { return tsel(vec4f(0.0), s); }
-    return tsel(textureLoad(t, vec2i(mulk(c.x, k) + (k >> 1u), mulk(y, k) + (k >> 1u)), z, i32(lvl)), s);
+    if (c.x < 0 || y < 0 || z < 0 || c.x >= i32(max(d.x >> lvl, 1u)) || y >= i32(max(d.y >> lvl, 1u)) || z >= i32(dz)) { return tsel(vec4f(0.0), e); }
+    return tsel(textureLoad(t, vec2i(mulk(c.x, k) + (k >> 1u), mulk(y, k) + (k >> 1u)), z, i32(lvl)), e);
 }
 fn tinfo(s: u32, l: u32) -> vec4u {
     let d = U.v[s];
     let lvl = min(l, d.w - 1u);
     return vec4u(max(d.x >> lvl, 1u), max(d.y >> lvl, 1u), d.z, d.w);
 }
-fn tfetch4(t: texture_2d_array<f32>, s: u32, c: vec3f, raw: u32, off: vec3f) -> vec4f {
-    let d = U.v[s]; let cf = U.v[s + 1u].w;
+fn tfetch4(t: texture_2d_array<f32>, s: u32, cf: u32, cl: vec2u, e: vec4u, c: vec3f, raw: u32, off: vec3f) -> vec4f {
+    let d = U.v[s];
     let k = f32((cf >> 16u) & 15u);
     let u = (select(c.x * f32(d.x), c.x, (raw & 1u) != 0u) + off.x) * k - 0.5;
     let v = (select(c.y * f32(d.y), c.y, (raw & 2u) != 0u) + off.y) * k - 0.5;
     let x = i32(floor(u)); let y = i32(floor(v));
     let z = select(0, i32(c.z + 0.5), ((cf >> 8u) & 7u) == 5u);
-    return vec4f(tsel(tfetch(t, s, 0u, x, y + 1, z), s).x, tsel(tfetch(t, s, 0u, x + 1, y + 1, z), s).x, tsel(tfetch(t, s, 0u, x + 1, y, z), s).x, tsel(tfetch(t, s, 0u, x, y, z), s).x);
+    return vec4f(tsel(tfetch(t, s, cf, cl, 0u, x, y + 1, z), e).x, tsel(tfetch(t, s, cf, cl, 0u, x + 1, y + 1, z), e).x, tsel(tfetch(t, s, cf, cl, 0u, x + 1, y, z), e).x, tsel(tfetch(t, s, cf, cl, 0u, x, y, z), e).x);
 }
 "#;
 
@@ -317,6 +334,7 @@ const CH: [&str; 4] = ["x", "y", "z", "w"];
 struct Tr<'a> {
     p: &'a Program,
     l: &'a Layout,
+    spec: &'a [u64],
     o: String,
     /// Le masque vaut vrai à coup sûr (début du programme, hors de toute branche).
     all: bool,
@@ -648,18 +666,27 @@ impl Tr<'_> {
             let tx = format!("T{}", self.l.texs.iter().position(|x| *x == t.resource).unwrap_or(0));
             let raw = (t.raw[0] as u32) | (t.raw[1] as u32) << 1 | (t.raw[2] as u32) << 2;
             let off = format!("vec3f({:?}, {:?}, {:?})", t.off[0] as f32 * 0.5, t.off[1] as f32 * 0.5, t.off[2] as f32 * 0.5);
+            // Réglages de la place : figés, ou lus dans les constantes.
+            let sp = self.spec.get(slot as usize + 1).copied();
+            let (cf, cl, sw) = match sp {
+                Some(v) => {
+                    let b = |at: u32| v >> at & 7;
+                    (format!("0x{:X}u", v & 0xFF_FFFF), format!("vec2u({}u, {}u)", b(24), b(27)), format!("vec4u({}u, {}u, {}u, {}u)", b(30), b(33), b(36), b(39)))
+                }
+                None => (format!("U.v[{s} + 1u].w"), format!("U.v[{s} + 1u].xy"), format!("U.v[{s} + 4u]")),
+            };
             let e = match t.op {
-                3 => format!("bitcast<vec4u>(tld({tx}, {s}, vec4i(S(ti.x) + {}, S(ti.y) + {}, S(ti.z), S(ti.w))))", t.off[0] / 2, t.off[1] / 2),
+                3 => format!("bitcast<vec4u>(tld({tx}, {s}, {cf}, {sw}, vec4i(S(ti.x) + {}, S(ti.y) + {}, S(ti.z), S(ti.w))))", t.off[0] / 2, t.off[1] / 2),
                 4 => format!("tinfo({s}, ti.x)"),
                 6 => format!("bitcast<vec4u>(vec4f(max(lod, 0.0), lod, 0.0, 0.0))"),
-                15 => format!("bitcast<vec4u>(tfetch4({tx}, {s}, tf.xyz, {raw}u, {off}))"),
+                15 => format!("bitcast<vec4u>(tfetch4({tx}, {s}, {cf}, {cl}, {sw}, tf.xyz, {raw}u, {off}))"),
                 _ => {
                     let kind = t.op & 7;
                     let mut lod = match kind {
                         1 | 5 => "tf.w".to_string(),
                         3 | 7 => "0.0".to_string(),
-                        4 | 6 => format!("tlod({s}, grad0, grad1, {raw}u)"),
-                        _ => format!("tauto({s}, dpdx(tf.xyz), dpdy(tf.xyz), {raw}u)"),
+                        4 | 6 => format!("tlod({s}, {cf}, grad0, grad1, {raw}u)"),
+                        _ => format!("tauto({s}, {cf}, dpdx(tf.xyz), dpdy(tf.xyz), {raw}u)"),
                     };
                     if matches!(kind, 2 | 6) {
                         lod = format!("({lod} + tf.w)");
@@ -667,14 +694,18 @@ impl Tr<'_> {
                     if kind & 3 != 3 {
                         lod = format!("({lod} + {:?} + F(U.v[{s} + 2u].z))", t.bias as f32 / 16.0);
                     }
-                    format!("bitcast<vec4u>(tsample({tx}, {s}, tf.xyz, {raw}u, {off}, {lod}, {}, tf.w))", t.op & 8 != 0)
+                    format!("bitcast<vec4u>(tsample({tx}, {s}, {cf}, {cl}, {sw}, tf.xyz, {raw}u, {off}, {lod}, {}, tf.w))", t.op & 8 != 0)
                 }
             };
             if t.op == 6 {
-                let _ = writeln!(self.o, "let lod = tlod({s}, dpdx(tf.xyz), dpdy(tf.xyz), {raw}u);");
+                let _ = writeln!(self.o, "let lod = tlod({s}, {cf}, dpdx(tf.xyz), dpdy(tf.xyz), {raw}u);");
             }
             // Texture absente : noir opaque, sans sélection.
-            let _ = writeln!(self.o, "var to = vec4u(0u, 0u, 0u, 0x3F800000u);\nif (U.v[{s}].w != 0u) {{ to = {e}; }}");
+            let _ = match sp {
+                Some(v) if v >> 62 & 1 != 0 => writeln!(self.o, "let to = vec4u(0u, 0u, 0u, 0x3F800000u);"),
+                Some(_) => writeln!(self.o, "let to = {e};"),
+                None => writeln!(self.o, "var to = vec4u(0u, 0u, 0u, 0x3F800000u);\nif (U.v[{s}].w != 0u) {{ to = {e}; }}"),
+            };
         }
         let m = self.mask();
         let d = t.dst.min(self.regs - 1);
@@ -922,7 +953,7 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
     if let Some((r, c)) = k.face {
         let _ = writeln!(o, "R[{r}].{} = select(0xBF800000u, 0x3F800000u, ff);", CH[(c & 3) as usize]);
     }
-    let mut t = Tr { p, l, o: String::new(), all: true, depth: 0, id: 0, ops: 0, err: None, regs, exec_at: 0, sp: 0, sp_max: 0 };
+    let mut t = Tr { p, l, spec: &k.spec, o: String::new(), all: true, depth: 0, id: 0, ops: 0, err: None, regs, exec_at: 0, sp: 0, sp_max: 0 };
     t.block(0);
     if let Some(e) = t.err {
         return Err(e);
@@ -935,7 +966,8 @@ pub fn module(p: Option<&Program>, l: &Layout, k: &Link) -> Result<String, Strin
         let _ = writeln!(o, "if (killed) {{ discard; }}");
     }
     if k.alpha {
-        let _ = writeln!(o, "if (!cmpf(U.v[0].y, F(col[0].w), F(U.v[0].x))) {{ discard; }}");
+        let func = k.spec.first().map_or("U.v[0].y".to_string(), |f| format!("{f}u"));
+        let _ = writeln!(o, "if (!cmpf({func}, F(col[0].w), F(U.v[0].x))) {{ discard; }}");
     }
     if void {
         let _ = writeln!(o, "}}");

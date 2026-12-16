@@ -204,11 +204,16 @@ struct P { src: vec2u, dst: vec2u, org: vec2u, mode: u32, pad: u32 }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0.0, 1.0);
 }
+// a / b : quotient approché puis corrigé (les divisions entières sont longues sur les puces mobiles).
+fn quot(a: vec2u, b: vec2u) -> vec2u {
+    let e = vec2u(vec2f(a) / vec2f(b)); let m = e * b;
+    return select(e + select(vec2u(0u), vec2u(1u), a - m >= b), e - vec2u(1u), m > a);
+}
 // Texel de la source pour ce pixel : mode 0 par les centres (changement d'échelle), 1 par les coins (comme `blit`).
 fn at(pos: vec4f) -> vec2u {
     let q = vec2u(pos.xy) - p.org;
-    if (p.mode == 1u) { return min(q * p.src / p.dst, p.src - vec2u(1u)); }
-    return min((2u * q + vec2u(1u)) * p.src / (2u * p.dst), p.src - vec2u(1u));
+    let c = p.mode != 1u;
+    return min(quot(select(q, 2u * q + vec2u(1u), c) * p.src, select(p.dst, 2u * p.dst, c)), p.src - vec2u(1u));
 }
 @group(0) @binding(1) var ct: texture_2d<f32>;
 @fragment fn blit(@builtin(position) pos: vec4f) -> @location(0) vec4f {

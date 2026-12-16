@@ -136,6 +136,8 @@ struct PlanFixed {
     key: pipes::Key,
     lay: Arc<Layout>,
     pipe: wgpu::RenderPipeline,
+    /// Programme définitif (sinon : le général, en attendant celui des réglages figés).
+    fin: bool,
     sref: u32,
     dims: (u32, u32),
 }
@@ -1497,15 +1499,29 @@ impl Gpu {
                 info.push(None);
             }
         }
+        let freeze = self.hw.as_ref().unwrap().pipes.freeze;
+        let mut spec = Vec::new();
+        if freeze {
+            spec.reserve(lay.slots.len() + 1);
+            spec.push(func as u64);
+        }
         for (n, &(res, smp)) in lay.slots.iter().enumerate() {
             let k = lay.texs.iter().position(|x| *x == res).unwrap_or(0);
-            let Some((t, dim, r)) = &info[k] else { continue };
+            let Some((t, dim, r)) = &info[k] else {
+                if freeze {
+                    spec.push(wgsl::frozen(None));
+                }
+                continue;
+            };
             let d = Desc::from_regs(r);
             let s = b.samplers.get(smp as usize).copied().unwrap_or_default();
             let at = ((wgsl::SLOTS + wgsl::SLOT * n as u32) * 4) as usize;
-            let flags = s.mag as u32 | (s.min as u32) << 1 | (s.mip & 3) << 2 | (s.zfilter as u32) << 4 | (dim & 7) << 8 | (s.compare & 7) << 12 | t.k << 16;
+            let flags = s.mag as u32 | (s.min as u32) << 1 | (s.mip & 3) << 2 | (s.zfilter as u32) << 4 | (dim & 7) << 8 | (s.compare & 7) << 12 | t.k << 16 | if t.levels == 1 { wgsl::ONE_LEVEL } else { 0 } | if t.d == 1 { wgsl::ONE_SLICE } else { 0 };
             let w: [u32; 24] = [t.w, t.h, t.d, t.levels, s.clamp[0], s.clamp[1], s.clamp[2], flags, s.lod[0].to_bits(), s.lod[1].to_bits(), s.lod[2].to_bits(), 0, s.border[0].to_bits(), s.border[1].to_bits(), s.border[2].to_bits(), s.border[3].to_bits(), r[4] >> 16 & 7, r[4] >> 19 & 7, r[4] >> 22 & 7, r[4] >> 25 & 7, d.level.0, d.level.1, d.slice.0, d.slice.1];
             uni[at..at + 24].copy_from_slice(&w);
+            if freeze {
+                spec.push(wgsl::frozen(Some(&w)));
+            }
         }
         let at = lay.cfile_at as usize * 4;
         for (i, v) in b.cfile.iter().take(lay.cfile as usize * 4).enumerate() {
@@ -1532,10 +1548,15 @@ impl Gpu {
             return Err("texture prise à la cible du dessin".into());
         }
         let fixed = match fixed {
-            Ok(x) => x,
-            Err((key, _, sref, dims)) => {
-                let pipe = self.hw.as_mut().unwrap().pipes.get(&key, st.ps.as_ref(), &lay)?;
-                Arc::new(PlanFixed { key, lay, pipe, sref, dims })
+            Ok(x) if x.fin && x.key.link.spec == spec => x,
+            x => {
+                let (mut key, sref, dims) = match x {
+                    Ok(x) => (x.key.clone(), x.sref, x.dims),
+                    Err((key, _, sref, dims)) => (key, sref, dims),
+                };
+                key.link.spec = spec;
+                let (pipe, fin) = self.hw.as_mut().unwrap().pipes.best(&key, st.ps.as_ref(), &lay)?;
+                Arc::new(PlanFixed { key, lay, pipe, fin, sref, dims })
             }
         };
         Ok(HwPlan { colors: cs, depth: ds, fixed, sh: st.ps.clone(), texs, uni })
@@ -1593,7 +1614,7 @@ impl Gpu {
             Some(_) => wgsl::IN_PARAM | if i.flat { wgsl::IN_FLAT } else { 0 } | if i.linear { wgsl::IN_LINEAR } else { 0 },
             None => defaults.iter().position(|d| *d == i.default).unwrap_or(0) as u8,
         }).collect();
-        let link = Link { inputs, pos_gpr: st.pos_gpr.map(|r| (r & 127) as u8), face: st.face.map(|(r, c)| ((r & 127) as u8, (c & 3) as u8)), outs, alpha: st.alpha.is_some(), zmode: if st.z_export { 2 } else { 0 } };
+        let link = Link { inputs, pos_gpr: st.pos_gpr.map(|r| (r & 127) as u8), face: st.face.map(|(r, c)| ((r & 127) as u8, (c & 3) as u8)), outs, alpha: st.alpha.is_some(), zmode: if st.z_export { 2 } else { 0 }, spec: Vec::new() };
         if link.varyings().len() > 14 {
             return Err("trop d'entrées interpolées".into());
         }
@@ -1613,8 +1634,8 @@ impl Gpu {
         let mut pipe = fixed.pipe.clone();
         if key.link.zmode == 0 && d.tris.iter().any(|t| (0..3).any(|j| !(z_of(t, j) >= lo && z_of(t, j) <= hi))) {
             key.to_mut().link.zmode = 1;
-            pipe = match hw.pipes.get(&key, plan.sh.as_ref(), &fixed.lay) {
-                Ok(p) => p,
+            pipe = match hw.pipes.best(&key, plan.sh.as_ref(), &fixed.lay) {
+                Ok((p, _)) => p,
                 Err(_) => return,
             };
         }

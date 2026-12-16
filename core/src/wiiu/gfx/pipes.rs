@@ -104,6 +104,8 @@ struct Work {
     map: HashMap<Key, Slot>,
     queue: VecDeque<Job>,
     modules: HashMap<(u64, Link), wgpu::ShaderModule>,
+    /// Programmes figés demandés, par programme général (`spec` vide).
+    frozen: HashMap<Key, u32>,
     stop: bool,
     fresh: usize,
     seconds: f64,
@@ -124,6 +126,8 @@ struct Shared {
 pub struct Pipes {
     s: Arc<Shared>,
     cache_path: Option<PathBuf>,
+    /// Réglages des textures figés dans les programmes (`WIIU_GPU_SPEC=0` : non).
+    pub freeze: bool,
     pub waits: u64,
     pub wait_time: f64,
 }
@@ -220,20 +224,15 @@ impl Pipes {
                 s.done.notify_all();
             });
         }
-        Pipes { s, cache_path, waits: 0, wait_time: 0.0 }
+        Pipes { s, cache_path, freeze: !std::env::var("WIIU_GPU_SPEC").is_ok_and(|v| v == "0"), waits: 0, wait_time: 0.0 }
     }
 
-    /// Demande sans attendre (programmes de la liste gardée).
-    pub fn ask(&self, k: &Key, sh: Option<&Arc<Shader>>, lay: &Arc<Layout>, first: bool) {
-        let mut w = self.s.w.lock().unwrap();
-        Self::ask_locked(&self.s, &mut w, k, sh.cloned(), lay, first, true);
-    }
-    fn ask_locked(s: &Shared, w: &mut Work, k: &Key, p: Option<Arc<Shader>>, lay: &Arc<Layout>, first: bool, fresh: bool) {
+    fn ask_locked(s: &Shared, w: &mut Work, k: &Key, p: Option<Arc<Shader>>, lay: &Arc<Layout>, first: bool) {
         if w.map.contains_key(k) {
             return;
         }
         w.map.insert(k.clone(), Slot::Pending);
-        w.fresh += fresh as usize;
+        w.fresh += 1;
         let job = (k.clone(), p, lay.clone());
         if first {
             w.queue.push_front(job);
@@ -243,8 +242,45 @@ impl Pipes {
         s.start.notify_one();
     }
 
+    /// Programme d'un réglage, et s'il est définitif. Le programme figé n'est attendu que si le programme général manque
+    /// aussi : celui-ci, compilé dès le deuxième réglage d'un même nuanceur, sert entre-temps (mêmes pixels).
+    pub fn best(&mut self, k: &Key, sh: Option<&Arc<Shader>>, lay: &Arc<Layout>) -> Result<(wgpu::RenderPipeline, bool), String> {
+        if k.link.spec.is_empty() {
+            return self.get(k, sh, lay).map(|p| (p, true));
+        }
+        let mut any = k.clone();
+        any.link.spec.clear();
+        {
+            let mut g = self.s.w.lock().unwrap();
+            let w = &mut *g;
+            match w.map.get(k) {
+                Some(Slot::Ready(p)) => return Ok((p.clone(), true)),
+                Some(Slot::Failed(_)) => {
+                    drop(g);
+                    return self.get(&any, sh, lay).map(|p| (p, true));
+                }
+                Some(Slot::Pending) => {}
+                None => {
+                    Self::ask_locked(&self.s, w, k, sh.cloned(), lay, true);
+                    let n = w.frozen.entry(any.clone()).or_insert(0);
+                    *n += 1;
+                    if *n == 2 {
+                        Self::ask_locked(&self.s, w, &any, sh.cloned(), lay, false);
+                    }
+                }
+            }
+            if let Some(Slot::Ready(p)) = w.map.get(&any) {
+                return Ok((p.clone(), false));
+            }
+        }
+        match self.get(k, sh, lay) {
+            Ok(p) => Ok((p, true)),
+            Err(_) => self.get(&any, sh, lay).map(|p| (p, true)),
+        }
+    }
+
     /// Programme du réglage ; attend sa compilation. Err : refusé (le dessin logiciel prend le relais).
-    pub fn get(&mut self, k: &Key, sh: Option<&Arc<Shader>>, lay: &Arc<Layout>) -> Result<wgpu::RenderPipeline, String> {
+    fn get(&mut self, k: &Key, sh: Option<&Arc<Shader>>, lay: &Arc<Layout>) -> Result<wgpu::RenderPipeline, String> {
         let mut w = self.s.w.lock().unwrap();
         match w.map.get(k) {
             Some(Slot::Ready(p)) => return Ok(p.clone()),
@@ -256,7 +292,7 @@ impl Pipes {
                     w.queue.push_front(q);
                 }
             }
-            None => Self::ask_locked(&self.s, &mut w, k, sh.cloned(), lay, true, true),
+            None => Self::ask_locked(&self.s, &mut w, k, sh.cloned(), lay, true),
         }
         self.waits += 1;
         let t = std::time::Instant::now();
