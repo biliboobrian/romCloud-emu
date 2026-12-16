@@ -108,6 +108,16 @@ pub fn make_isa_opt(opt: &str) -> Result<OwnedTargetIsa, String> {
 }
 
 /// Blocs traduits d'un jeu.
+/// Code machine d'une fonction, sans le placer en mémoire (possible depuis n'importe quel fil).
+pub fn emit(isa: &dyn cranelift_codegen::isa::TargetIsa, func: Function) -> Result<Vec<u8>, String> {
+    let mut ctx = Context::for_function(func);
+    let code = ctx.compile(isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
+    if !code.buffer.relocs().is_empty() {
+        return Err("code avec relocalisations".into());
+    }
+    Ok(code.code_buffer().to_vec())
+}
+
 pub struct Jit {
     pub isa: OwnedTargetIsa,
     memory: ExecMemory,
@@ -118,7 +128,7 @@ pub struct Jit {
     unsaved: usize,
     cache_dir: Option<PathBuf>,
     /// Empreinte du jeu : un cache fait pour un autre fichier est ignoré.
-    rom_hash: u64,
+    pub rom_hash: u64,
     pub compiled: u64,
     pub loaded: u64,
     /// Blocs que le traducteur a refusés (exécutés par l'interpréteur).
@@ -186,12 +196,7 @@ impl Jit {
     /// Comme `compile_with` (sans le cache générique) ; rend aussi le code, pour un cache propre au
     /// système (Nintendo 64 : code en mémoire vive, repris d'après son contenu).
     pub fn compile_code(&mut self, key: u32, func: Function) -> Result<(BlockFn, Vec<u8>), String> {
-        let mut ctx = Context::for_function(func);
-        let code = ctx.compile(&*self.isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
-        if !code.buffer.relocs().is_empty() {
-            return Err("code avec relocalisations".into());
-        }
-        let bytes = code.code_buffer().to_vec();
+        let bytes = emit(&*self.isa, func)?;
         let f = self.install(key, &bytes)?;
         self.compiled += 1;
         Ok((f, bytes))

@@ -159,7 +159,7 @@ fn idle_func(isa: &dyn TargetIsa, start: u64) -> Function {
 }
 
 /// Instruction de saut (avec créneau de retard).
-fn is_branch(op: u32) -> bool {
+pub(super) fn is_branch(op: u32) -> bool {
     match op >> 26 {
         0 => matches!(op & 63, 8 | 9),
         1 => matches!((op >> 16) & 31, 0..=3 | 16..=19),

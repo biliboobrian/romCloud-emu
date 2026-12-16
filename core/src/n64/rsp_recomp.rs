@@ -143,7 +143,7 @@ pub fn build(isa: &dyn TargetIsa, code: &dyn Fn(u32) -> u32, start: u32, limit: 
     Built { func, instructions: count as usize }
 }
 
-fn is_branch(op: u32) -> bool {
+pub(super) fn is_branch(op: u32) -> bool {
     match op >> 26 {
         0 => matches!(op & 63, 8 | 9),
         1 => matches!((op >> 16) & 31, 0 | 1 | 16 | 17),

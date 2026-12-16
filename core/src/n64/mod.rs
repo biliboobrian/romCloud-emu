@@ -3,6 +3,7 @@
 //! Étape 1 : le processeur passe par son interpréteur de référence, uniquement dans l'outil en ligne de
 //! commande (le système n'est pas encore proposé dans l'application) ; viendront ensuite le recompilateur
 //! du VR4300 (vérifié contre l'interpréteur), celui du RSP, et le RDP.
+mod ahead;
 pub mod bus;
 pub mod gfx_lights;
 pub mod recomp;
@@ -51,8 +52,7 @@ pub struct N64 {
     retired: HashMap<u32, Vec<(BlockFn, u32, u64)>>,
     /// Code traduit à garder dans le dossier du jeu (repris d'une partie à l'autre d'après son contenu) :
     /// VR4300 (clé, longueur, empreinte, code), RSP (adresse, mots lus, code) ; nouveaux depuis l'écriture.
-    code_vr: Vec<(u32, u32, u64, Vec<u8>)>,
-    code_rsp: Vec<(u32, Vec<u32>, Vec<u8>)>,
+    code_kept: CodeKept,
     code_unsaved: bool,
     /// Premier et dernier blocs traduits pas encore écrits : le fichier du code est aussi écrit pendant la
     /// partie (3 s sans bloc nouveau, 30 s au plus) ; un arrêt brutal le perdait.
@@ -71,7 +71,6 @@ pub struct N64 {
     /// Blocs du TLB connus par leur contenu (PC, adresse physique | mode, créneau) → (fonction, longueur,
     /// empreinte, mot du créneau) : repris sans retraduction (même partie ou partie précédente).
     tlb_retired: HashMap<(u32, u32, u32), Vec<(BlockFn, u32, u64, u32)>>,
-    code_tlb: Vec<((u32, u32, u32), u32, u64, u32, Vec<u8>)>,
     /// Cache direct des blocs du RSP pour le microcode courant : fonction par adresse (0 : vide).
     fast_rsp: Vec<usize>,
     /// Blocs qui sont des boucles d'attente (adresse de la fonction).
@@ -140,6 +139,8 @@ pub struct N64 {
     t_compile: std::time::Duration,
     compiled: u64,
     reused: u64,
+    /// Blocs traduits d'avance par d'autres fils (N64_AHEAD=0 : non).
+    ahead: Option<ahead::Ahead>,
 }
 
 /// Remet la cartouche dans l'ordre des octets de la console (.z64) depuis .v64 (octets échangés) ou .n64
@@ -350,6 +351,52 @@ fn vi_cpu_frame(rdram: &[u8], origin: u32, bpp: u32, fb_w: u32, w: u32, h: u32) 
     }
     (frame, w, h)
 }
+/// Code traduit gardé pour les parties suivantes (clé, longueur, empreinte du code du jeu, code machine).
+#[derive(Default, Clone)]
+struct CodeKept {
+    vr: Vec<(u32, u32, u64, std::sync::Arc<[u8]>)>,
+    rsp: Vec<(u32, Vec<u32>, std::sync::Arc<[u8]>)>,
+    tlb: Vec<((u32, u32, u32), u32, u64, u32, std::sync::Arc<[u8]>)>,
+}
+
+impl CodeKept {
+    /// Contenu du fichier du code traduit.
+    fn image(&self, rom: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&N64::code_build().to_le_bytes());
+        out.extend_from_slice(&rom.to_le_bytes());
+        out.extend_from_slice(&(self.vr.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.rsp.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.tlb.len() as u32).to_le_bytes());
+        for (key, len, h, code) in &self.vr {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        for (pc, words, code) in &self.rsp {
+            out.extend_from_slice(&pc.to_le_bytes());
+            out.extend_from_slice(&(words.len() as u32).to_le_bytes());
+            for w in words {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        for (tk, len, h, sw, code) in &self.tlb {
+            for v in [tk.0, tk.1, tk.2, *len] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.extend_from_slice(&h.to_le_bytes());
+            out.extend_from_slice(&sw.to_le_bytes());
+            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+            out.extend_from_slice(code);
+        }
+        out
+    }
+}
+
 type GpuShared = std::sync::Arc<std::sync::Mutex<rdp_gpu::GpuRdp>>;
 
 /// RDP sur un autre cœur : il lit les listes de commandes et prépare les primitives pour le processeur
@@ -494,8 +541,7 @@ impl N64 {
             page_blocks: HashMap::new(),
             block_info: HashMap::new(),
             retired: HashMap::new(),
-            code_vr: Vec::new(),
-            code_rsp: Vec::new(),
+            code_kept: CodeKept::default(),
             code_unsaved: false,
             code_new_at: None,
             tlb_blocks: HashMap::new(),
@@ -505,7 +551,6 @@ impl N64 {
             fast_blocks: vec![(1, false, 0); 1 << 16],
             fast_tlb: vec![(1, false, 0, 0); 1 << 12],
             tlb_retired: HashMap::new(),
-            code_tlb: Vec::new(),
             fast_rsp: vec![0; 1024],
             next_tlb_key: 0x6000_0000,
             rsp_blocks: HashMap::new(),
@@ -555,6 +600,7 @@ impl N64 {
             prof_hist: HashMap::new(),
             t_compile: Default::default(),
             reused: 0,
+            ahead: None,
             compiled: 0,
         });
         if recompile {
@@ -562,6 +608,9 @@ impl N64 {
             // vite (moins d'à-coups quand du code nouveau arrive).
             n.jit = Some(Jit::with_opt(dir, crate::jit::hash(&n.bus.rom), "none")?);
             n.load_code();
+            if std::env::var("N64_AHEAD").as_deref() != Ok("0") {
+                n.ahead = n.jit.as_ref().map(|j| ahead::Ahead::new(&j.isa));
+            }
         }
         let h = &mut n.cpu.helpers;
         h[recomp::H_LOAD] = h_load as *const () as usize;
@@ -789,29 +838,163 @@ impl N64 {
                         }
                     }
                 }
+                let ready = self.rsp_ahead(pc);
                 let jit = self.jit.as_mut().unwrap();
                 let imem = &self.bus.imem;
-                let code = |a: u32| {
-                    let i = (a & 0xFFC) as usize;
-                    u32::from_be_bytes([imem[i], imem[i + 1], imem[i + 2], imem[i + 3]])
-                };
-                let built = rsp_recomp::build(&*jit.isa, &code, pc, rsp_recomp::MAX_INSTRUCTIONS);
+                let code = |a: u32| word(imem, a);
                 let key = self.next_rsp_key;
                 self.next_rsp_key += 1;
-                let (f, bytes) = match jit.compile_code(key, built.func) {
-                    Ok(f) => f,
-                    Err(e) => panic!("RSP : bloc {pc:03X} non traduit : {e}"),
+                let (f, bytes, instructions) = match ready {
+                    Some(d) => {
+                        let f = jit.place(&d.bytes).unwrap_or_else(|e| panic!("RSP : bloc {pc:03X} non placé : {e}"));
+                        jit.insert(key, f);
+                        (f, d.bytes, d.len)
+                    }
+                    None => {
+                        let built = rsp_recomp::build(&*jit.isa, &code, pc, rsp_recomp::MAX_INSTRUCTIONS);
+                        match jit.compile_code(key, built.func) {
+                            Ok((f, b)) => (f, b, built.instructions as u32),
+                            Err(e) => panic!("RSP : bloc {pc:03X} non traduit : {e}"),
+                        }
+                    }
                 };
                 self.rsp_blocks.insert((self.imem_hash, pc), f);
                 // Mots lus par le bloc (créneau de retard compris).
-                let words: Vec<u32> = (0..built.instructions as u32 + 1).map(|i| word(&self.bus.imem, pc + 4 * i)).collect();
-                self.code_rsp.push((pc, words.clone(), bytes));
+                let words: Vec<u32> = (0..instructions + 1).map(|i| word(&self.bus.imem, pc + 4 * i)).collect();
+                self.code_kept.rsp.push((pc, words.clone(), bytes.into()));
                 self.code_unsaved = true;
                 self.note_new_code();
                 self.rsp_by_code.entry(pc).or_default().push((words, f));
                 f
             }
         }
+    }
+
+    /// Bloc du RSP traduit d'avance ; sinon tous ceux que le microcode peut atteindre depuis celui-ci sont
+    /// demandés (les suivants seront prêts, ou presque).
+    fn rsp_ahead(&mut self, pc: u32) -> Option<ahead::Done> {
+        let ahead = self.ahead.as_mut()?;
+        let imem = &self.bus.imem;
+        let code = |a: u32| {
+            let i = (a & 0xFFC) as usize;
+            u32::from_be_bytes([imem[i], imem[i + 1], imem[i + 2], imem[i + 3]])
+        };
+        let (words, next) = ahead::scan_rsp(&code, pc);
+        if let Some(d) = ahead.take(ahead::key(ahead::rsp_tag(pc), &words), &words) {
+            return Some(d);
+        }
+        let mut seen = [false; 1024];
+        seen[(pc >> 2) as usize] = true;
+        let mut todo: std::collections::VecDeque<u32> = next.into_iter().flatten().collect();
+        let mut jobs = Vec::new();
+        while let Some(pc) = todo.pop_front() {
+            if std::mem::replace(&mut seen[(pc >> 2) as usize], true) {
+                continue;
+            }
+            let (words, next) = ahead::scan_rsp(&code, pc);
+            todo.extend(next.into_iter().flatten());
+            let known = self.rsp_blocks.contains_key(&(self.imem_hash, pc))
+                || self.rsp_by_code.get(&pc).is_some_and(|l| l.iter().any(|(w, _)| w.iter().enumerate().all(|(i, &w)| code(pc + 4 * i as u32) == w)));
+            if !known {
+                jobs.push((1, ahead::key(ahead::rsp_tag(pc), &words), words));
+            }
+        }
+        ahead.submit(jobs);
+        None
+    }
+
+    /// Bloc du VR4300 en `va` : empreinte, mots, suites et adresse physique ; None s'il n'est pas traduisible
+    /// d'avance (hors de la RDRAM, créneau de retard sur une autre page du TLB, mémoire vide).
+    fn peek_block(&self, va: u32, fr: bool) -> Option<(ahead::Key, Vec<u32>, [Option<u32>; 2], u32)> {
+        if va & 3 != 0 {
+            return None;
+        }
+        let paddr = self.cpu.translate_quiet(va, false).ok()?;
+        let direct = matches!(va >> 29, 4 | 5);
+        if paddr as usize + 4 * recomp::MAX_INSTRUCTIONS + 4 > bus::RDRAM_SIZE || (!direct && va & 0xFFF == 0xFFC) {
+            return None;
+        }
+        let bus = &self.bus;
+        let (words, next) = ahead::scan_vr(&|a| bus.code_word(paddr.wrapping_add(a.wrapping_sub(va))), va);
+        if words.iter().all(|&w| w == 0) {
+            return None;
+        }
+        Some((ahead::key(ahead::vr_tag(va, fr), &words), words, next, paddr))
+    }
+
+    /// Bloc déjà traduit (en service, ou gardé d'avant avec le même contenu).
+    fn block_known(&self, va: u32, paddr: u32, fr: bool) -> bool {
+        let pk = paddr | if fr { 0x4000_0000 } else { 0 };
+        if matches!(va >> 29, 4 | 5) {
+            self.jit.as_ref().is_some_and(|j| j.get(pk).is_some())
+                || self.retired.get(&pk).is_some_and(|l| l.iter().any(|&(_, len, h)| crate::jit::hash_fast(&self.bus.rdram[paddr as usize..(paddr + len) as usize]) == h))
+        } else {
+            self.tlb_blocks.contains_key(&(va, pk, 0))
+                || self.tlb_retired.get(&(va, pk, 0)).is_some_and(|l| l.iter().any(|&(_, len, h, sw)| Self::tlb_content(&self.bus, paddr, 0, len) == Some((h, sw))))
+        }
+    }
+
+    /// Blocs du VR4300 atteignables depuis `from` (ou laissés plus tôt), au plus `budget` regardés, demandés
+    /// d'avance s'ils ne sont pas déjà traduits ; le reste est gardé pour les images suivantes.
+    fn explore(&mut self, from: Option<[Option<u32>; 2]>, fr: bool, budget: usize) {
+        let Some(mut ahead) = self.ahead.take() else { return };
+        let mut todo: std::collections::VecDeque<(u32, u8)> = match from {
+            Some(n) => n.into_iter().flatten().map(|a| (a, ahead::REACH)).collect(),
+            None => std::mem::take(&mut ahead.later),
+        };
+        let mut jobs = Vec::new();
+        for _ in 0..budget {
+            let Some((va, depth)) = todo.pop_front() else { break };
+            let Some((k, words, next, paddr)) = self.peek_block(va, fr) else { continue };
+            if !ahead.visit(k, depth) {
+                continue;
+            }
+            if depth > 0 {
+                todo.extend(next.into_iter().flatten().map(|a| (a, depth - 1)));
+            }
+            if !self.block_known(va, paddr, fr) {
+                jobs.push((ahead::REACH - depth, k, words));
+            }
+        }
+        if ahead.later.len() < 50_000 {
+            ahead.later.extend(todo);
+        }
+        ahead.submit(jobs);
+        self.ahead = Some(ahead);
+    }
+
+    /// Fonctions que le jeu n'a pas encore appelées, cherchées dans la RDRAM par leur première instruction
+    /// (ADDIU SP, SP, -n) et traduites d'avance en dernier : OoT en appelle beaucoup par des tables, que
+    /// `explore` ne peut pas suivre. Une portion par image, et seulement tant que du code nouveau arrive.
+    fn sweep(&mut self, fr: bool) {
+        let Some(mut ahead) = self.ahead.take() else { return };
+        let n = ahead.sweep_left.min(512 << 10);
+        ahead.sweep_left -= n;
+        for _ in 0..n / 4 {
+            let at = ahead.sweep_at;
+            ahead.sweep_at = (at + 4) % bus::RDRAM_SIZE;
+            let d = &self.bus.rdram;
+            if d[at] == 0x27 && d[at + 1] == 0xBD && d[at + 2] & 0x80 != 0 && d[at + 3] & 7 == 0 {
+                ahead.found.push_back(0x8000_0000 | at as u32);
+            }
+        }
+        let mut jobs = Vec::new();
+        if !ahead.found.is_empty() && ahead.waiting() < 2000 {
+            for _ in 0..2000 {
+                let Some(va) = ahead.found.pop_front() else { break };
+                let Some((k, words, next, paddr)) = self.peek_block(va, fr) else { continue };
+                if !ahead.see(k) {
+                    continue;
+                }
+                // (Le corps d'une fonction avant la suivante.)
+                next.into_iter().rev().flatten().for_each(|a| ahead.found.push_front(a));
+                if !self.block_known(va, paddr, fr) {
+                    jobs.push((ahead::DEPTH, k, words));
+                }
+            }
+        }
+        ahead.submit(jobs);
+        self.ahead = Some(ahead);
     }
 
     /// Essais : le bloc du RSP, puis l'interpréteur depuis le même état ; registres et DMEM comparés.
@@ -1065,7 +1248,22 @@ impl N64 {
             }
         }
         let t_c = std::time::Instant::now();
-        let built = {
+        // Traduit d'avance ? Dans tous les cas, ses suites sont demandées.
+        let mut ready = None;
+        if self.ahead.is_some() && slot_paddr == 0 && pc as i32 as i64 as u64 == self.cpu.pc {
+            let bus = &self.bus;
+            let (words, next) = ahead::scan_vr(&|a| bus.code_word(paddr.wrapping_add(a.wrapping_sub(pc))), pc);
+            self.explore(Some(next), fr, 32);
+            let ahead = self.ahead.as_mut().unwrap();
+            if direct {
+                ahead.sweep_left = (ahead.sweep_left + (64 << 10)).min(bus::RDRAM_SIZE);
+            }
+            ready = ahead.take(ahead::key(ahead::vr_tag(pc, fr), &words), &words);
+        }
+        let jit = self.jit.as_mut().unwrap();
+        let built = if ready.is_some() {
+            None
+        } else {
             let bus = &self.bus;
             let base_v = self.cpu.pc;
             let code = |va: u64| {
@@ -1076,7 +1274,7 @@ impl N64 {
                     bus.code_word(paddr.wrapping_add(off))
                 }
             };
-            recomp::build(&*jit.isa, &code, self.cpu.pc, recomp::MAX_INSTRUCTIONS, fr)
+            Some(recomp::build(&*jit.isa, &code, self.cpu.pc, recomp::MAX_INSTRUCTIONS, fr))
         };
         let key = if direct {
             paddr | mode_bit
@@ -1085,14 +1283,20 @@ impl N64 {
             self.next_tlb_key += 1;
             k
         };
-        let idle = built.idle;
-        let (f, bytes) = match jit.compile_code(key, built.func) {
-            Ok(f) => f,
-            Err(e) => panic!("VR4300 : bloc {pc:08X} non traduit : {e}"),
+        let (f, bytes, len) = match (ready, built) {
+            (Some(d), _) => {
+                let f = jit.place(&d.bytes).unwrap_or_else(|e| panic!("VR4300 : bloc {pc:08X} non placé : {e}"));
+                jit.insert(key, f);
+                (f, d.bytes, d.len)
+            }
+            (None, Some(built)) => match jit.compile_code(key, built.func) {
+                Ok((f, b)) => (f, b, built.end.wrapping_sub(self.cpu.pc) as u32),
+                Err(e) => panic!("VR4300 : bloc {pc:08X} non traduit : {e}"),
+            },
+            _ => unreachable!(),
         };
         self.t_compile += t_c.elapsed();
         self.compiled += 1;
-        let _ = idle;
         if !direct {
             self.tlb_blocks.insert((pc, paddr | mode_bit, slot_paddr), f);
             self.tlb_keys.insert(key, (pc, paddr | mode_bit, slot_paddr));
@@ -1100,12 +1304,12 @@ impl N64 {
                 self.mark_code(key, slot_paddr, 4);
             }
         }
-        let len = (built.end.wrapping_sub(self.cpu.pc) as u32).max(4);
+        let len = len.max(4);
         if !direct {
             if let Some((h, sw)) = Self::tlb_content(&self.bus, paddr, slot_paddr, len) {
                 let tk = (pc, paddr | mode_bit, slot_paddr);
                 self.tlb_retired.entry(tk).or_default().push((f, len, h, sw));
-                self.code_tlb.push((tk, len, h, sw, bytes.clone()));
+                self.code_kept.tlb.push((tk, len, h, sw, bytes.as_slice().into()));
                 self.code_unsaved = true;
                 self.note_new_code();
             }
@@ -1115,7 +1319,7 @@ impl N64 {
             if direct && end <= bus::RDRAM_SIZE {
                 let h = crate::jit::hash_fast(&self.bus.rdram[paddr as usize..end]);
                 self.block_info.insert(key, (f, len, h));
-                self.code_vr.push((key, len, h, bytes));
+                self.code_kept.vr.push((key, len, h, bytes.into()));
                 self.code_unsaved = true;
                 self.note_new_code();
             }
@@ -1183,7 +1387,7 @@ impl N64 {
         let u32_ = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
         let u64_ = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
         let Some(head) = rd(28) else { return };
-        if u64_(&head[0..8]) != Self::code_build() || u64_(&head[8..16]) != crate::jit::hash(&self.bus.rom) {
+        if u64_(&head[0..8]) != Self::code_build() || Some(u64_(&head[8..16])) != self.jit.as_ref().map(|j| j.rom_hash) {
             return;
         }
         let (nvr, nrsp, ntlb) = (u32_(&head[16..20]) as usize, u32_(&head[20..24]) as usize, u32_(&head[24..28]) as usize);
@@ -1199,7 +1403,7 @@ impl N64 {
             if !skip.contains("vr") {
                 self.retired.entry(key).or_default().push((f, len, h));
             }
-            vr.push((key, len, h, code.to_vec()));
+            vr.push((key, len, h, code.into()));
         }
         let mut rsp = Vec::with_capacity(nrsp);
         for _ in 0..nrsp {
@@ -1213,7 +1417,7 @@ impl N64 {
             if !skip.contains("rsp") {
                 self.rsp_by_code.entry(pc).or_default().push((words.clone(), f));
             }
-            rsp.push((pc, words, code.to_vec()));
+            rsp.push((pc, words, code.into()));
         }
         let mut tlb = Vec::with_capacity(ntlb);
         for _ in 0..ntlb {
@@ -1225,11 +1429,9 @@ impl N64 {
             if !skip.contains("tlb") {
                 self.tlb_retired.entry(tk).or_default().push((f, len, h, sw));
             }
-            tlb.push((tk, len, h, sw, code.to_vec()));
+            tlb.push((tk, len, h, sw, code.into()));
         }
-        self.code_vr = vr;
-        self.code_rsp = rsp;
-        self.code_tlb = tlb;
+        self.code_kept = CodeKept { vr, rsp, tlb };
     }
 
     /// Code traduit écrit dans le dossier du jeu (s'il y en a de nouveau).
@@ -1245,9 +1447,12 @@ impl N64 {
             return;
         }
         self.code_new_at = None;
-        if let Some((path, out)) = self.code_image() {
+        if let (Some(path), Some(jit)) = (self.code_file(), &self.jit) {
             self.code_unsaved = false;
+            // (Le code est partagé, pas recopié : mis en fichier par l'autre fil, sans arrêt du jeu.)
+            let (kept, rom) = (self.code_kept.clone(), jit.rom_hash);
             let _ = std::thread::Builder::new().name("cache code".into()).spawn(move || {
+                let out = kept.image(rom);
                 let tmp = path.with_extension("tmp2");
                 if std::fs::write(&tmp, &out).is_ok() {
                     let _ = std::fs::rename(&tmp, &path);
@@ -1261,48 +1466,12 @@ impl N64 {
             return;
         }
         self.code_new_at = None;
-        let Some((path, out)) = self.code_image() else { return };
+        let (Some(path), Some(jit)) = (self.code_file(), &self.jit) else { return };
+        let out = self.code_kept.image(jit.rom_hash);
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
             self.code_unsaved = false;
         }
-    }
-
-    /// Contenu du fichier du code traduit (et son chemin).
-    fn code_image(&self) -> Option<(std::path::PathBuf, Vec<u8>)> {
-        let path = self.code_file()?;
-        let mut out = Vec::new();
-        out.extend_from_slice(&Self::code_build().to_le_bytes());
-        out.extend_from_slice(&crate::jit::hash(&self.bus.rom).to_le_bytes());
-        out.extend_from_slice(&(self.code_vr.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.code_rsp.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(self.code_tlb.len() as u32).to_le_bytes());
-        for (key, len, h, code) in &self.code_vr {
-            out.extend_from_slice(&key.to_le_bytes());
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&h.to_le_bytes());
-            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
-            out.extend_from_slice(code);
-        }
-        for (pc, words, code) in &self.code_rsp {
-            out.extend_from_slice(&pc.to_le_bytes());
-            out.extend_from_slice(&(words.len() as u32).to_le_bytes());
-            for w in words {
-                out.extend_from_slice(&w.to_le_bytes());
-            }
-            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
-            out.extend_from_slice(code);
-        }
-        for (tk, len, h, sw, code) in &self.code_tlb {
-            for v in [tk.0, tk.1, tk.2, *len] {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
-            out.extend_from_slice(&h.to_le_bytes());
-            out.extend_from_slice(&sw.to_le_bytes());
-            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
-            out.extend_from_slice(code);
-        }
-        Some((path, out))
     }
 
     /// Blocs des pages de RDRAM réécrites oubliés.
@@ -1653,6 +1822,15 @@ impl N64 {
 impl N64 {
     fn run_frame_inner(&mut self, buttons: u32) {
         self.save_code_maybe();
+        if let Some(a) = &self.ahead {
+            let (later, sweep, fr) = (!a.later.is_empty(), a.sweep_left > 0 || !a.found.is_empty(), self.cpu.cop0[12] & (1 << 26) != 0);
+            if later {
+                self.explore(None, fr, 1000);
+            }
+            if sweep {
+                self.sweep(fr);
+            }
+        }
         self.bus.buttons = buttons & 0x3FFF;
         // Stick analogique : directions de la croix en attendant le stick de l'application.
         let axis = |neg: u32, pos: u32| -> i8 {
@@ -1838,6 +2016,9 @@ VI {:08X?}
                 let mut hot: Vec<(&u32, &(u64, u64))> = self.prof_hist.iter().collect();
                 hot.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
                 if self.dbg_prof {
+                    if let Some(a) = &self.ahead {
+                        eprintln!("traduits d'avance : {} prêts, {} attendus, {} non prévus, {} trop tard", a.stats[0], a.stats[1], a.stats[2], a.stats[3]);
+                    }
                     eprintln!("traductions : {} blocs en {:.2} s, {} repris ; RSP : {} blocs traduits", self.compiled, self.t_compile.as_secs_f64(), self.reused, self.next_rsp_key);
                 }
                 for (pc, (n, cy)) in hot.iter().take(20) {

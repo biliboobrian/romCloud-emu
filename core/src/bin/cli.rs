@@ -202,11 +202,17 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     let gpu0 = romcloud_emu::vk_driver::gpu_time().unwrap_or_default();
     let t = Instant::now();
     let mut slow: Vec<(u32, f64)> = Vec::new();
+    let pace = std::env::var_os("EMU_PACE").is_some();
     let mut each = std::env::var_os("EMU_FILTER_EACH").map(|_| (Vec::new(), 0.0f64, 0xCBF2_9CE4_8422_2325u64));
     for f in 0..frames {
         while next < inputs.len() && inputs[next].0 <= f {
             buttons = inputs[next].1;
             next += 1;
+        }
+        // EMU_PACE : vitesse de la console (à-coups mesurés avec autant de temps de fond que dans l'application).
+        if pace {
+            let at = std::time::Duration::from_secs_f64(f as f64 / info.fps);
+            std::thread::sleep(at.saturating_sub(t.elapsed()));
         }
         let tf = Instant::now();
         m.run_frame(buttons);
