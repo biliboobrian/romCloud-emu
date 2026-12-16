@@ -291,3 +291,23 @@ fn traduction_arm64() {
     }
     eprintln!("ARM64 : {bytes} octets");
 }
+
+/// Les formats de sommets traités à part rendent les mêmes bits que le chemin général.
+#[test]
+fn sommets_courants() {
+    let mut s = 0x1234_5678_9ABC_DEF1u64;
+    for _ in 0..200_000 {
+        let p: [u8; 16] = std::array::from_fn(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 24) as u8
+        });
+        for (fmt, n) in [(30, 8), (48, 12), (35, 16), (26, 4)] {
+            for (num, signed) in [(0, false), (0, true), (1, false), (2, false), (2, true)] {
+                let (a, b) = (super::vertex_element(&p[..n], fmt, num, signed, 2), super::vertex_element_any(&p[..n], fmt, num, signed, 2));
+                assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "format {fmt}, type {num}, signé {signed}");
+            }
+        }
+    }
+}

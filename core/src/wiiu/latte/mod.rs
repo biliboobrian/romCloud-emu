@@ -28,6 +28,17 @@ pub struct Binds {
     pub buffers: Vec<(usize, u32, u32, [u32; 2])>,
     pub loops: Vec<u32>,
 }
+impl Binds {
+    /// Comme neuf, en gardant les listes allouées.
+    pub fn clear(&mut self) {
+        self.cfile.clear();
+        self.blocks.iter_mut().for_each(|b| b.clear());
+        self.tex.clear();
+        self.samplers.clear();
+        self.buffers.clear();
+        self.loops.clear();
+    }
+}
 
 /// État d'exécution de quatre fils.
 #[repr(C, align(16))]
@@ -274,8 +285,39 @@ unsafe extern "C" fn h_vtx(c: *mut Ctx, cf: u32, i: u32) {
     };
     vtx_op(c, &v);
 }
+/// Octet sans signe → [0, 1], arrondi comme `tex::unpack`.
+static U8N: [f32; 256] = {
+    let mut t = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = (i as f64 / 255.0) as f32;
+        i += 1;
+    }
+    t
+};
 /// Élément d'un tampon de sommets : octets remis en petit-boutiste selon l'échange demandé.
 pub fn vertex_element(p: &[u8], fmt: u32, num: u32, signed: bool, endian: u32) -> [f32; 4] {
+    // Formats de presque tous les sommets (même résultat que le chemin général) : flottants de 32 bits et
+    // octets de couleur, en gros-boutiste.
+    if endian == 2 {
+        let n = match fmt {
+            30 => 2,
+            48 => 3,
+            35 => 4,
+            26 if num == 0 && !signed && p.len() >= 4 => return [U8N[p[3] as usize], U8N[p[2] as usize], U8N[p[1] as usize], U8N[p[0] as usize]],
+            _ => 0,
+        };
+        if n != 0 && p.len() >= 4 * n {
+            let mut o = [0.0, 0.0, 0.0, 1.0];
+            for (o, b) in o[..n].iter_mut().zip(p.chunks_exact(4)) {
+                *o = f32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            return o;
+        }
+    }
+    vertex_element_any(p, fmt, num, signed, endian)
+}
+fn vertex_element_any(p: &[u8], fmt: u32, num: u32, signed: bool, endian: u32) -> [f32; 4] {
     let n = (tex::bpp(fmt).0 / 8) as usize;
     let mut b = [0u8; 16];
     let n = n.min(p.len()).min(16);

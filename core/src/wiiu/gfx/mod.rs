@@ -177,6 +177,8 @@ pub struct Stats {
     pub uploads: u64,
     pub downloads: u64,
     pub textures: u64,
+    /// Dessins ajoutés au précédent (mêmes réglages).
+    pub merged: u64,
     pub uni_bytes: u64,
     pub vert_bytes: u64,
     /// Temps : envois, relectures, image montrée.
@@ -260,8 +262,8 @@ pub struct Hw {
     held: Vec<wgpu::CommandBuffer>,
     base: (u64, u64),
     clears: Vec<(Arc<SurfTex>, ClearV)>,
-    texs: HashMap<usize, (Weak<Texture>, TexRef)>,
-    bgs: HashMap<Vec<u64>, wgpu::BindGroup>,
+    texs: crate::jit::MixMap<usize, (Weak<Texture>, TexRef)>,
+    bgs: crate::jit::MixMap<Vec<u64>, wgpu::BindGroup>,
     dummy: TexRef,
     util: Util,
     utilz: wgpu::ShaderModule,
@@ -360,8 +362,8 @@ impl Hw {
             held: Vec::new(),
             base: (0, 0),
             clears: Vec::new(),
-            texs: HashMap::new(),
-            bgs: HashMap::new(),
+            texs: Default::default(),
+            bgs: Default::default(),
             dummy,
             util,
             utilz,
@@ -777,7 +779,17 @@ impl Hw {
         self.verts.extend_from_slice(c.verts);
         let k = self.k;
         self.stats.draws += 1;
-        self.pass.as_mut().unwrap().draws.push(Rec { pipe: c.pipe, bg, uni, v0, v1: v0 + c.verts.len() as u64 * 4, n: (c.verts.len() / c.words) as u32, scissor: [(c.scissor[0] + (self.fault == 3) as u32) * k, c.scissor[1] * k, (c.scissor[2] - (self.fault == 3) as u32) * k, c.scissor[3] * k], sref: c.sref ^ (self.fault == 4) as u32, bconst: c.bconst });
+        let r = Rec { pipe: c.pipe, bg, uni, v0, v1: v0 + c.verts.len() as u64 * 4, n: (c.verts.len() / c.words) as u32, scissor: [(c.scissor[0] + (self.fault == 3) as u32) * k, c.scissor[1] * k, (c.scissor[2] - (self.fault == 3) as u32) * k, c.scissor[3] * k], sref: c.sref ^ (self.fault == 4) as u32, bconst: c.bconst };
+        let draws = &mut self.pass.as_mut().unwrap().draws;
+        match draws.last_mut() {
+            // Mêmes réglages, sommets à la suite : un seul dessin (les triangles gardent leur ordre).
+            Some(l) if l.v1 == r.v0 && l.uni == r.uni && l.scissor == r.scissor && l.sref == r.sref && l.bconst.map(f32::to_bits) == r.bconst.map(f32::to_bits) && l.pipe == r.pipe && l.bg == r.bg => {
+                l.v1 = r.v1;
+                l.n += r.n;
+                self.stats.merged += 1;
+            }
+            _ => draws.push(r),
+        }
         if self.verts.len() > 4 << 20 || self.unis.len() > 2 << 20 {
             self.submit();
         }
@@ -841,16 +853,33 @@ impl Hw {
                 stencil_ops: Some(wgpu::Operations { load: p.clear_z.1.map_or(wgpu::LoadOp::Load, wgpu::LoadOp::Clear), store: wgpu::StoreOp::Store }),
             });
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &ca, depth_stencil_attachment: da, ..Default::default() });
+            // Seuls les réglages qui changent d'un dessin à l'autre sont redonnés.
+            let mut last: Option<&Rec> = None;
             for r in &p.draws {
-                rp.set_pipeline(&r.pipe);
-                rp.set_bind_group(0, ubg, &[u0 as u32 + r.uni]);
+                let l = last.replace(r);
+                // Programme d'une autre disposition : les groupes sont redonnés avec lui.
+                let pipe = l.is_none_or(|l| l.pipe != r.pipe);
+                if pipe {
+                    rp.set_pipeline(&r.pipe);
+                }
+                if pipe || l.is_none_or(|l| l.uni != r.uni) {
+                    rp.set_bind_group(0, ubg, &[u0 as u32 + r.uni]);
+                }
                 if let Some(bg) = &r.bg {
-                    rp.set_bind_group(1, bg, &[]);
+                    if pipe || l.is_none_or(|l| l.bg != r.bg) {
+                        rp.set_bind_group(1, bg, &[]);
+                    }
                 }
                 rp.set_vertex_buffer(0, vb.slice(v0 + r.v0..v0 + r.v1));
-                rp.set_scissor_rect(r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
-                rp.set_stencil_reference(r.sref);
-                rp.set_blend_constant(wgpu::Color { r: r.bconst[0] as f64, g: r.bconst[1] as f64, b: r.bconst[2] as f64, a: r.bconst[3] as f64 });
+                if l.is_none_or(|l| l.scissor != r.scissor) {
+                    rp.set_scissor_rect(r.scissor[0], r.scissor[1], r.scissor[2], r.scissor[3]);
+                }
+                if l.is_none_or(|l| l.sref != r.sref) {
+                    rp.set_stencil_reference(r.sref);
+                }
+                if l.is_none_or(|l| l.bconst.map(f32::to_bits) != r.bconst.map(f32::to_bits)) {
+                    rp.set_blend_constant(wgpu::Color { r: r.bconst[0] as f64, g: r.bconst[1] as f64, b: r.bconst[2] as f64, a: r.bconst[3] as f64 });
+                }
                 rp.draw(0..r.n, 0..1);
             }
         }
@@ -957,6 +986,6 @@ impl Hw {
 
     pub fn describe(&self) -> String {
         let s = &self.stats;
-        format!("{} : {} dessins en {} passes, {} envois ({} Mo de sommets, {} Mo de constantes), {} textures, {} surfaces envoyées, {} relues ; envois {:.2} s, relectures {:.2} s, image montrée {:.2} s ; {}", self.name, s.draws, s.passes, s.submits, s.vert_bytes >> 20, s.uni_bytes >> 20, s.textures, s.uploads, s.downloads, s.t_submit, s.t_read, s.t_show, self.pipes.stats())
+        format!("{} : {} dessins ({} regroupés) en {} passes, {} envois ({} Mo de sommets, {} Mo de constantes), {} textures, {} surfaces envoyées, {} relues ; envois {:.2} s, relectures {:.2} s, image montrée {:.2} s ; {}", self.name, s.draws, s.merged, s.passes, s.submits, s.vert_bytes >> 20, s.uni_bytes >> 20, s.textures, s.uploads, s.downloads, s.t_submit, s.t_read, s.t_show, self.pipes.stats())
     }
 }

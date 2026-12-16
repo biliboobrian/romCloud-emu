@@ -126,7 +126,15 @@ fn regs(os: &mut Os, addr: u32, v: &[u32]) {
         0x3_E200..=0x3_E37F => (0x6C, 0x3_E200),
         _ => (0x68, 0x8000),
     };
-    let mut w = vec![0xC000_0000 | (v.len() as u32) << 16 | op << 8, (addr - base) >> 2];
+    let head = [0xC000_0000 | (v.len() as u32) << 16 | op << 8, (addr - base) >> 2];
+    // Paquets courts (presque tous) : sans allocation.
+    if v.len() <= 14 {
+        let mut w = [0u32; 16];
+        w[..2].copy_from_slice(&head);
+        w[2..2 + v.len()].copy_from_slice(v);
+        return emit(os, &w[..2 + v.len()]);
+    }
+    let mut w = head.to_vec();
     w.extend_from_slice(v);
     emit(os, &w);
 }

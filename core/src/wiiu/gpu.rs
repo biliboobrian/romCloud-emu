@@ -10,6 +10,7 @@ use super::mem::Mem;
 use super::raster::{self, Blend, Draw, Input, State, StencilSide, Target, Tri, Vertex};
 use super::tex::{self, Bound, Desc, Sampler, Texture};
 use super::tile;
+use crate::jit::MixMap;
 
 pub const REGS: u32 = 0x8000;
 
@@ -28,6 +29,8 @@ pub struct Surf {
 }
 struct TexEntry {
     tex: Arc<Texture>,
+    /// Plages de mémoire lues (`Desc::range`), gardées : les recalculer coûtait 10 % du temps.
+    range: Arc<[(u32, u32)]>,
     hash: u64,
     stale: bool,
     frame: u64,
@@ -56,7 +59,7 @@ pub struct Gpu {
     contexts: HashMap<u32, Vec<u32>>,
     context: u32,
     pub surfs: Vec<Surf>,
-    textures: HashMap<Desc, TexEntry>,
+    textures: MixMap<Desc, TexEntry>,
     pub shaders: Mutex<latte::Cache>,
     queue: Vec<Draw>,
     ctx: Box<Ctx>,
@@ -73,18 +76,42 @@ pub struct Gpu {
     /// Essais (WIIU_GPU_LOG) : raison des relectures.
     debug: bool,
     pub why: &'static str,
-    layouts: HashMap<u64, Result<Arc<Layout>, String>>,
+    layouts: MixMap<u64, Result<Arc<Layout>, String>>,
     /// Version des registres lus par `state`, et de la liste des surfaces : tant qu'elles ne bougent pas, l'état
     /// du dessin précédent est repris.
     state_gen: u64,
     surfs_gen: u64,
     last: Option<Last>,
     /// Nuanceurs et lectures d'attributs déjà vus, par adresse et taille : repris si les octets sont les mêmes.
-    seen: HashMap<(u32, u32), (Vec<u8>, Arc<Shader>)>,
-    fetches: HashMap<(u32, u32), FetchEntry>,
+    seen: MixMap<(u32, u32), (Vec<u8>, Arc<Shader>)>,
+    fetches: MixMap<(u32, u32), FetchEntry>,
     /// Rang de chaque indice dans le dessin en cours (marque du dessin, rang).
     ranks: Vec<(u32, u32)>,
     mark: u32,
+    scratch: Scratch,
+}
+
+/// Listes reprises d'un dessin à l'autre (des centaines de petits dessins par image : sans elles, les
+/// allocations prenaient un dixième du temps).
+#[derive(Default)]
+struct Scratch {
+    idx: Vec<u32>,
+    order: Vec<u32>,
+    ind: Vec<u32>,
+    pos: Vec<[f32; 4]>,
+    params: Vec<[f32; 4]>,
+    verts: Vec<Vertex>,
+    tris: Vec<Tri>,
+    codes: Vec<u32>,
+    words: Vec<u32>,
+    uni: Vec<u32>,
+    binds: Vec<Binds>,
+}
+/// La liste gardée, vidée.
+fn reuse<T>(v: &mut Vec<T>) -> Vec<T> {
+    let mut v = std::mem::take(v);
+    v.clear();
+    v
 }
 
 type FetchOps = Arc<Vec<(isa::Vtx, u32, u32)>>;
@@ -149,7 +176,7 @@ fn mem_hash(mem: &Mem, r: &[(u32, u32)], full: bool) -> u64 {
 impl Gpu {
     pub fn new(dir: Option<&Path>) -> Gpu {
         let threads = std::env::var("WIIU_THREADS_GPU").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).min(8));
-        Gpu { regs: vec![0; 0xE000], contexts: HashMap::new(), context: 0, surfs: Vec::new(), textures: HashMap::new(), shaders: latte::Cache::new(dir), queue: Vec::new(), ctx: Ctx::new(), pool: raster::Pool::new(threads.saturating_sub(1)), frame: 0, version: 0, stats: Stats::default(), log: Vec::new(), index_type: 0, instances: 1, hw: None, plan: None, debug: std::env::var_os("WIIU_GPU_LOG").is_some(), why: "", layouts: HashMap::new(), state_gen: 0, surfs_gen: 0, last: None, seen: HashMap::new(), fetches: HashMap::new(), ranks: Vec::new(), mark: 0 }
+        Gpu { regs: vec![0; 0xE000], contexts: HashMap::new(), context: 0, surfs: Vec::new(), textures: MixMap::default(), shaders: latte::Cache::new(dir), queue: Vec::new(), ctx: Ctx::new(), pool: raster::Pool::new(threads.saturating_sub(1)), frame: 0, version: 0, stats: Stats::default(), log: Vec::new(), index_type: 0, instances: 1, hw: None, plan: None, debug: std::env::var_os("WIIU_GPU_LOG").is_some(), why: "", layouts: MixMap::default(), state_gen: 0, surfs_gen: 0, last: None, seen: MixMap::default(), fetches: MixMap::default(), ranks: Vec::new(), mark: 0, scratch: Scratch::default() }
     }
     /// Dessin sur le processeur graphique (Err : aucun utilisable, le dessin logiciel reste).
     pub fn enable_hw(&mut self, dir: Option<&Path>, o: &gfx::Opts) -> Result<(), String> {
@@ -234,12 +261,17 @@ impl Gpu {
     }
     /// Change d'état sauvegardé (GX2SetContextState).
     pub fn set_context(&mut self, a: u32, fresh: bool) {
-        if a == 0 {
+        // Le même contexte : rangé puis repris, rien ne change.
+        if a == 0 || a == self.context {
             return;
         }
         if self.context != 0 {
-            let r = self.regs.clone();
-            self.contexts.insert(self.context, r);
+            match self.contexts.get_mut(&self.context) {
+                Some(r) => r.copy_from_slice(&self.regs),
+                None => {
+                    self.contexts.insert(self.context, self.regs.clone());
+                }
+            }
         }
         if !fresh {
             if let Some(r) = self.contexts.get(&a) {
@@ -410,8 +442,8 @@ impl Gpu {
             }
         }
         let (a, n) = (s.base, s.size);
-        for (d, e) in &mut self.textures {
-            if d.range().iter().any(|&(b, m)| b < a.saturating_add(n) && a < b.saturating_add(m)) {
+        for e in self.textures.values_mut() {
+            if e.range.iter().any(|&(b, m)| b < a.saturating_add(n) && a < b.saturating_add(m)) {
                 e.stale = true;
             }
         }
@@ -442,8 +474,8 @@ impl Gpu {
                 }
             }
         }
-        for (d, e) in &mut self.textures {
-            if d.range().iter().any(|&(b, m)| hit(b, m)) {
+        for e in self.textures.values_mut() {
+            if !e.stale && e.range.iter().any(|&(b, m)| hit(b, m)) {
                 e.stale = true;
             }
         }
@@ -599,11 +631,11 @@ impl Gpu {
             let t = Arc::new(Texture { dim, levels: vec![tex::Level { w: d.w, h: d.h, d: 1, px: o }], srgb: rgba && d.num == tex::SRGB, int: matches!(d.num, tex::UINT | tex::SINT) && !tex::comps(d.format).1 });
             self.stats.decoded += 1;
             self.stats.t_tex += t0.elapsed().as_secs_f64();
-            self.textures.insert(d, TexEntry { tex: t.clone(), hash: 0, stale: false, frame: self.frame, from: Some((s.base as usize, v)) });
+            self.textures.insert(d, TexEntry { tex: t.clone(), range: d.range().into(), hash: 0, stale: false, frame: self.frame, from: Some((s.base as usize, v)) });
             return t;
         }
-        let range = d.range();
-        for &(a, n) in &range {
+        let range: Arc<[(u32, u32)]> = self.textures.get(&d).map_or_else(|| d.range().into(), |e| e.range.clone());
+        for &(a, n) in range.iter() {
             self.sync(mem, a, n);
         }
         if let Some(e) = self.textures.get_mut(&d) {
@@ -624,35 +656,39 @@ impl Gpu {
         self.stats.decoded += 1;
         self.stats.t_tex += t0.elapsed().as_secs_f64();
         let hash = mem_hash(mem, &range, true);
-        self.textures.insert(d, TexEntry { tex: t.clone(), hash, stale: false, frame: self.frame, from: None });
+        self.textures.insert(d, TexEntry { tex: t.clone(), range, hash, stale: false, frame: self.frame, from: None });
         t
     }
 
     /// Ressources d'une étape (0 pixel, 1 sommet, 2 géométrie).
     fn binds(&mut self, mem: &Mem, stage: usize, p: &isa::Program, with_tex: bool) -> Binds {
-        let mut b = Binds::default();
+        // Ressources d'un dessin passé, reprises (leurs listes sont déjà allouées).
+        let mut b = self.scratch.binds.pop().unwrap_or_default();
+        b.clear();
+        b.blocks.resize(16, Vec::new());
         if p.cfile {
             let base = if stage == 0 { 0x3_0000 } else { 0x3_1000 };
             let i = ((base - REGS) >> 2) as usize;
-            b.cfile = self.regs[i..i + 1024].to_vec();
+            b.cfile.extend_from_slice(&self.regs[i..i + 1024]);
         }
         let (cache, sizes) = [(0x2_8940, 0x2_8140), (0x2_8980, 0x2_8180), (0x2_89C0, 0x2_81C0)][stage];
         for k in 0..16 {
             let n = p.blocks[k];
             if n == 0 {
-                b.blocks.push(Vec::new());
                 continue;
             }
             let rel = p.rel_blocks >> k & 1 != 0;
             let n = if rel { 4096 } else { n };
             let a = self.r(cache + 4 * k as u32) << 8;
             let have = (self.r(sizes + 4 * k as u32) * 64).min(n * 4).min(mem.room(a) / 4);
-            let mut v: Vec<u32> = if a == 0 { Vec::new() } else { mem.bytes(a, have * 4).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+            let v = &mut b.blocks[k];
+            if a != 0 {
+                v.extend(mem.bytes(a, have * 4).chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+            }
             v.resize(n as usize * 4, 0);
-            b.blocks.push(v);
         }
         let i = ((0x3_E200 + [0, 32, 64][stage] * 4 - REGS) >> 2) as usize;
-        b.loops = self.regs[i..i + 32].to_vec();
+        b.loops.extend_from_slice(&self.regs[i..i + 32]);
         let (res, smp, border) = [(0, 0, 0xA400), (0xA0, 18, 0xA600), (0x150, 36, 0xA800)][stage];
         for t in &p.texs {
             if matches!(t.op, 7 | 8 | 0x0B | 0x0C) {
@@ -860,8 +896,9 @@ impl Gpu {
         let t0 = std::time::Instant::now();
         // Indices.
         let base = self.r(0x2_8408);
-        let idx: Vec<u32> = match index {
-            None => (0..count).collect(),
+        let mut idx = reuse(&mut self.scratch.idx);
+        match index {
+            None => idx.extend(0..count),
             Some(a) => {
                 let (n, big) = match self.index_type & 15 {
                     0 | 4 => (2, self.index_type & 4 != 0),
@@ -869,12 +906,12 @@ impl Gpu {
                 };
                 let b = mem.bytes(a, (count * n).min(mem.room(a)));
                 if n == 2 {
-                    b.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) } as u32).collect()
+                    idx.extend(b.chunks_exact(2).map(|c| if big { u16::from_be_bytes([c[0], c[1]]) } else { u16::from_le_bytes([c[0], c[1]]) } as u32))
                 } else {
-                    b.chunks_exact(4).map(|c| if big { u32::from_be_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }).collect()
+                    idx.extend(b.chunks_exact(4).map(|c| if big { u32::from_be_bytes([c[0], c[1], c[2], c[3]]) } else { u32::from_le_bytes([c[0], c[1], c[2], c[3]]) }))
                 }
             }
-        };
+        }
         let restart = (index.is_some() && self.r(0x2_8A94) & 1 != 0).then(|| self.r(0x2_840C));
         // Les textures des sommets d'abord, puis l'état (qui prend les surfaces).
         let vb = self.binds(mem, 1, &vs.program, true);
@@ -937,7 +974,7 @@ impl Gpu {
         let instances = self.instances.clamp(1, 1 << 16);
         for inst in 0..instances {
             // Sommets distincts, dans l'ordre d'apparition.
-            let mut order: Vec<u32> = Vec::new();
+            let mut order = reuse(&mut self.scratch.order);
             let mut map: HashMap<u32, u32> = HashMap::new();
             self.mark = self.mark.wrapping_add(1);
             if self.mark == 0 {
@@ -945,7 +982,7 @@ impl Gpu {
                 self.mark = 1;
             }
             let (ranks, mark) = (&mut self.ranks, self.mark);
-            let mut ind: Vec<u32> = Vec::with_capacity(idx.len());
+            let mut ind = reuse(&mut self.scratch.ind);
             for &i in &idx {
                 if restart == Some(i) {
                     ind.push(u32::MAX);
@@ -984,8 +1021,14 @@ impl Gpu {
                 prim
             };
             self.assemble(&st, o, &ind, prim, n);
+            self.scratch.order = order;
+            self.scratch.ind = ind;
         }
-        self.plan = None;
+        self.scratch.idx = idx;
+        self.scratch.binds.push(vb);
+        if let Some(p) = self.plan.take() {
+            self.scratch.uni = p.uni;
+        }
         self.stats.t_vertex += t0.elapsed().as_secs_f64();
         if self.queue.len() >= 2000 {
             self.flush();
@@ -1037,7 +1080,9 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn vertices(&mut self, mem: &Mem, vs: &Shader, vb: &Binds, fetch: &[(isa::Vtx, u32, u32)], order: &[u32], base: u32, inst: u32, n: usize, gs: bool) -> Out {
         let count = order.len();
-        let mut o = Out { pos: Vec::with_capacity(count), params: Vec::with_capacity(count * n), ring: Vec::new(), size: Vec::new() };
+        let mut o = Out { pos: reuse(&mut self.scratch.pos), params: reuse(&mut self.scratch.params), ring: Vec::new(), size: Vec::new() };
+        o.pos.reserve(count);
+        o.params.reserve(count * n);
         struct Attr {
             p: *const u8,
             len: u32,
@@ -1202,7 +1247,7 @@ impl Gpu {
         let vp: [f32; 6] = std::array::from_fn(|i| f(self.r(0x2_843C + 4 * i as u32)));
         let units = [f(self.r(0x2_8E00)) / 16.0, f(self.r(0x2_8E04)), f(self.r(0x2_8E08)) / 16.0, f(self.r(0x2_8E0C)), f(self.r(0x2_8DFC))];
         let offs = [if su >> 11 & 1 != 0 { (units[0], units[1], units[4]) } else { (0.0, 0.0, 0.0) }, if su >> 12 & 1 != 0 { (units[2], units[3], units[4]) } else { (0.0, 0.0, 0.0) }];
-        let mut d = Draw { st: st.clone(), verts: Vec::new(), params: Vec::new(), n, tris: Vec::new() };
+        let mut d = Draw { st: st.clone(), verts: reuse(&mut self.scratch.verts), params: Vec::new(), n, tris: reuse(&mut self.scratch.tris) };
         let project = |p: [f32; 4]| {
             let iw = 1.0 / p[3];
             Vertex { p: [p[0] * iw * vp[0] + vp[1], p[1] * iw * vp[2] + vp[3], p[2] * iw * vp[4] + vp[5], iw] }
@@ -1221,8 +1266,9 @@ impl Gpu {
             }
             c
         };
-        let codes: Vec<u32> = o.pos.iter().map(outcode).collect();
-        d.verts = o.pos.iter().map(|p| project(*p)).collect();
+        let mut codes = reuse(&mut self.scratch.codes);
+        codes.extend(o.pos.iter().map(outcode));
+        d.verts.extend(o.pos.iter().map(|p| project(*p)));
         d.params = o.params;
         let tri = |d: &mut Draw, a: u32, b: u32, c: u32, cull: (bool, bool, bool)| {
             let i = [a, b, c].map(|x| x as usize);
@@ -1277,8 +1323,7 @@ impl Gpu {
             }
         };
         let no_cull = (false, false, cull.2);
-        let runs: Vec<&[u32]> = ind.split(|&i| i == u32::MAX).collect();
-        for r in runs {
+        for r in ind.split(|&i| i == u32::MAX) {
             match prim {
                 4 => r.chunks_exact(3).for_each(|t| tri(&mut d, t[0], t[1], t[2], cull)),
                 6 => (0..r.len().saturating_sub(2)).for_each(|k| if k & 1 == 0 { tri(&mut d, r[k], r[k + 1], r[k + 2], cull) } else { tri(&mut d, r[k], r[k + 2], r[k + 1], cull) }),
@@ -1355,13 +1400,16 @@ impl Gpu {
             _ => {}
         }
         self.stats.tris += d.tris.len() as u64;
-        if !d.tris.is_empty() {
-            if self.plan.is_some() {
-                self.hw_draw(&d);
-            } else {
-                self.queue.push(d);
-            }
+        self.scratch.codes = codes;
+        self.scratch.pos = o.pos;
+        if !d.tris.is_empty() && self.plan.is_none() {
+            self.queue.push(d);
+            return;
         }
+        if !d.tris.is_empty() {
+            self.hw_draw(&d);
+        }
+        (self.scratch.verts, self.scratch.params, self.scratch.tris) = (d.verts, d.params, d.tris);
     }
 
     // --- Dessin par le processeur graphique ---
@@ -1427,7 +1475,8 @@ impl Gpu {
             None => Binds::default(),
         };
         let scale = self.hw.as_ref().unwrap().k;
-        let mut uni = vec![0u32; lay.total as usize * 4];
+        let mut uni = reuse(&mut self.scratch.uni);
+        uni.resize(lay.total as usize * 4, 0);
         let (func, aref) = st.alpha.unwrap_or((7, 0.0));
         uni[..4].copy_from_slice(&[aref.to_bits(), func, scale, 0]);
         uni[4..6].copy_from_slice(&[st.z_range.0.to_bits(), st.z_range.1.to_bits()]);
@@ -1469,6 +1518,7 @@ impl Gpu {
                 }
             }
         }
+        self.scratch.binds.push(b);
         // Cibles : sur le processeur graphique, à jour.
         let mut cs = Vec::new();
         for &k in ci {
@@ -1571,7 +1621,8 @@ impl Gpu {
         let var = key.link.varyings();
         let words = key.link.vertex_words();
         let (w, h) = (fixed.dims.0 as f32, fixed.dims.1 as f32);
-        let mut v: Vec<u32> = Vec::with_capacity(d.tris.len() * 3 * words);
+        let mut v = reuse(&mut self.scratch.words);
+        v.reserve(d.tris.len() * 3 * words);
         let slots: Vec<(usize, bool)> = var.iter().map(|(r, f)| (st.inputs[*r].param.unwrap_or(0) as usize, f & wgsl::IN_FLAT != 0)).collect();
         for t in &d.tris {
             // Face avant : sens des aiguilles d'une montre à l'écran (les sommets sont déjà rangés ainsi).
@@ -1594,6 +1645,7 @@ impl Gpu {
         }
         let sc = st.scissor.map(|v| v.max(0) as u32);
         hw.draw(gfx::Cmd { colors: &plan.colors, depth: plan.depth.as_ref(), pipe, texs: &plan.texs, uni: &plan.uni, verts: &v, words, scissor: [sc[0], sc[1], sc[2].saturating_sub(sc[0]), sc[3].saturating_sub(sc[1])], sref: fixed.sref, bconst: st.blend_const });
+        self.scratch.words = v;
     }
 }
 

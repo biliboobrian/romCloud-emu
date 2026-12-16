@@ -40,6 +40,48 @@ impl Hasher for KeyHasher {
     }
 }
 
+/// Hachage léger pour les tables consultées à chaque dessin (clés de plusieurs champs, sans adversaire).
+#[derive(Default)]
+pub struct MixHasher(u64);
+impl MixHasher {
+    #[inline]
+    fn mix(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+impl Hasher for MixHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        let mut c = bytes.chunks_exact(8);
+        for b in &mut c {
+            self.mix(u64::from_le_bytes(b.try_into().unwrap()));
+        }
+        for &b in c.remainder() {
+            self.mix(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.mix(v as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.mix(v as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.mix(v);
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.mix(v as u64);
+    }
+}
+pub type MixMap<K, V> = HashMap<K, V, BuildHasherDefault<MixHasher>>;
+
 pub fn make_isa() -> Result<OwnedTargetIsa, String> {
     make_isa_opt("speed")
 }
