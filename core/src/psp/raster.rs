@@ -161,12 +161,40 @@ impl Raster {
             self.flush();
             self.target = Some(t);
         }
-        if !self.virt {
+        {
             if !self.states.last().is_some_and(|s| Arc::ptr_eq(s, st)) {
                 self.states.push(st.clone());
             }
             p.state = self.states.len() as u32 - 1;
         }
+        let Some((a, b)) = self.measure(st, &p) else { return };
+        let i = self.prims.len() as u32;
+        for k in a / BAND..=(b / BAND).min(BANDS as i32 - 1) {
+            self.bins[k as usize].push(i);
+        }
+        self.prims.push(p);
+        if self.prims.len() >= 16384 {
+            self.flush();
+        }
+    }
+    /// Primitive dessinée ailleurs (`virt`) : seuls les comptes sont tenus.
+    #[inline]
+    pub fn count(&mut self, st: &State, p: &Prim) {
+        let t = (st.fb, st.fb_stride, st.fmt, st.zb, st.zb_stride);
+        if self.target != Some(t) {
+            self.flush();
+            self.target = Some(t);
+        }
+        if self.measure(st, p).is_some() {
+            self.vcount += 1;
+            if self.vcount >= 16384 {
+                self.flush();
+            }
+        }
+    }
+    /// Pixels de la primitive comptés ; rend ses lignes (None : hors du découpage).
+    #[inline]
+    fn measure(&mut self, st: &State, p: &Prim) -> Option<(i32, i32)> {
         let n = match p.kind {
             Kind::Tri => 3,
             Kind::Point => 1,
@@ -179,13 +207,7 @@ impl Raster {
         }
         let (a, b) = ((y0 >> 4).max(st.sc.1), (y1 >> 4).min(st.sc.3));
         if a > b {
-            return;
-        }
-        let i = self.prims.len() as u32;
-        if !self.virt {
-            for k in a / BAND..=(b / BAND).min(BANDS as i32 - 1) {
-                self.bins[k as usize].push(i);
-            }
+            return None;
         }
         let (mut x0, mut x1) = (i32::MAX, i32::MIN);
         for v in &p.v[..n] {
@@ -203,17 +225,7 @@ impl Raster {
         } else {
             n
         };
-        if self.virt {
-            self.vcount += 1;
-            if self.vcount >= 16384 {
-                self.flush();
-            }
-            return;
-        }
-        self.prims.push(p);
-        if self.prims.len() >= 16384 {
-            self.flush();
-        }
+        Some((a, b))
     }
 
     pub fn flush(&mut self) {

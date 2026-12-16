@@ -15,7 +15,7 @@ pub struct Vertex {
 
 /// Sommet transformé (espace de découpe).
 #[derive(Clone, Copy, Default, Debug)]
-struct TV {
+pub struct TV {
     clip: [f32; 4],
     u: f32,
     v: f32,
@@ -25,6 +25,45 @@ struct TV {
     f: f32,
     /// Coordonnées d'écran directes.
     through: bool,
+}
+
+/// Passage du repère de découpe à l'écran.
+struct Viewport {
+    s: [f32; 3],
+    t: [f32; 3],
+    clamp: bool,
+    ox: i32,
+    oy: i32,
+    tw: f32,
+    th: f32,
+}
+
+impl Viewport {
+    /// Position à l'écran, en seizièmes ; None si hors du repère.
+    #[inline]
+    fn screen(&self, t: &TV) -> Option<SV> {
+        if t.through {
+            let fx = |v: f32| (v * 16.0).floor() as i32;
+            return Some(SV { x: fx(t.clip[0]), y: fx(t.clip[1]), z: t.clip[2], q: 1.0, u: t.u, v: t.v, c: t.c, s: t.s, f: t.f });
+        }
+        let q = 1.0 / t.clip[3];
+        let x = t.clip[0] * q * self.s[0] + self.t[0];
+        let y = t.clip[1] * q * self.s[1] + self.t[1];
+        let mut z = t.clip[2] * q * self.s[2] + self.t[2];
+        if !(-0.5..4096.0).contains(&x) || !(-0.5..4096.0).contains(&y) {
+            return None;
+        }
+        if !(0.0..65536.0).contains(&z) {
+            if !self.clamp {
+                return None;
+            }
+            z = z.clamp(0.0, 65535.0);
+        }
+        let fx = |v: f32| (v * 16.0 + 0.375).floor() as i32;
+        // Texture projetée : q de la texture compris.
+        let tq = if t.tq == 1.0 { q } else { q * t.tq };
+        Some(SV { x: fx(x) - self.ox, y: fx(y) - self.oy, z, q: tq, u: t.u * self.tw * q, v: t.v * self.th * q, c: t.c, s: t.s, f: t.f })
+    }
 }
 
 /// Disposition d'un sommet en mémoire.
@@ -104,6 +143,14 @@ fn rgb(c: u32) -> [f32; 3] {
 fn to_rgb(c: [f32; 3]) -> u32 {
     let f = |x: f32| (x.clamp(0.0, 1.0) * 255.0) as u32;
     f(c[0]) | f(c[1]) << 8 | f(c[2]) << 16
+}
+
+/// Tampons réutilisés d'un tracé à l'autre.
+#[derive(Default)]
+pub struct Bufs {
+    v: Vec<Vertex>,
+    tv: Vec<TV>,
+    sv: Vec<Option<SV>>,
 }
 
 impl Ge {
@@ -261,9 +308,21 @@ impl Ge {
         let l = Layout::new(t);
         let st = l.stride();
         let base = self.vaddr;
-        let mut v = Vec::with_capacity(n as usize);
-        let direct = t >> 11 & 3 == 0 && !l.through && l.morph <= 1 && self.mem.room(base) >= n * st;
-        if direct {
+        let mut v = std::mem::take(&mut self.bufs.v);
+        v.clear();
+        v.reserve(n as usize);
+        let plain = !l.through && l.morph <= 1;
+        if plain && t >> 11 & 3 != 0 {
+            for i in 0..n {
+                let at = base.wrapping_add(self.index(t, i).wrapping_mul(st));
+                v.push(if self.mem.room(at) >= st {
+                    // SAFETY : sommet entier en mémoire.
+                    unsafe { Self::read_fast(&l, self.mem.ptr(at)) }
+                } else {
+                    self.read_vertex(&l, at)
+                });
+            }
+        } else if plain && self.mem.room(base) >= n * st {
             let p = self.mem.ptr(base) as *const u8;
             for i in 0..n {
                 // SAFETY : toute la plage est en mémoire.
@@ -292,16 +351,23 @@ impl Ge {
         self.prims += 1;
         let v = self.fetch(n);
         self.draw(kind, &v);
+        self.bufs.v = v;
     }
 
     fn draw(&mut self, kind: u32, v: &[Vertex]) {
         let Some(st) = self.draw_state() else { return };
-        let mut tv: Vec<TV> = Vec::with_capacity(v.len());
+        let mut tv = std::mem::take(&mut self.bufs.tv);
+        let mut sv = std::mem::take(&mut self.bufs.sv);
+        tv.clear();
+        sv.clear();
         let tr = Transform::new(self);
-        for x in v {
-            tv.push(tr.vertex(self, x));
-        }
+        tv.extend(v.iter().map(|x| tr.vertex(self, x)));
         let n = tv.len();
+        // Triangles : chaque sommet passe une fois à l'écran (une bande s'en sert trois fois).
+        if (3..=5).contains(&kind) {
+            let vp = self.viewport(&st);
+            sv.extend(tv.iter().map(|t| if t.through || t.clip[3] > 0.0 { vp.screen(t) } else { None }));
+        }
         match kind {
             0 => {
                 for p in &tv {
@@ -319,18 +385,18 @@ impl Ge {
                 }
             }
             3 => {
-                for p in tv.chunks_exact(3) {
-                    self.tri(&st, [&p[0], &p[1], &p[2]], 2, false);
+                for (p, s) in tv.chunks_exact(3).zip(sv.chunks_exact(3)) {
+                    self.tri(&st, [&p[0], &p[1], &p[2]], [&s[0], &s[1], &s[2]], 2, false);
                 }
             }
             4 => {
                 for i in 2..n {
-                    self.tri(&st, [&tv[i - 2], &tv[i - 1], &tv[i]], 2, i & 1 != 0);
+                    self.tri(&st, [&tv[i - 2], &tv[i - 1], &tv[i]], [&sv[i - 2], &sv[i - 1], &sv[i]], 2, i & 1 != 0);
                 }
             }
             5 => {
                 for i in 2..n {
-                    self.tri(&st, [&tv[0], &tv[i - 1], &tv[i]], 2, false);
+                    self.tri(&st, [&tv[0], &tv[i - 1], &tv[i]], [&sv[0], &sv[i - 1], &sv[i]], 2, false);
                 }
             }
             6 => {
@@ -340,43 +406,20 @@ impl Ge {
             }
             _ => {}
         }
+        (self.bufs.tv, self.bufs.sv) = (tv, sv);
     }
 
-    /// Position à l'écran, en seizièmes ; None si hors du repère.
-    fn screen(&self, st: &State, t: &TV) -> Option<SV> {
-        if t.through {
-            let fx = |v: f32| (v * 16.0).floor() as i32;
-            let img = st.tex.as_ref();
-            let _ = img;
-            return Some(SV { x: fx(t.clip[0]), y: fx(t.clip[1]), z: t.clip[2], q: 1.0, u: t.u, v: t.v, c: t.c, s: t.s, f: t.f });
-        }
-        let w = t.clip[3];
-        let q = 1.0 / w;
-        let f24 = |v: u32| f32::from_bits(v << 8);
-        let (sx, sy, sz) = (f24(self.c(0x42)), f24(self.c(0x43)), f24(self.c(0x44)));
-        let (tx, ty, tz) = (f24(self.c(0x45)), f24(self.c(0x46)), f24(self.c(0x47)));
-        let x = t.clip[0] * q * sx + tx;
-        let y = t.clip[1] * q * sy + ty;
-        let mut z = t.clip[2] * q * sz + tz;
-        let clamp = self.c(0x1C) & 1 != 0;
-        if !(-0.5..4096.0).contains(&x) || !(-0.5..4096.0).contains(&y) {
-            return None;
-        }
-        if !(0.0..65536.0).contains(&z) {
-            if !clamp {
-                return None;
-            }
-            z = z.clamp(0.0, 65535.0);
-        }
-        let (ox, oy) = ((self.c(0x4C) & 0xFFFF) as i32, (self.c(0x4D) & 0xFFFF) as i32);
-        let fx = |v: f32| (v * 16.0 + 0.375).floor() as i32;
+    /// Repère de l'écran pour ce tracé.
+    fn viewport(&self, st: &State) -> Viewport {
+        let f = |i: usize| f32::from_bits(self.c(i) << 8);
         let (tw, th) = match &st.tex {
             Some(i) => (i.levels[0].w as f32, i.levels[0].h as f32),
             None => (1.0, 1.0),
         };
-        // Texture projetée : q de la texture compris.
-        let tq = if t.tq == 1.0 { q } else { q * t.tq };
-        Some(SV { x: fx(x) - ox, y: fx(y) - oy, z, q: tq, u: t.u * tw * q, v: t.v * th * q, c: t.c, s: t.s, f: t.f })
+        Viewport { s: [f(0x42), f(0x43), f(0x44)], t: [f(0x45), f(0x46), f(0x47)], clamp: self.c(0x1C) & 1 != 0, ox: (self.c(0x4C) & 0xFFFF) as i32, oy: (self.c(0x4D) & 0xFFFF) as i32, tw, th }
+    }
+    fn screen(&self, st: &State, t: &TV) -> Option<SV> {
+        self.viewport(st).screen(t)
     }
 
     fn lod(&self, st: &State, a: &SV, b: &SV, c: &SV) -> f32 {
@@ -394,6 +437,14 @@ impl Ge {
             }
             0.5 * (ta / sa).log2()
         };
+        // Un seul niveau et rien à ajouter : seul compte le signe, sans logarithme.
+        if img.levels.len() == 1 && bias == 0.0 && !matches!(mode & 3, 1 | 2) {
+            let uv = |v: &SV| (v.u / v.q, v.v / v.q);
+            let (p, q, r) = (uv(a), uv(b), uv(c));
+            let ta = ((q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0)).abs();
+            let sa = (((b.x - a.x) as f32 * (c.y - a.y) as f32 - (b.y - a.y) as f32 * (c.x - a.x) as f32) / 256.0).abs();
+            return if !(sa <= 0.0 || ta <= 0.0) && ta / sa > 1.0 { 0.01 } else { -1.0 };
+        }
         let l = match mode & 3 {
             1 => bias,
             2 => {
@@ -408,10 +459,10 @@ impl Ge {
         l.min(img.levels.len() as f32 - 1.0)
     }
 
-    fn tri(&mut self, st: &Arc<State>, v: [&TV; 3], prov: usize, odd: bool) {
+    fn tri(&mut self, st: &Arc<State>, v: [&TV; 3], at: [&Option<SV>; 3], prov: usize, odd: bool) {
         let flat = self.c(0x50) & 1 == 0;
         if v[0].through {
-            let s = v.map(|t| self.screen(st, t).unwrap());
+            let s = at.map(|s| s.unwrap());
             return self.emit_tri(st, s, flat, prov, odd);
         }
         // Découpe contre le plan proche (z = -w).
@@ -421,7 +472,7 @@ impl Ge {
             return;
         }
         if inside.iter().all(|x| *x) && v.iter().all(|t| t.clip[3] > 0.0) {
-            let (Some(a), Some(b), Some(c)) = (self.screen(st, v[0]), self.screen(st, v[1]), self.screen(st, v[2])) else { return };
+            let (Some(a), Some(b), Some(c)) = (*at[0], *at[1], *at[2]) else { return };
             return self.emit_tri(st, [a, b, c], flat, prov, odd);
         }
         if self.c(0x1C) & 1 == 0 {
@@ -528,8 +579,7 @@ impl Ge {
         if self.gpu.is_none() {
             return self.r.push(st, p);
         }
-        let copy = Prim { kind: p.kind, v: p.v, state: 0, flat: p.flat, swap: p.swap, lod: p.lod };
-        self.r.push(st, copy);
+        self.r.count(st, &p);
         let cmd = self.prims;
         self.gpu.as_mut().unwrap().push(st, p, cmd);
     }

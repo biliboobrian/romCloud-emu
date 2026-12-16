@@ -9,7 +9,7 @@ use super::pipes::VSIZE;
 use super::shader::*;
 use super::{Gpu, Surf};
 use crate::psp::cpu::VRAM_SIZE;
-use crate::psp::raster::{Kind, Prim, State};
+use crate::psp::raster::{Kind, Prim, State, SV};
 
 /// Stencil d'un réglage (formats avec alpha).
 #[derive(Clone, Copy, Default)]
@@ -932,15 +932,22 @@ impl Gpu {
             Kind::Tri => {
                 let v = &p.v;
                 let flat = v[0].z == v[1].z && v[0].z == v[2].z;
-                for (i, a) in v.iter().enumerate() {
-                    let z = if flat { zq(a.z) } else { a.z };
-                    let _ = i;
-                    vtx(o, a.x as f32 / 16.0, a.y as f32 / 16.0, z, a.u, a.v, a.q, a.c, a.s, a.f, lod);
+                for a in v {
                     x0 = x0.min((a.x + 7) >> 4);
                     y0 = y0.min((a.y + 7) >> 4);
                     x1 = x1.max((a.x + 8) >> 4);
                     y1 = y1.max((a.y + 8) >> 4);
                 }
+                // Hors du découpage : rien à écrire.
+                let sc = cur.sc;
+                if (x0.max(0) as u32).max(sc[0]) >= (x1.max(0) as u32).min(sc[2]) || (y0.max(0) as u32).max(sc[1]) >= (y1.max(0) as u32).min(sc[3]) {
+                    return;
+                }
+                let one = |a: &SV| {
+                    let z = if flat { zq(a.z) } else { a.z };
+                    [(a.x as f32 / 16.0).to_bits(), (a.y as f32 / 16.0).to_bits(), z.to_bits(), a.u.to_bits(), a.v.to_bits(), a.q.to_bits(), a.c, a.s, a.f.to_bits(), lod.to_bits()]
+                };
+                o.extend_from_slice(bytemuck::cast_slice(&[one(&v[0]), one(&v[1]), one(&v[2])]));
                 if cur.plan.clear {
                     sref = quanta(v[2].c >> 24, st.fmt);
                     // Alpha qui varie dans le triangle : une seule référence de stencil ne peut pas le suivre.
@@ -1054,9 +1061,19 @@ impl Gpu {
         }
         let pass = self.pass.as_mut().unwrap();
         let cur = pass.cur.as_ref().unwrap();
-        let (bg, bg_id) = cur.bgs[slot].clone().unwrap();
+        let bg_id = cur.bgs[slot].as_ref().unwrap().1;
         let lu = (key[0] & LINEAR != 0) as u32;
         let uni = cur.uni + lu;
+        if cur.uni2.is_none() {
+            // Suite du tracé précédent (le cas de presque tous les triangles).
+            if let Some(d) = pass.draws.last_mut() {
+                if d.key == key && d.uni == uni && d.bg_id == bg_id && d.sc == sc && d.sref == sref && d.v0 + d.n == v0 {
+                    d.n += n;
+                    return;
+                }
+            }
+        }
+        let bg = cur.bgs[slot].as_ref().unwrap().0.clone();
         if let Some(u2) = cur.uni2 {
             // Chaque rectangle : mélange, puis part négative du tramage retranchée (image − source).
             let f = key[2];
@@ -1069,12 +1086,6 @@ impl Gpu {
             pass.draws.push(Draw { key, uni, bg: bg.clone(), bg_id, sc, sref, bc: cur.bc, dst: None, v0, n });
             pass.draws.push(Draw { key: key2, uni: u2 + lu, bg, bg_id, sc, sref, bc: u32::MAX, dst: None, v0, n });
             return;
-        }
-        if let Some(d) = pass.draws.last_mut() {
-            if d.key == key && d.uni == uni && d.bg_id == bg_id && d.sc == sc && d.sref == sref && d.v0 + d.n == v0 {
-                d.n += n;
-                return;
-            }
         }
         if self.o.mode != 2 {
             self.pipes.hint(&key);

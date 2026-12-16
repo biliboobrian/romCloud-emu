@@ -31,22 +31,27 @@ struct Key {
 
 struct Entry {
     epoch: u64,
+    /// Valeur de `Cache::content` à la dernière lecture du contenu.
+    content: u64,
     hash: u64,
     img: Arc<Image>,
     used: u64,
 }
 
 pub struct Cache {
-    map: HashMap<Key, Entry>,
+    map: HashMap<Key, Entry, std::hash::BuildHasherDefault<crate::jit::MixHasher>>,
     /// Change quand le programme signale que les textures ont pu changer.
     pub epoch: u64,
+    /// Change quand la mémoire centrale a vraiment pu changer : exécution du programme entre deux listes, copie de
+    /// blocs. Les jeux annoncent une texture nouvelle avant presque chaque tracé : son contenu n'est relu qu'ici.
+    pub content: u64,
     pub decoded: u64,
     uses: u64,
 }
 
 impl Cache {
     pub fn new() -> Cache {
-        Cache { map: HashMap::new(), epoch: 1, decoded: 0, uses: 0 }
+        Cache { map: HashMap::default(), epoch: 1, content: 1, decoded: 0, uses: 0 }
     }
 }
 
@@ -134,10 +139,26 @@ impl Ge {
                 }
             }
         }
+        let content = self.tex.content;
+        let ram = |a: u32, b: u32| {
+            let r = (a & 0x3FFF_FFFF).wrapping_sub(crate::psp::cpu::RAM_BASE);
+            r < self.mem.ram_size && b <= self.mem.ram_size - r
+        };
+        // (Adresses des autres niveaux : pas dans la clé, donc un seul niveau.)
+        let (a, b) = size_of(self, 0);
+        if !seen && n == 1 && ram(a, b) {
+            if let Some(e) = self.tex.map.get_mut(&key) {
+                if e.content == content && e.img.fb.is_none() {
+                    e.epoch = epoch;
+                    e.used = uses;
+                    return Some(e.img.clone());
+                }
+            }
+        }
         if self.gpu.is_some() {
             if direct {
                 if let Some(img) = self.gpu.as_mut().unwrap().surface_image(addr, stride, fmt, w, h) {
-                    self.tex.map.insert(key, Entry { epoch, hash: 0, img: img.clone(), used: uses });
+                    self.tex.map.insert(key, Entry { epoch, content: 0, hash: 0, img: img.clone(), used: uses });
                     return Some(img);
                 }
             }
@@ -155,6 +176,7 @@ impl Ge {
         if let Some(e) = self.tex.map.get_mut(&key) {
             if e.hash == hash && e.img.fb.is_none() {
                 e.epoch = epoch;
+                e.content = content;
                 e.used = uses;
                 return Some(e.img.clone());
             }
@@ -170,7 +192,7 @@ impl Ge {
         }
         self.tex.decoded += 1;
         let img = Arc::new(Image { levels, fb: None });
-        self.tex.map.insert(key, Entry { epoch, hash, img: img.clone(), used: uses });
+        self.tex.map.insert(key, Entry { epoch, content, hash, img: img.clone(), used: uses });
         Some(img)
     }
 

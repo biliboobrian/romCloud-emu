@@ -74,6 +74,7 @@ pub struct Ge {
     /// Résultat du dernier test de boîte.
     pub bbox: bool,
     pub cost: u64,
+    bufs: draw::Bufs,
     pub lists: Vec<list::List>,
     pub queue: Vec<u32>,
     pub callbacks: [Option<list::GeCb>; 16],
@@ -113,6 +114,7 @@ impl Ge {
             clut_hash: 0,
             bbox: true,
             cost: 0,
+            bufs: Default::default(),
             lists: (0..64).map(|_| list::List::default()).collect(),
             queue: Vec::new(),
             callbacks: [None; 16],
@@ -146,6 +148,7 @@ impl Ge {
 
     /// Exécute la liste à partir de son adresse.
     pub fn run(&mut self, l: &mut list::List) -> Stop {
+        self.tex.content += 1;
         loop {
             if l.stall != 0 && l.pc & 0x0FFF_FFFF == l.stall & 0x0FFF_FFFF {
                 return Stop::Stall;
@@ -313,6 +316,7 @@ impl Ge {
         let (w, h) = ((self.c(0xEE) & 0x3FF) + 1, (self.c(0xEE) >> 10 & 0x3FF) + 1);
         self.flush();
         self.tex.epoch += 1;
+        self.tex.content += 1;
         let (src, dst) = (src & !15, dst & !15);
         if let Some(g) = self.gpu.as_mut() {
             // La source revient en mémoire ; la destination y est récrite (les images couvertes sont oubliées).
