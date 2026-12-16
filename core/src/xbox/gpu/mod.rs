@@ -24,7 +24,6 @@ use self::pipes::{Pipes, COLOR, Z16};
 use self::shader::*;
 use super::raster::{swizzle, Draw, Surface, Tex, Vertex};
 use crate::gpu_view::GpuView;
-use crate::jit::hash_fast;
 pub use crate::psp::gpu::log;
 
 #[derive(Clone, Copy, Default)]
@@ -585,7 +584,7 @@ impl Gpu {
     }
     fn zone_hash(&self, i: usize) -> u64 {
         let r = self.surfs[i].range();
-        hash_fast(self.mem(r.0, r.1 - r.0))
+        crate::jit::hash_mem(self.mem(r.0, r.1 - r.0))
     }
     fn guard(&mut self, i: usize, on: bool) {
         let r = self.surfs[i].range();

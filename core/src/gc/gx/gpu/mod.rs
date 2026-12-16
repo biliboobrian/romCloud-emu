@@ -147,9 +147,9 @@ impl Zone {
     }
     fn compute(&self, ram: &[u8]) -> u64 {
         if self.stride == self.row {
-            return crate::jit::hash_fast(&ram[self.addr..self.end()]);
+            return crate::jit::hash_mem(&ram[self.addr..self.end()]);
         }
-        (0..self.rows).fold(0u64, |h, r| h.rotate_left(5) ^ crate::jit::hash_fast(&ram[self.addr + r * self.stride..][..self.row]))
+        (0..self.rows).fold(0u64, |h, r| h.rotate_left(5) ^ crate::jit::hash_mem(&ram[self.addr + r * self.stride..][..self.row]))
     }
     /// Marques propres à cette copie (une réécriture par le processeur des mêmes octets qu'avant se voit aussi).
     fn mark(&self, ram: &mut [u8], n: u64) {

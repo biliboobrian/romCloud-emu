@@ -633,7 +633,7 @@ impl Gpu {
 
     fn zone_hash(&self, i: usize) -> u64 {
         let (a, b) = self.surfs[i].range();
-        crate::jit::hash_fast(self.mem.slice(VRAM_BASE + a, b - a))
+        crate::jit::hash_mem(self.mem.slice(VRAM_BASE + a, b - a))
     }
 
     /// Pages surveillées : zones plus récentes ici qu'en mémoire, et zones de la passe en cours.

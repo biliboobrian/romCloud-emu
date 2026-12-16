@@ -1149,7 +1149,7 @@ impl Nv2a {
                 g.need_mem(pal_a as usize, 1024);
             }
         }
-        let mut hash = hash_fast(self.slice(a, n));
+        let mut hash = crate::jit::hash_mem(self.slice(a, n));
         if code == 0x0B {
             hash ^= hash_fast(self.slice(pal_a, 1024)).rotate_left(7);
         }

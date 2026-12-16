@@ -149,22 +149,7 @@ fn from_mem(sw: u32, v: u32) -> u32 {
     }
 }
 
-/// Somme d'une zone de mémoire (quatre files indépendantes : plus rapide que `jit::hash_fast` sur 2 Mo).
-pub fn hash(d: &[u8]) -> u64 {
-    let mut h = [0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
-    let mut it = d.chunks_exact(32);
-    for c in &mut it {
-        for (k, x) in h.iter_mut().enumerate() {
-            let w = u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap());
-            *x = (*x ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
-        }
-    }
-    let mut r = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47);
-    for &b in it.remainder() {
-        r = (r ^ b as u64).wrapping_mul(0x100_0000_01B3);
-    }
-    r ^ d.len() as u64
-}
+pub use crate::jit::hash_mem as hash;
 
 /// Texture décodée envoyée.
 struct GTex {

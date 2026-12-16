@@ -160,7 +160,7 @@ fn mem_hash(mem: &Mem, r: &[(u32, u32)], full: bool) -> u64 {
         let n = n.min(mem.room(a));
         let b = mem.bytes(a, n);
         h = h.rotate_left(7) ^ if full || b.len() < 4096 {
-            crate::jit::hash_fast(b)
+            crate::jit::hash_mem(b)
         } else {
             let mut x = 0u64;
             let step = (b.len() / 64) & !7;

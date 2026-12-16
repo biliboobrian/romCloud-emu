@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{expand, Ge};
-use crate::jit::hash_fast;
+use crate::jit::hash_mem;
 
 pub struct Level {
     pub w: u32,
@@ -150,7 +150,7 @@ impl Ge {
         let mut hash = 0u64;
         for i in 0..n {
             let (a, b) = size_of(self, i);
-            hash = hash.rotate_left(7) ^ hash_fast(self.mem.slice(a, b));
+            hash = hash.rotate_left(7) ^ hash_mem(self.mem.slice(a, b));
         }
         if let Some(e) = self.tex.map.get_mut(&key) {
             if e.hash == hash && e.img.fb.is_none() {

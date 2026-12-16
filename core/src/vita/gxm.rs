@@ -256,7 +256,7 @@ format!("GXM {:.2} s ({} scènes, {} dessins, {} sommets, {} triangles, {:.1} Mp
         if let Some(c) = hit.as_ref().filter(|c| c.scene == self.scene_id) {
             return Some(Sampler::new(t, c.img.clone()));
         }
-        let mut h = crate::jit::hash_fast(m.slice(t.data(), n));
+        let mut h = crate::jit::hash_mem(m.slice(t.data(), n));
         if matches!(t.format() >> 24, 0x94 | 0x95) {
             h = h.rotate_left(1) ^ crate::jit::hash_fast(m.slice(t.palette(), if t.format() >> 24 == 0x94 { 64 } else { 1024 }));
         }

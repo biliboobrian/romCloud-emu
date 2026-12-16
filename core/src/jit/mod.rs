@@ -291,6 +291,29 @@ pub fn hash(data: &[u8]) -> u64 {
     h
 }
 
+/// Empreinte d'une zone de la mémoire du jeu (textures, images), jamais écrite sur disque : quatre files
+/// indépendantes, 4 fois plus vite que `hash_fast`.
+pub fn hash_mem(d: &[u8]) -> u64 {
+    let mut h = [0x9E37_79B9_7F4A_7C15u64, 0xC2B2_AE3D_27D4_EB4F, 0x1656_67B1_9E37_79F9, 0x27D4_EB2F_1656_67C5];
+    let mut it = d.chunks_exact(32);
+    for c in &mut it {
+        for (k, x) in h.iter_mut().enumerate() {
+            let w = u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap());
+            *x = (*x ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29);
+        }
+    }
+    let mut r = h[0] ^ h[1].rotate_left(17) ^ h[2].rotate_left(31) ^ h[3].rotate_left(47);
+    let mut it = it.remainder().chunks_exact(8);
+    for c in &mut it {
+        r = (r ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        r ^= r >> 29;
+    }
+    for &b in it.remainder() {
+        r = (r ^ b as u64).wrapping_mul(0x100_0000_01B3);
+    }
+    r ^ d.len() as u64
+}
+
 /// Empreinte plus rapide (mots de 8 octets : 8 fois moins de multiplications dépendantes) pour le contenu
 /// du code vérifié pendant le jeu (Nintendo 64) ; `hash` reste celle des caches existants.
 pub fn hash_fast(data: &[u8]) -> u64 {
@@ -305,4 +328,32 @@ pub fn hash_fast(data: &[u8]) -> u64 {
         h = (h ^ b as u64).wrapping_mul(0x100000001B3);
     }
     h ^ data.len() as u64
+}
+
+#[cfg(test)]
+mod tests_hash {
+    /// Chaque octet et la longueur comptent ; mesure à côté de `hash_fast`.
+    #[test]
+    fn hash_mem_voit_tout() {
+        let mut d: Vec<u8> = (0..4096u32).map(|i| (i * 7 + i / 256) as u8).collect();
+        for n in [0, 1, 7, 8, 9, 31, 32, 33, 63, 100, 4096] {
+            let h = super::hash_mem(&d[..n]);
+            for i in (0..n).step_by(if n > 200 { 13 } else { 1 }) {
+                for bit in 0..8 {
+                    d[i] ^= 1 << bit;
+                    assert_ne!(h, super::hash_mem(&d[..n]), "octet {i} sur {n}");
+                    d[i] ^= 1 << bit;
+                }
+            }
+            if n > 0 {
+                assert_ne!(h, super::hash_mem(&d[..n - 1]));
+            }
+        }
+        let big = vec![5u8; 8 << 20];
+        for (name, f) in [("hash_fast", super::hash_fast as fn(&[u8]) -> u64), ("hash_mem", super::hash_mem)] {
+            let t = std::time::Instant::now();
+            let h = f(std::hint::black_box(&big));
+            eprintln!("{name} : {:.1} Go/s ({h:x})", 8.4e-3 / t.elapsed().as_secs_f64());
+        }
+    }
 }

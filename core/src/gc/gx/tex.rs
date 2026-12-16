@@ -206,7 +206,7 @@ impl Cache {
         }
         let total: usize = (0..levels).map(|l| size((w >> l).max(1), (h >> l).max(1), fmt)).sum();
         let data = &src[..total.min(src.len())];
-        let hash = crate::jit::hash_fast(data);
+        let hash = crate::jit::hash_mem(data);
         self.hashed += data.len() as u64;
         if let Some(e) = self.map.get_mut(&key) {
             if e.hash == hash {
