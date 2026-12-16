@@ -816,23 +816,15 @@ fn shade_pixel(s: u32, shade: vec4<i32>, t0: vec4<i32>, t1: vec4<i32>, z_in: u32
     write_color(out);
 }
 
-fn tex_use(s: u32) -> vec2<bool> {
-    let n = select(1u, 2u, cycle_type(s) == 1u);
-    var t0 = false;
-    var t1 = false;
-    for (var c = 0u; c < n; c++) {
-        for (var k = 0u; k < 4u; k++) {
-            let v = cc(c * 8u + k);
-            t0 = t0 || v == 1u || (k == 2u && v == 8u);
-            t1 = t1 || v == 2u || (k == 2u && v == 9u);
-        }
-        for (var k = 4u; k < 8u; k++) {
-            let v = cc(c * 8u + k);
-            t0 = t0 || v == 1u;
-            t1 = t1 || v == 2u;
-        }
-    }
-    return vec2<bool>(t0, t1);
+// Texture t (0 : tuile, 1 : suivante) employée par le cycle c du combineur ; sans boucle : calculé à la
+// réduction du programme (wgsl_spec.rs).
+fn tex_in(c: u32, t: u32) -> bool {
+    let o = c * 8u;
+    let v = t + 1u;
+    return cc(o) == v || cc(o + 1u) == v || cc(o + 2u) == v || cc(o + 2u) == v + 7u || cc(o + 3u) == v || cc(o + 4u) == v || cc(o + 5u) == v || cc(o + 6u) == v || cc(o + 7u) == v;
+}
+fn tex_use(s: u32, t: u32) -> bool {
+    return tex_in(0u, t) || (cycle_type(s) == 1u && tex_in(1u, t));
 }
 
 // Attribut i (0-3 couleur, 4-6 s t w, 7 z) : (valeur, pente en x, pente le long du bord).
@@ -914,20 +906,20 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         let dy = fy - y_top;
         let dx = fx - (xh + dxhdy * dy);
         var z = 0u;
-        if (flags & 4u) != 0u {
+        if (PFLAGS & 4u) != 0u {
             z = min(u32(max(attr(p, 7u, dx, dy) * 8.0, 0.0)), 0x3FFFFu);
         }
         if z_hidden(s, z) {
             return;
         }
         var shade = vec4<i32>(0);
-        if (flags & 1u) != 0u {
+        if (PFLAGS & 1u) != 0u {
             shade = clamp(vec4<i32>(i32(attr(p, 0u, dx, dy)), i32(attr(p, 1u, dx, dy)), i32(attr(p, 2u, dx, dy)), i32(attr(p, 3u, dx, dy))), vec4<i32>(0), vec4<i32>(255));
         }
         var t0 = vec4<i32>(0);
         rh_ok = false;
         var t1 = vec4<i32>(0);
-        if (flags & 2u) != 0u {
+        if (PFLAGS & 2u) != 0u {
             var ts = attr(p, 4u, dx, dy);
             var tt = attr(p, 5u, dx, dy);
             let tw = attr(p, 6u, dx, dy);
@@ -936,14 +928,14 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
                 tt = tt / tw * 32768.0;
             }
             let tile = (flags >> 8u) & 7u;
-            let use_t = tex_use(s);
-            if use_t.x {
+            let use0 = tex_use(s, 0u);
+            if use0 {
                 t0 = tex_sample(s, tile, KIND0, i32(ts), i32(tt));
             }
             // Relief des textures : couleur éclairée par le jeu (ombrage) modulée par la normale de la texture.
             // Orientation de la texture à l'écran : dérivées de s/w et t/w (quotient ; le facteur 1/w ne
             // change pas les directions) ; pente : celle de la case bilinéaire déjà lue, sinon les texels voisins.
-            if (PFLAGS & 33u) == 33u && use_t.x {
+            if (PFLAGS & 33u) == 33u && use0 {
                 var j = vec4<f32>(pf(p, 27u), pf(p, 28u), pf(p, 30u), pf(p, 31u));
                 if ((mhi(s) >> 19u) & 1u) != 0u {
                     let w = attr(p, 6u, dx, dy);
@@ -964,7 +956,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
                 let f = relief(g, j, vec4<f32>(pf(p, 38u), pf(p, 39u), pf(p, 40u), pf(p, 41u)));
                 shade = vec4<i32>(clamp(vec3<i32>(vec3<f32>(shade.xyz) * f), vec3<i32>(0), vec3<i32>(255)), shade.w);
             }
-            if use_t.y {
+            if tex_use(s, 1u) {
                 t1 = tex_sample(s, (tile + 1u) & 7u, KIND1, i32(ts), i32(tt));
             }
         }
@@ -1056,7 +1048,7 @@ fn prim(p: u32, x: i32, y: i32, k: i32) {
         return;
     }
     var tex1 = vec4<i32>(0);
-    if tex_use(s).y {
+    if tex_use(s, 1u) {
         if lisse {
             tex1 = tex_sample_smooth(s, (tile + 1u) & 7u, KIND1, ts, tt);
         } else {

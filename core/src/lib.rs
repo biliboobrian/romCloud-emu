@@ -15,6 +15,7 @@ pub mod xbrz;
 pub mod gb;
 pub mod gc;
 pub(crate) mod gpu_cache;
+mod wgsl_spec;
 pub mod gpu_view;
 pub mod gx4000;
 pub mod jit;

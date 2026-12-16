@@ -81,7 +81,7 @@ fn vs_prim(@builtin(vertex_index) vi: u32, @builtin(instance_index) p: u32) -> V
     var d = 0.0;
     if kind != 0u || (m & (1u << 2u)) != 0u {
         d = f32(min(su(s, 18u) << 1u, 0xFFFFu)) / 65535.0;
-    } else if (flags & 4u) != 0u {
+    } else if (PFLAGS & 4u) != 0u {
         let fx = (x - 0.5) / k;
         let fy = (y - 0.5) / k;
         let dy = fy - pf(p, 7u);

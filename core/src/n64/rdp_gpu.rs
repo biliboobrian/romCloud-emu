@@ -1995,10 +1995,36 @@ fn tri_rows(w: &[u32], y0: f32, y1: f32) -> Option<(f32, f32)> {
     Some((lo, hi))
 }
 
+const SETTINGS: [&str; 22] = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
+
+/// Programme réduit à ces réglages (`wgsl_spec`) : bien plus vite préparé par le pilote que le programme entier
+/// avec ses réglages en constantes. None : réduction impossible (ou N64_SPEC=0), le programme entier sert.
+fn reduced(device: &wgpu::Device, hw: bool, key: &[u32], hwd: bool) -> Option<wgpu::ShaderModule> {
+    use crate::wgsl_spec::{Source, Val};
+    static SRC: [std::sync::OnceLock<Option<Source>>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    let src = SRC[hw as usize].get_or_init(|| {
+        if std::env::var("N64_SPEC").as_deref() == Ok("0") {
+            return None;
+        }
+        let text = if hw { hw_source() } else { include_str!("rdp_gpu.wgsl").to_string() };
+        Source::parse(&text).map_err(|e| eprintln!("[n64] programme de dessin : {e}")).ok()
+    });
+    let mut set: Vec<(&str, Val)> = SETTINGS.iter().zip(key).map(|(n, v)| (*n, Val::U(*v))).collect();
+    set.push(("HW", Val::B(hw)));
+    set.push(("HWD", Val::B(hwd)));
+    let text = src.as_ref()?.reduce(&set, if hw { &["vs_prim", "fs_prim"] } else { &["raster"] }).map_err(|e| eprintln!("[n64] programme de dessin : {e}")).ok()?;
+    Some(device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rdp réduit"), source: wgpu::ShaderSource::Wgsl(text.into()) }))
+}
+
+fn hw_source() -> String {
+    format!("enable dual_source_blending;\nenable clip_distances;\n{}\n{}", include_str!("rdp_gpu.wgsl"), include_str!("rdp_gpu_hw.wgsl"))
+}
+
 /// Programme de dessin pour ces réglages (constantes du programme spécialisé).
 fn make_variant(device: &wgpu::Device, layout: &wgpu::PipelineLayout, module: &wgpu::ShaderModule, cache: Option<&wgpu::PipelineCache>, key: &[u32; 22]) -> wgpu::ComputePipeline {
-    let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
-    let consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
+    let small = reduced(device, false, key, false);
+    let consts: Vec<(&str, f64)> = if small.is_some() { Vec::new() } else { SETTINGS.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect() };
+    let module = small.as_ref().unwrap_or(module);
     device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("raster"),
         layout: Some(layout),
@@ -2029,7 +2055,7 @@ fn hw_texture(device: &wgpu::Device, format: wgpu::TextureFormat, w: u32, h: u32
 impl Hw {
     fn new(device: &wgpu::Device, compute_layout: &wgpu::BindGroupLayout, fixed: &crate::gpu_cache::Shared, dir: Option<&std::path::Path>) -> Hw {
         let cache = crate::gpu_cache::of(fixed);
-        let src = format!("enable dual_source_blending;\nenable clip_distances;\n{}\n{}", include_str!("rdp_gpu.wgsl"), include_str!("rdp_gpu_hw.wgsl"));
+        let src = hw_source();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rdp matériel"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let buf = |binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
@@ -2131,12 +2157,16 @@ impl Hw {
 /// Programme du dessin matériel pour ces réglages (dernier mot : avec profondeur).
 fn make_hw(device: &wgpu::Device, module: &wgpu::ShaderModule, layout: &wgpu::PipelineLayout, cache: Option<&wgpu::PipelineCache>, key: &[u32; 23]) -> wgpu::RenderPipeline {
         let z = key[22] != 0;
-        let names = ["CC0", "CC1", "CC2", "CC3", "CC4", "CC5", "CC6", "CC7", "CC8", "CC9", "CC10", "CC11", "CC12", "CC13", "CC14", "CC15", "MLO", "MHI", "KIND0", "KIND1", "PKIND", "PFLAGS"];
-        let mut consts: Vec<(&str, f64)> = names.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
+        let mut consts: Vec<(&str, f64)> = SETTINGS.iter().zip(key.iter()).map(|(n, v)| (*n, *v as f64)).collect();
         consts.push(("HW", 1.0));
         let mlo = key[16];
         let discard = mlo & 1 != 0 || (mlo & (1 << 13) != 0 && mlo & (1 << 14) == 0);
         consts.push(("HWD", discard as u32 as f64));
+        let small = reduced(device, true, key, discard);
+        if small.is_some() {
+            consts.clear();
+        }
+        let module = small.as_ref().unwrap_or(module);
         let (compare, update) = (mlo & (1 << 4) != 0, mlo & (1 << 5) != 0);
         let opts = wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() };
         // Mélange : couleur × poids + image × (1 − poids) (poids : alpha de la seconde sortie) ; alpha écrit.
@@ -2218,4 +2248,39 @@ fn gather<K: Copy + Eq + std::hash::Hash + Send + Sync, P: Send>(have: &mut Hash
         have.insert(*k, p.into_inner().unwrap().expect("programme créé"));
     }
     !miss.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::wgsl_spec::{Source, Val};
+
+    /// Les deux programmes de dessin, réduits à des réglages au hasard, sont acceptés par naga.
+    #[test]
+    fn programmes_reduits() {
+        let mut x = 0x1234_5678u32;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for (hw, text) in [(false, include_str!("rdp_gpu.wgsl").to_string()), (true, super::hw_source())] {
+            let src = Source::parse(&text).unwrap();
+            for n in 0..300 {
+                let mut set: Vec<(&str, Val)> = super::SETTINGS.iter().map(|s| (*s, Val::U(rnd()))).collect();
+                for s in &mut set[..16] {
+                    s.1 = Val::U(rnd() % 32);
+                }
+                for (i, m) in [(18, 8), (19, 8), (20, 4), (21, 64)] {
+                    set[i].1 = Val::U(rnd() % m);
+                }
+                set.push(("HW", Val::B(hw)));
+                set.push(("HWD", Val::B(n % 2 == 1)));
+                let t = src.reduce(&set, if hw { &["vs_prim", "fs_prim"] } else { &["raster"] }).unwrap();
+                assert!(t.len() < text.len());
+                let m = wgpu::naga::front::wgsl::parse_str(&t).unwrap_or_else(|e| panic!("{}\n{t}", e.emit_to_string(&t)));
+                wgpu::naga::valid::Validator::new(wgpu::naga::valid::ValidationFlags::all(), wgpu::naga::valid::Capabilities::all()).validate(&m).unwrap_or_else(|e| panic!("{e:?}\n{t}"));
+            }
+        }
+    }
 }
