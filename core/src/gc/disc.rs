@@ -1,6 +1,9 @@
 //! Image de disque GameCube lue au fur et à mesure : ISO / GCM, CHD, CISO, WIA et RVZ (zstd, sans compression, PURGE).
 use std::collections::HashMap;
-use crate::chd::DiscFile as File;
+use std::sync::Arc;
+
+use crate::chd::{Ahead, DiscFile as File};
+use crate::psx::disc::read_at;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -20,7 +23,16 @@ struct Raw {
 enum Kind {
     Plain,
     Ciso { block: u64, map: Vec<u32> },
-    Wia { chunk: u64, method: u32, head: Vec<u8>, raws: Vec<Raw>, groups: Vec<Group> },
+    Wia(Arc<Wia>),
+}
+/// WIA ou RVZ : ce qu'il faut pour décompresser un groupe, partagé entre les fils.
+struct Wia {
+    file: std::fs::File,
+    chunk: u64,
+    method: u32,
+    head: Vec<u8>,
+    raws: Vec<Raw>,
+    groups: Vec<Group>,
 }
 
 pub struct Disc {
@@ -28,6 +40,9 @@ pub struct Disc {
     kind: Kind,
     cache: HashMap<u32, (Vec<u8>, u64)>,
     stamp: u64,
+    /// Groupes décompressés d'avance par d'autres fils (au premier besoin), et dernier groupe lu.
+    ahead: Option<Ahead>,
+    last: u32,
     pub size: u64,
 }
 
@@ -220,11 +235,12 @@ impl Disc {
                         }
                     })
                     .collect();
-                (Kind::Wia { chunk, method, head: d[16..144].to_vec(), raws, groups }, size)
+                let file = std::fs::File::open(path).map_err(|e| format!("{} : {e}", path.display()))?;
+                (Kind::Wia(Arc::new(Wia { file, chunk, method, head: d[16..144].to_vec(), raws, groups })), size)
             }
             _ => (Kind::Plain, len),
         };
-        let mut d = Disc { f, kind, cache: HashMap::new(), stamp: 0, size };
+        let mut d = Disc { f, kind, cache: HashMap::new(), stamp: 0, ahead: None, last: u32::MAX, size };
         let mut b = [0; 0x20];
         d.read(0, &mut b)?;
         if be32(&b, 0x18) == 0x5D1C_9EA3 {
@@ -273,8 +289,8 @@ impl Disc {
                     }
                     n
                 }
-                Kind::Wia { chunk, head, raws, .. } => {
-                    let chunk = *chunk;
+                Kind::Wia(w) => {
+                    let (chunk, head, raws) = (w.chunk, &w.head, &w.raws);
                     if o < head.len() as u64 {
                         let n = rest.min(head.len() - o as usize);
                         out[done..done + n].copy_from_slice(&head[o as usize..o as usize + n]);
@@ -285,7 +301,7 @@ impl Disc {
                         let start = r.off + rel / chunk * chunk;
                         let len = chunk.min(r.off + r.size - start);
                         let n = rest.min((len - i) as usize);
-                        self.group(g, start, len as usize)?;
+                        self.group(g)?;
                         let d = &self.cache[&g].0;
                         let a = (i as usize).min(d.len());
                         let e = (i as usize + n).min(d.len());
@@ -303,26 +319,23 @@ impl Disc {
         Ok(())
     }
 
-    fn group(&mut self, g: u32, start: u64, len: usize) -> Result<(), String> {
+    fn group(&mut self, g: u32) -> Result<(), String> {
         self.stamp += 1;
         let stamp = self.stamp;
         if let Some(e) = self.cache.get_mut(&g) {
             e.1 = stamp;
             return Ok(());
         }
-        let Kind::Wia { method, groups, .. } = &self.kind else { return Ok(()) };
-        let gr = groups.get(g as usize).ok_or("groupe RVZ absent")?;
-        let data = if gr.size == 0 {
-            vec![0; len]
-        } else {
-            let raw = at(&mut self.f, gr.off, gr.size as usize).ok_or("RVZ tronqué")?;
-            let inner = if gr.packed != 0 { gr.packed as usize } else { len };
-            let d = if gr.compressed { unpack(*method, raw, inner)? } else { raw };
-            if gr.packed != 0 {
-                rvz_unpack(&d, len, start)
-            } else {
-                d
-            }
+        let Kind::Wia(w) = &self.kind else { return Ok(()) };
+        // Lecture à la suite : les groupes suivants sont préparés pendant que le jeu emploie celui-ci.
+        let (w, follows) = (w.clone(), g == self.last.wrapping_add(1));
+        self.last = g;
+        if follows {
+            self.ask(&w, g + 1..g + 3);
+        }
+        let data = match self.ahead.as_mut().and_then(|a| a.take(g as usize)).flatten() {
+            Some(d) => d,
+            None => w.group(g)?,
         };
         if self.cache.len() >= 64 {
             let old = self.cache.iter().min_by_key(|e| e.1 .1).map(|e| *e.0).unwrap();
@@ -330,6 +343,55 @@ impl Disc {
         }
         self.cache.insert(g, (data, stamp));
         Ok(())
+    }
+
+    /// Groupes bientôt lus : décompressés d'avance.
+    fn ask(&mut self, w: &Arc<Wia>, g: std::ops::Range<u32>) {
+        let want: Vec<usize> = g.filter(|g| (*g as usize) < w.groups.len() && !self.cache.contains_key(g)).map(|g| g as usize).collect();
+        if !want.is_empty() {
+            let new = || {
+                let w = w.clone();
+                Ahead::new(w.chunk as usize, Arc::new(move |g| w.group(g as u32).ok()))
+            };
+            self.ahead.get_or_insert_with(new).ask(&want);
+        }
+    }
+
+    /// Octets [off, off + len) bientôt lus : préparés d'avance.
+    pub fn prefetch(&mut self, off: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        match &self.kind {
+            Kind::Plain => self.f.prefetch(off, len),
+            Kind::Ciso { .. } => {}
+            Kind::Wia(w) => {
+                let w = w.clone();
+                let end = off + len.min(crate::chd::READY as u64 / 2);
+                for r in w.raws.iter().filter(|r| off < r.off + r.size && end > r.off) {
+                    let at = |p: u64| r.group + ((p.clamp(r.off, r.off + r.size - 1) - r.off) / w.chunk) as u32;
+                    self.ask(&w, at(off)..at(end - 1) + 1);
+                }
+            }
+        }
+    }
+}
+
+impl Wia {
+    /// Contenu d'un groupe.
+    fn group(&self, g: u32) -> Result<Vec<u8>, String> {
+        let gr = self.groups.get(g as usize).ok_or("groupe RVZ absent")?;
+        let r = self.raws.iter().find(|r| g >= r.group && ((g - r.group) as u64) < r.size.div_ceil(self.chunk)).ok_or("groupe RVZ sans place")?;
+        let start = r.off + (g - r.group) as u64 * self.chunk;
+        let len = self.chunk.min(r.off + r.size - start) as usize;
+        if gr.size == 0 {
+            return Ok(vec![0; len]);
+        }
+        let mut raw = vec![0; gr.size as usize];
+        read_at(&self.file, gr.off, &mut raw).ok_or("RVZ tronqué")?;
+        let inner = if gr.packed != 0 { gr.packed as usize } else { len };
+        let d = if gr.compressed { unpack(self.method, raw, inner)? } else { raw };
+        Ok(if gr.packed != 0 { rvz_unpack(&d, len, start) } else { d })
     }
 }
 
@@ -422,6 +484,7 @@ mod tests {
             let mut d = Disc::open(&p).unwrap();
             for (o, n) in [(0usize, 0x30usize), (0x70, 0x40), (0x1F_FFF0, 0x40), (0x3F_FF00, 0x2_0100), (0x83_2101, 77777)] {
                 let mut b = vec![1; n];
+                d.prefetch(o as u64, n as u64);
                 d.read(o as u64, &mut b).unwrap();
                 assert!(b == img[o..o + n], "format {k} {o:x}");
             }

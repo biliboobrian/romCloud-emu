@@ -374,6 +374,9 @@ impl Cdrom {
                 }
                 self.loc = (unbcd(p[0]) * 60 + unbcd(p[1])) * 75 + unbcd(p[2]) - 150;
                 self.loc_set = true;
+                if let Some(d) = &mut self.disc {
+                    d.coming(self.loc);
+                }
                 self.push(3, vec![s], now);
             }
             0x03 => {

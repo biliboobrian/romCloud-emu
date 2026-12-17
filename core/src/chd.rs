@@ -8,7 +8,7 @@ use std::path::Path;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::psx::disc::{field, Blocks, Chd, CHD_FRAME};
+use crate::psx::disc::{field, Chd, CHD_FRAME};
 
 const SECTOR: u64 = 2048;
 
@@ -45,20 +45,21 @@ struct Queue {
 }
 
 /// Octets prêts gardés au plus.
-const READY: usize = 16 << 20;
+pub(crate) const READY: usize = 16 << 20;
 
 impl Ahead {
-    pub(crate) fn new(core: &Arc<Blocks>) -> Ahead {
+    /// `decode` : contenu d'un bloc (None : illisible) ; `size` : ses octets.
+    pub(crate) fn new(size: usize, decode: Arc<dyn Fn(usize) -> Option<Vec<u8>> + Send + Sync>) -> Ahead {
         let s = Arc::new((Mutex::new(Queue::default()), Condvar::new(), Condvar::new()));
         let n = std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(1, 3);
         for _ in 0..n {
-            let (s, core) = (s.clone(), core.clone());
-            let _ = std::thread::Builder::new().name("disque".into()).spawn(move || Self::work(&s, &core));
+            let (s, decode) = (s.clone(), decode.clone());
+            let _ = std::thread::Builder::new().name("disque".into()).spawn(move || Self::work(&s, size, &*decode));
         }
         Ahead { s }
     }
 
-    fn work(s: &(Mutex<Queue>, Condvar, Condvar), core: &Blocks) {
+    fn work(s: &(Mutex<Queue>, Condvar, Condvar), size: usize, decode: &dyn Fn(usize) -> Option<Vec<u8>>) {
         let mut g = s.0.lock().unwrap();
         while !g.stop {
             let Some(n) = g.todo.pop_front() else {
@@ -71,14 +72,11 @@ impl Ahead {
             }
             g.slots.insert(n, Slot::Busy);
             drop(g);
-            let d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut d = vec![0; core.hunk_bytes];
-                core.decode(n, &mut d).map(|_| d)
-            }));
+            let d = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(n)));
             g = s.0.lock().unwrap();
             g.slots.insert(n, Slot::Ready(d.unwrap_or(None)));
             g.ready.push_back(n);
-            while g.ready.len() * core.hunk_bytes > READY {
+            while g.ready.len() * size > READY {
                 let old = g.ready.pop_front().unwrap();
                 g.slots.remove(&old);
             }

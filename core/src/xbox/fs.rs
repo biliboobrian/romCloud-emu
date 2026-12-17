@@ -40,6 +40,7 @@ impl Xiso {
     }
     fn read_at(&self, pos: u64, buf: &mut [u8]) -> usize {
         let mut f = self.file.lock().unwrap();
+        f.prefetch(self.base + pos, buf.len() as u64);
         if f.seek(SeekFrom::Start(self.base + pos)).is_err() {
             return 0;
         }

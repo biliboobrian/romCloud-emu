@@ -72,7 +72,7 @@ pub(crate) struct Blocks {
 }
 
 /// Lecture à une position donnée, sans toucher à celle du fichier (plusieurs fils à la fois).
-fn read_at(f: &File, mut at: u64, mut out: &mut [u8]) -> Option<()> {
+pub(crate) fn read_at(f: &File, mut at: u64, mut out: &mut [u8]) -> Option<()> {
     while !out.is_empty() {
         #[cfg(unix)]
         let n = std::os::unix::fs::FileExt::read_at(f, out, at);
@@ -278,7 +278,14 @@ impl Chd {
         let want: Vec<usize> = (n..end).filter(|n| !self.cache.iter().any(|c| c.0 == *n)).collect();
         if !want.is_empty() {
             let core = &self.core;
-            self.ahead.get_or_insert_with(|| crate::chd::Ahead::new(core)).ask(&want);
+            let new = || {
+                let core = core.clone();
+                crate::chd::Ahead::new(core.hunk_bytes, std::sync::Arc::new(move |n| {
+                    let mut d = vec![0; core.hunk_bytes];
+                    core.decode(n, &mut d).map(|_| d)
+                }))
+            };
+            self.ahead.get_or_insert_with(new).ask(&want);
         }
     }
 
@@ -519,6 +526,18 @@ impl Disc {
     /// Numéro (à partir de 0) de la piste qui contient le secteur.
     pub fn track_at(&self, lba: i32) -> usize {
         self.tracks.iter().rposition(|t| lba >= t.index0).unwrap_or(0)
+    }
+
+    /// Lecture qui commencera à `lba` (la tête se déplace) : préparée d'avance.
+    pub fn coming(&mut self, lba: i32) {
+        let t = &self.tracks[self.track_at(lba)];
+        if lba < t.data_lba || lba >= t.end {
+            return;
+        }
+        if let Source::Chd(c) = &mut self.src {
+            let n = (t.place + (lba - t.data_lba) as u64) as usize / (c.hunk_bytes / CHD_FRAME);
+            c.prefetch(n, (FOLLOW / c.hunk_bytes).max(2));
+        }
     }
 
     /// Secteur de 2352 octets ; zéros hors du disque (ou dans un intervalle non stocké).

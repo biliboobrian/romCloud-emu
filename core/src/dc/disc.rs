@@ -186,6 +186,16 @@ impl Disc {
         self.tracks.iter().rposition(|t| fad >= t.fad).unwrap_or(0)
     }
 
+    /// Lecture de `n` secteurs demandée (la tête se déplace) : préparée d'avance.
+    pub fn coming(&mut self, fad: i32, n: u32) {
+        let Some(t) = self.tracks.get(self.track_at(fad)).filter(|t| fad >= t.fad && fad < t.end) else { return };
+        if let Source::Chd(c) = &mut self.src {
+            let per = (c.hunk_bytes / CHD_FRAME) as u64;
+            let (a, b) = (t.place + (fad - t.fad) as u64, t.place + (fad - t.fad) as u64 + n.clamp(1, (t.end - fad) as u32) as u64 - 1);
+            c.prefetch((a / per) as usize, ((b / per - a / per + 1) as usize).min(crate::chd::READY / 2 / c.hunk_bytes));
+        }
+    }
+
     /// Secteur de 2352 octets ; rend faux hors des pistes (zéros).
     pub fn read(&mut self, fad: i32, out: &mut [u8; SECTOR]) -> bool {
         out.fill(0);

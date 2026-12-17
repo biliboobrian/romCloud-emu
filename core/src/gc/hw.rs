@@ -84,6 +84,8 @@ pub struct Hw {
     pub mi: [u16; 64],
     pub di: [u32; 10],
     di_done: u32,
+    /// Lecture en cours : place en mémoire, position sur le disque, octets.
+    di_read: Option<(usize, u64, usize)>,
     pub disc: Option<Disc>,
     pub exi: Exi,
     pub si: Si,
@@ -136,6 +138,7 @@ impl Hw {
             mi: [0; 64],
             di: [0; 10],
             di_done: 0,
+            di_read: None,
             disc,
             exi: Exi::new(pal),
             si: Si::new(),
@@ -596,16 +599,12 @@ impl Hw {
                 let off = if c & 0x40 != 0 { 0 } else { off };
                 let a = mar as usize;
                 let n = (len as usize).min(RAM_SIZE as usize - a.min(RAM_SIZE as usize));
-                let mut buf = vec![0; n];
+                // Les données arrivent à la fin de la commande : d'ici là, d'autres fils les décompressent.
                 match &mut self.disc {
-                    Some(d) => {
-                        if d.read(off, &mut buf).is_err() {
-                            self.di_done = 4;
-                        }
-                    }
+                    Some(d) => d.prefetch(off, n as u64),
                     None => self.di_done = 4,
                 }
-                self.ram[a..a + n].copy_from_slice(&buf);
+                self.di_read = Some((a, off, n));
                 // Environ 0,3 ms de recherche, 12 Mo/s (lecteur plus rapide que l'original).
                 t = 150_000 + n as u64 * 40;
             }
@@ -634,6 +633,11 @@ impl Hw {
         self.after(Ev::Di, t);
     }
     fn di_complete(&mut self) {
+        if let (Some((a, off, n)), Some(d)) = (self.di_read.take(), &mut self.disc) {
+            if d.read(off, &mut self.ram[a..a + n]).is_err() {
+                self.di_done = 4;
+            }
+        }
         self.di[7] &= !1;
         if self.di_done == 0x10 {
             self.di[5] = self.di[5].wrapping_add(self.di[6]);

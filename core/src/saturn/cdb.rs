@@ -477,6 +477,9 @@ impl CdBlock {
     fn begin(&mut self, fad: u32, after: u8) {
         let far = self.fad.abs_diff(fad);
         self.fad = fad;
+        if let Some(d) = &mut self.disc {
+            d.coming(fad as i32 - 150);
+        }
         self.seek = 2 + (far / 12000).min(12);
         if far > 75 {
             self.seek += 4;

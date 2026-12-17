@@ -296,6 +296,9 @@ impl Dc {
                     // Lecture : environ 4 Mo/s.
                     let n = self.hle.params[1] as u64 * 2048;
                     self.hle.ready = self.now() + 100_000 + n * 50;
+                    if matches!(r4, 16 | 17 | 28 | 29) {
+                        self.gd.disc.coming(self.hle.params[0] as i32, self.hle.params[1]);
+                    }
                 }
                 id
             }
