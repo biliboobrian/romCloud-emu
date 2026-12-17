@@ -144,8 +144,8 @@ impl GpuRaster {
         let src = include_str!("shader.wgsl");
         let (a, b) = src.split_at(src.find("// --- sortie").expect("marque du nuanceur"));
         let params = &a[a.find("struct Params").unwrap()..a.find("@group").unwrap()];
-        let m_draw = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("psx dessin"), source: wgpu::ShaderSource::Wgsl(a.into()) });
-        let m_io = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("psx sortie"), source: wgpu::ShaderSource::Wgsl(format!("{params}{b}").into()) });
+        let m_draw = crate::gpu_cache::module(&device, wgpu::ShaderModuleDescriptor { label: Some("psx dessin"), source: wgpu::ShaderSource::Wgsl(a.into()) });
+        let m_io = crate::gpu_cache::module(&device, wgpu::ShaderModuleDescriptor { label: Some("psx sortie"), source: wgpu::ShaderSource::Wgsl(format!("{params}{b}").into()) });
         let entry = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let ro = wgpu::BufferBindingType::Storage { read_only: true };
         let rw = wgpu::BufferBindingType::Storage { read_only: false };

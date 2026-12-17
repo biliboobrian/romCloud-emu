@@ -323,7 +323,7 @@ impl GpuRdp {
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("rdp"), data: data.as_deref(), fallback: true }) }
         });
         let fixed = crate::gpu_cache::open(&device, &info, dir, "rdp");
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        let module = crate::gpu_cache::module(&device, wgpu::ShaderModuleDescriptor {
             label: Some("rdp"),
             source: wgpu::ShaderSource::Wgsl(include_str!("rdp_gpu.wgsl").into()),
         });
@@ -2013,7 +2013,7 @@ fn reduced(device: &wgpu::Device, hw: bool, key: &[u32], hwd: bool) -> Option<wg
     set.push(("HW", Val::B(hw)));
     set.push(("HWD", Val::B(hwd)));
     let text = src.as_ref()?.reduce(&set, if hw { &["vs_prim", "fs_prim"] } else { &["raster"] }).map_err(|e| eprintln!("[n64] programme de dessin : {e}")).ok()?;
-    Some(device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rdp réduit"), source: wgpu::ShaderSource::Wgsl(text.into()) }))
+    Some(crate::gpu_cache::module(&device, wgpu::ShaderModuleDescriptor { label: Some("rdp réduit"), source: wgpu::ShaderSource::Wgsl(text.into()) }))
 }
 
 fn hw_source() -> String {
@@ -2056,7 +2056,7 @@ impl Hw {
     fn new(device: &wgpu::Device, compute_layout: &wgpu::BindGroupLayout, fixed: &crate::gpu_cache::Shared, dir: Option<&std::path::Path>) -> Hw {
         let cache = crate::gpu_cache::of(fixed);
         let src = hw_source();
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("rdp matériel"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let module = crate::gpu_cache::module(&device, wgpu::ShaderModuleDescriptor { label: Some("rdp matériel"), source: wgpu::ShaderSource::Wgsl(src.into()) });
         let vf = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let buf = |binding: u32, visibility: wgpu::ShaderStages, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
             binding,

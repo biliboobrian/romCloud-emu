@@ -155,7 +155,7 @@ pub fn depth_state(k: &Key, z24: wgpu::TextureFormat) -> Option<wgpu::DepthStenc
 
 fn build(s: &Shared, k: &Key) -> wgpu::RenderPipeline {
     let src = wgsl(k);
-    let module = s.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("nv2a"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    let module = crate::gpu_cache::module(&s.device, wgpu::ShaderModuleDescriptor { label: Some("nv2a"), source: wgpu::ShaderSource::Wgsl(src.into()) });
     use wgpu::VertexFormat as V;
     let mut at: Vec<wgpu::VertexAttribute> = (0..7).map(|j| wgpu::VertexAttribute { format: V::Float32x4, offset: 16 * j, shader_location: j as u32 }).collect();
     at.push(wgpu::VertexAttribute { format: V::Float32, offset: 112, shader_location: 7 });

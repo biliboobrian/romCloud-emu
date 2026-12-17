@@ -91,7 +91,7 @@ fn depth_state(k: &Key) -> wgpu::DepthStencilState {
 
 fn build(s: &Shared, k: &Key) -> wgpu::RenderPipeline {
     let src = wgsl(k);
-    let module = s.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gx"), source: wgpu::ShaderSource::Wgsl(src.into()) });
+    let module = crate::gpu_cache::module(&s.device, wgpu::ShaderModuleDescriptor { label: Some("gx"), source: wgpu::ShaderSource::Wgsl(src.into()) });
     let mut at = vec![wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 }];
     let mut off = 12;
     for c in 0..nchan(k) as u32 {

@@ -290,9 +290,9 @@ impl Gpu {
         let bgl2 = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("vdp2"), entries: &[uni_entry(48), storage(1, true), storage(2, true), storage(3, true), storage(4, true), storage(5, true), storage(6, false)] });
         let pl1 = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl1)], ..Default::default() });
         let pl2 = d.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl2)], ..Default::default() });
-        let m1 = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vdp1"), source: wgpu::ShaderSource::Wgsl(o.v1.clone().unwrap_or_else(|| include_str!("vdp1.wgsl").to_string()).into()) });
+        let m1 = crate::gpu_cache::module(d, wgpu::ShaderModuleDescriptor { label: Some("vdp1"), source: wgpu::ShaderSource::Wgsl(o.v1.clone().unwrap_or_else(|| include_str!("vdp1.wgsl").to_string()).into()) });
         let mixed = o.mixed.unwrap_or(info.device_type != wgpu::DeviceType::DiscreteGpu);
-        let m2 = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("vdp2"), source: wgpu::ShaderSource::Wgsl(o.v2.clone().unwrap_or_else(|| if mixed { include_str!("mix.wgsl") } else { include_str!("vdp2.wgsl") }.to_string()).into()) });
+        let m2 = crate::gpu_cache::module(d, wgpu::ShaderModuleDescriptor { label: Some("vdp2"), source: wgpu::ShaderSource::Wgsl(o.v2.clone().unwrap_or_else(|| if mixed { include_str!("mix.wgsl") } else { include_str!("vdp2.wgsl") }.to_string()).into()) });
         for (n, m) in [("vdp1", &m1), ("vdp2", &m2)] {
             for msg in pollster::block_on(m.get_compilation_info()).messages {
                 log(&format!("saturn, nuanceur {n} : {} ({:?})", msg.message, msg.location.map(|l| (l.line_number, l.line_position))));

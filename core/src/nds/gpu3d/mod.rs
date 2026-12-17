@@ -168,7 +168,7 @@ impl Core {
         let bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ds"), entries: &[uniform(0), storage(1, true), storage(2, true), storage(3, true), storage(4, false), storage(5, false), storage(6, false), storage(7, false)] });
         let compose_bgl = d.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("ds composition"), entries: &[uniform(0), storage(1, true), storage(2, true), storage(3, false)] });
         let pipe = |src: &str, label: &str, name: &str, layout: &wgpu::BindGroupLayout| {
-            let module = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
+            let module = crate::gpu_cache::module(d, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(src.into()) });
             for m in pollster::block_on(module.get_compilation_info()).messages {
                 log(&format!("ds, programme {name} : {} ({:?})", m.message, m.location));
             }

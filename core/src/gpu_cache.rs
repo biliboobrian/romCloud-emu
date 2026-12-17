@@ -29,6 +29,15 @@ pub fn open(device: &wgpu::Device, info: &wgpu::AdapterInfo, dir: Option<&Path>,
     Some(Arc::new(Fixed { cache, path, size: AtomicUsize::new(data.map_or(0, |d| d.len())) }))
 }
 
+/// Programme écrit par nous : mêmes contrôles que d'ordinaire, sauf le compteur que wgpu ajoute à chaque boucle contre
+/// les boucles sans fin (il coûte plusieurs instructions par tour et empêche le pilote de dérouler les courtes).
+pub fn module(d: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks { force_loop_bounding: false, ..wgpu::ShaderRuntimeChecks::checked() };
+    // SAFETY : les boucles de nos programmes ont toutes un nombre de tours fixé à l'entrée, ou suivent une liste qui
+    // finit ; les contrôles de bornes restent.
+    unsafe { d.create_shader_module_trusted(desc, checks) }
+}
+
 /// Cache à donner à la création d'un programme.
 pub fn of(f: &Shared) -> Option<&wgpu::PipelineCache> {
     f.as_ref().map(|f| &f.cache)

@@ -366,7 +366,7 @@ impl Worker {
             // vide si elles ne conviennent pas.
             unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("dreamcast"), data: data.as_deref(), fallback: true }) }
         });
-        let module = |label: &str, s: &str| device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(s.to_string().into()) });
+        let module = |label: &str, s: &str| crate::gpu_cache::module(&device, wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(s.to_string().into()) });
         let early = feat.contains(wgpu::Features::SHADER_EARLY_DEPTH_TEST);
         let draw_m = module("dessin", &include_str!("draw.wgsl").replace("/*TOT*/", if early { "@early_depth_test(force)" } else { "" }));
         let res_m = module("fin de passage", include_str!("resolve.wgsl"));
