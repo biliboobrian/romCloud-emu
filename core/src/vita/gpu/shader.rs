@@ -11,6 +11,10 @@ use std::mem::offset_of;
 use super::super::gxp::{self, Gxp, Input};
 use super::super::usse::{slot_of, Back, Bank, Ctx, Fc, Lower, Opnd, Ty, U};
 
+/// Arrondit un flottant à onze chiffres binaires, au plus proche (pair), avant la conversion câblée en demi-précision :
+/// WGSL ne fixe pas l'arrondi de celle-ci, et les pilotes suppriment un aller-retour « inutile » (donc l'arrondi avec).
+const ROUND: &str = "fn rh(a: u32) -> f32 { return bitcast<f32>((a + 0xFFFu + ((a >> 13u) & 1u)) & 0xFFFFE000u); }\n";
+
 /// Programme traduit.
 pub struct Built {
     pub wgsl: String,
@@ -43,6 +47,10 @@ struct Wg<'a> {
     g: &'a Gxp,
     units: &'a [u32],
     bad: Option<String>,
+    /// Valeur en cours des registres (programme sans saut : chaque lecture a une seule source).
+    cur: HashMap<String, u32>,
+    /// Mots faits de morceaux : mot d'avant, valeur, place, taille.
+    parts: HashMap<u32, (u32, u32, u32, u32)>,
 }
 
 fn reg(off: usize) -> String {
@@ -87,6 +95,11 @@ impl Wg<'_> {
         self.regs.insert(n.to_string());
         n.to_string()
     }
+    /// Registre écrit autrement que par `st`.
+    fn name_w(&mut self, n: &str) -> String {
+        self.cur.remove(n);
+        self.name(n)
+    }
     fn f2(&mut self, op: &str, a: u32, b: u32) -> u32 {
         self.e(format!("bitcast<u32>(bitcast<f32>(v{a}) {op} bitcast<f32>(v{b}))"))
     }
@@ -121,11 +134,17 @@ impl Back for Wg<'_> {
     }
     fn ld(&mut self, off: usize) -> u32 {
         let n = self.name(&reg(off));
-        self.e(n)
+        if let Some(&v) = self.cur.get(&n) {
+            return v;
+        }
+        let v = self.e(n.clone());
+        self.cur.insert(n, v);
+        v
     }
     fn st(&mut self, off: usize, v: u32) {
         let n = self.name(&reg(off));
         let _ = writeln!(self.s, "    {n} = v{v};");
+        self.cur.insert(n, v);
     }
     fn iadd(&mut self, a: u32, b: u32) -> u32 {
         self.e(format!("v{a} + v{b}"))
@@ -243,17 +262,37 @@ impl Back for Wg<'_> {
                 let uv = format!("vec2<f32>({}, {})", m[0], m[1]);
                 let s = self.sample(j, &uv, arg2 & 15, [m[3].as_str(), m[4].as_str(), m[5].as_str(), m[6].as_str()]);
                 for (i, c) in ["x", "y", "z", "w"].iter().enumerate() {
-                    let n = self.name(&format!("m{}", 16 + i));
+                    let n = self.name_w(&format!("m{}", 16 + i));
                     let _ = writeln!(self.s, "    {n} = bitcast<u32>({s}.{c});");
                 }
             }
             3 | 4 => {
-                let (a, r) = (self.name("m0"), self.name("m16"));
+                let (a, r) = (self.name("m0"), self.name_w("m16"));
                 let _ = writeln!(self.s, "    {r} = bitcast<u32>({}(bitcast<f32>({a})));", if kind == 3 { "log2" } else { "exp2" });
             }
             1 | 2 => self.bad = Some("accès à la mémoire".into()),
             _ => self.bad = Some("registre calculé".into()),
         }
+    }
+    fn half(&mut self, to: bool, a: u32) -> Option<u32> {
+        Some(if to { self.e(format!("pack2x16float(vec2<f32>(rh(v{a}), 0.0))")) } else { self.e(format!("bitcast<u32>(unpack2x16float(v{a}).x)")) })
+    }
+    fn join(&mut self, old: u32, v: u32, sh: u32, n: u32) -> Option<u32> {
+        let r = self.e(format!("insertBits(v{old}, v{v}, {sh}u, {n}u)"));
+        self.parts.insert(r, (old, v, sh, n));
+        Some(r)
+    }
+    fn part(&mut self, mut w: u32, sh: u32, n: u32) -> Option<u32> {
+        while let Some(&(old, v, s, m)) = self.parts.get(&w) {
+            if (s, m) == (sh, n) {
+                return Some(self.e(format!("v{v} & {}u", (1u32 << n) - 1)));
+            }
+            if s < sh + n && sh < s + m {
+                break;
+            }
+            w = old;
+        }
+        Some(self.e(format!("extractBits(v{w}, {sh}u, {n}u)")))
     }
 }
 
@@ -305,7 +344,7 @@ pub fn build(g: &Gxp, ty: u32) -> Result<Built, String> {
     }
     let loc = |src: u8| vars.iter().position(|&v| v == src).unwrap();
     let nop = Opnd { bank: Bank::Pa, num: 0, ty: Ty::F32, swz: [0, 1, 2, 3], neg: false, abs: false };
-    let mut w = Wg { s: String::new(), n: 0, regs: BTreeSet::new(), perm: HashMap::new(), g, units: &units, bad: None };
+    let mut w = Wg { s: String::new(), n: 0, regs: BTreeSet::new(), perm: HashMap::new(), g, units: &units, bad: None, cur: HashMap::new(), parts: HashMap::new() };
     // Entrées : valeurs interpolées et textures lues d'avance, rangées dans les registres comme `raster::put_inputs`.
     for i in &g.inputs {
         match *i {
@@ -355,13 +394,13 @@ pub fn build(g: &Gxp, ty: u32) -> Result<Built, String> {
     let branches = !p.labels.is_empty();
     for pc in 0..=p.ops.len() {
         if let Some(&s) = slots.get(&pc) {
-            let (a, x) = (w.name("act"), w.name(&format!("w{s}")));
+            let (a, x) = (w.name_w("act"), w.name_w(&format!("w{s}")));
             let _ = writeln!(w.s, "    {a} = {a} | {x};\n    {x} = 0u;");
         }
         let Some(o) = p.ops.get(pc) else { break };
         if let U::Branch(t) = o.u {
             let m = Lower { b: &mut w, masked: p.masked, branches }.masks(o.pred)[0].unwrap();
-            let (a, x) = (w.name("act"), w.name(&format!("w{}", slots[&t])));
+            let (a, x) = (w.name_w("act"), w.name_w(&format!("w{}", slots[&t])));
             let _ = writeln!(w.s, "    {x} = {x} | v{m};\n    {a} = {a} & ~v{m};");
         } else {
             Lower { b: &mut w, masked: p.masked, branches }.op(o);
@@ -418,6 +457,7 @@ pub fn build(g: &Gxp, ty: u32) -> Result<Built, String> {
     let mut s = String::new();
     let _ = writeln!(s, "struct U {{ size: vec4<f32>, tx: array<vec4<f32>, {}>, sa: array<vec4<u32>, {}> }}", units.len().max(1), nsa / 4);
     s.push_str("@group(0) @binding(0) var<uniform> u: U;\n");
+    s.push_str(ROUND);
     for j in 0..units.len() {
         let _ = writeln!(s, "@group(1) @binding({}) var tex{j}: texture_2d<f32>;\n@group(1) @binding({}) var smp{j}: sampler;", 2 * j, 2 * j + 1);
     }

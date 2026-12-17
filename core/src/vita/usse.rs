@@ -1111,6 +1111,17 @@ pub(crate) trait Back {
     fn perm(&mut self, a: Self::V, p: [usize; 4]) -> Self::V;
     /// Routine : 0 texture, 1 mémoire et accès calculés, 2 log2, 3 exp2 (voir `helper`).
     fn call(&mut self, kind: u32, arg: u32, arg2: u32);
+    /// Conversions directes, si la réalisation en a : flottant vers demi-précision (`to`) ou retour.
+    fn half(&mut self, _to: bool, _a: Self::V) -> Option<Self::V> {
+        None
+    }
+    /// `v` rangé dans les `n` bits de `old` à partir de `sh`, et bits relus.
+    fn join(&mut self, _old: Self::V, _v: Self::V, _sh: u32, _n: u32) -> Option<Self::V> {
+        None
+    }
+    fn part(&mut self, _w: Self::V, _sh: u32, _n: u32) -> Option<Self::V> {
+        None
+    }
 }
 
 const O_TMP: usize = offset_of!(Ctx, tmp);
@@ -1316,6 +1327,9 @@ impl<B: Back> Lower<'_, B> {
         }
     }
     fn h2f(&mut self, h: B::V) -> B::V {
+        if let Some(v) = self.b.half(false, h) {
+            return v;
+        }
         let k = self.b.k(0x8000);
         let s = self.b.and(h, k);
         let s = self.b.shi(0, s, 16);
@@ -1339,6 +1353,9 @@ impl<B: Back> Lower<'_, B> {
     }
     /// Arrondi au plus proche (pair), comme l'IEEE.
     fn f2h(&mut self, f: B::V) -> B::V {
+        if let Some(v) = self.b.half(true, f) {
+            return v;
+        }
         let k = self.b.k(0x8000_0000);
         let s = self.b.and(f, k);
         let s = self.b.shi(1, s, 16);
@@ -1383,7 +1400,9 @@ impl<B: Back> Lower<'_, B> {
                     return self.kf(half(w >> (16 * (c & 1)) & 0xFFFF));
                 }
                 let w = self.word(o, c / 2);
-                let h = if c & 1 != 0 {
+                let h = if let Some(h) = self.b.part(w, 16 * (c & 1), 16) {
+                    h
+                } else if c & 1 != 0 {
                     self.b.shi(1, w, 16)
                 } else {
                     let k = self.b.k(0xFFFF);
@@ -1405,6 +1424,9 @@ impl<B: Back> Lower<'_, B> {
             }
             Ty::U8 | Ty::O8 => {
                 let w = self.word(o, c / 4);
+                if let Some(v) = self.b.part(w, 8 * (c & 3), 8) {
+                    return v;
+                }
                 let v = self.b.shi(1, w, 8 * (c & 3));
                 let k = self.b.k(255);
                 self.b.and(v, k)
@@ -1502,6 +1524,9 @@ impl<B: Back> Lower<'_, B> {
         let (w, sh) = (c / per, n * (c % per));
         let mask = ((1u64 << n) - 1) as u32;
         let old = self.word(o, w);
+        if let Some(r) = self.b.join(old, v, sh, n) {
+            return self.store_word(o, w, r, m);
+        }
         let k = self.b.k(mask << sh);
         let nk = self.b.k(!(mask << sh));
         let x = self.b.shi(0, v, sh);
