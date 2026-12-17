@@ -7,7 +7,7 @@ use super::gfx::{self, pipes, Hw, SurfTex, TexRef};
 use super::latte::wgsl::{self, Layout, Link};
 use super::latte::{self, isa, Binds, Ctx, Shader, ONES};
 use super::mem::Mem;
-use super::raster::{self, Blend, Draw, Input, State, StencilSide, Target, Tri, Vertex};
+use super::raster::{self, Blend, Draw, Flat, Input, State, StencilSide, Target, Tri, Vertex};
 use super::tex::{self, Bound, Desc, Sampler, Texture};
 use super::tile;
 use crate::jit::MixMap;
@@ -101,9 +101,10 @@ struct Scratch {
     pos: Vec<[f32; 4]>,
     params: Vec<[f32; 4]>,
     verts: Vec<Vertex>,
-    tris: Vec<Tri>,
+    tris: Vec<Flat>,
     codes: Vec<u32>,
     words: Vec<u32>,
+    tri: Vec<u32>,
     uni: Vec<u32>,
     binds: Vec<Binds>,
 }
@@ -1092,6 +1093,8 @@ impl Gpu {
             bytes: u32,
             x: isa::Vtx,
             dst: usize,
+            /// Flottants de 32 bits en gros-boutiste : leur nombre (0 : autre format).
+            floats: usize,
         }
         let attrs: Vec<Attr> = fetch
             .iter()
@@ -1100,7 +1103,7 @@ impl Gpu {
                 let i = ((0x3_8000 + k * 28 - REGS) >> 2) as usize;
                 let r = &self.regs[i..i + 7];
                 let len = r[1].wrapping_add(1).min(mem.room(r[0]));
-                Attr { p: mem.ptr(r[0], 1).map_or(std::ptr::null(), |p| p as *const u8), len: if r[6] >> 30 == 3 { len } else { 0 }, stride: r[2] >> 8 & 0x7FF, bytes: tex::bpp(x.format).0 / 8, x: *x, dst: *dst as usize & 127 }
+                Attr { p: mem.ptr(r[0], 1).map_or(std::ptr::null(), |p| p as *const u8), len: if r[6] >> 30 == 3 { len } else { 0 }, stride: r[2] >> 8 & 0x7FF, bytes: tex::bpp(x.format).0 / 8, x: *x, dst: *dst as usize & 127, floats: if x.endian == 2 { match x.format { 30 => 2, 48 => 3, 35 => 4, _ => 0 } } else { 0 } }
             })
             .collect();
         let size = self.r(0x2_881C) >> 16 & 1 != 0;
@@ -1118,26 +1121,34 @@ impl Gpu {
                 c.gpr[0][3][l] = inst;
             }
             for a in &attrs {
+                // Valeurs lues [composante][sommet].
+                let mut v = [[0u32; 4]; 4];
                 for l in 0..4 {
                     let i = if a.x.kind == 1 { inst } else { id[l] };
                     let at = i as u64 * a.stride as u64 + a.x.offset as u64;
-                    let v = if at + a.bytes as u64 <= a.len as u64 && !a.p.is_null() {
-                        // SAFETY : borné par la taille du tampon et de la zone.
-                        let s = unsafe { std::slice::from_raw_parts(a.p.add(at as usize), a.bytes as usize) };
-                        latte::vertex_element(s, a.x.format, a.x.num, a.x.signed, a.x.endian)
-                    } else {
-                        [0.0; 4]
-                    };
-                    let one = if a.x.num == 1 { f32::from_bits(1) } else { 1.0 };
-                    for k in 0..4 {
-                        c.gpr[a.dst][k][l] = match a.x.dst_sel[k] {
-                            s @ 0..=3 => v[s as usize],
-                            5 => one,
-                            7 => continue,
-                            _ => 0.0,
-                        }
-                        .to_bits();
+                    if at + a.bytes as u64 > a.len as u64 || a.p.is_null() {
+                        continue;
                     }
+                    // SAFETY : borné par la taille du tampon et de la zone.
+                    let s = unsafe { std::slice::from_raw_parts(a.p.add(at as usize), a.bytes as usize) };
+                    if a.floats != 0 {
+                        v[3][l] = 1f32.to_bits();
+                        for (v, b) in v[..a.floats].iter_mut().zip(s.chunks_exact(4)) {
+                            v[l] = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                        }
+                    } else {
+                        let e = latte::vertex_element(s, a.x.format, a.x.num, a.x.signed, a.x.endian);
+                        (0..4).for_each(|k| v[k][l] = e[k].to_bits());
+                    }
+                }
+                let one = if a.x.num == 1 { 1 } else { 1f32.to_bits() };
+                for (g, s) in c.gpr[a.dst].iter_mut().zip(a.x.dst_sel) {
+                    *g = match s {
+                        0..=3 => v[s as usize],
+                        5 => [one; 4],
+                        7 => continue,
+                        _ => [0; 4],
+                    };
                 }
             }
             c.ring.clear();
@@ -1249,10 +1260,10 @@ impl Gpu {
         let vp: [f32; 6] = std::array::from_fn(|i| f(self.r(0x2_843C + 4 * i as u32)));
         let units = [f(self.r(0x2_8E00)) / 16.0, f(self.r(0x2_8E04)), f(self.r(0x2_8E08)) / 16.0, f(self.r(0x2_8E0C)), f(self.r(0x2_8DFC))];
         let offs = [if su >> 11 & 1 != 0 { (units[0], units[1], units[4]) } else { (0.0, 0.0, 0.0) }, if su >> 12 & 1 != 0 { (units[2], units[3], units[4]) } else { (0.0, 0.0, 0.0) }];
-        let mut d = Draw { st: st.clone(), verts: reuse(&mut self.scratch.verts), params: Vec::new(), n, tris: reuse(&mut self.scratch.tris) };
+        let mut d = Draw { st: st.clone(), verts: reuse(&mut self.scratch.verts), params: Vec::new(), n, tris: Vec::new(), flat: self.plan.is_some().then(|| reuse(&mut self.scratch.tris)) };
         let project = |p: [f32; 4]| {
             let iw = 1.0 / p[3];
-            Vertex { p: [p[0] * iw * vp[0] + vp[1], p[1] * iw * vp[2] + vp[3], p[2] * iw * vp[4] + vp[5], iw] }
+            Vertex::new([p[0] * iw * vp[0] + vp[1], p[1] * iw * vp[2] + vp[3], p[2] * iw * vp[4] + vp[5], iw])
         };
         // Sommets entiers projetés d'avance ; ceux des triangles découpés s'ajoutent à la suite.
         let outcode = |p: &[f32; 4]| -> u32 {
@@ -1401,17 +1412,19 @@ impl Gpu {
             }
             _ => {}
         }
-        self.stats.tris += d.tris.len() as u64;
+        self.stats.tris += d.flat.as_ref().map_or(d.tris.len(), |f| f.len()) as u64;
         self.scratch.codes = codes;
         self.scratch.pos = o.pos;
-        if !d.tris.is_empty() && self.plan.is_none() {
+        if let Some(tris) = d.flat.take() {
+            if !tris.is_empty() {
+                self.hw_draw(&d, &tris);
+            }
+            self.scratch.tris = tris;
+        } else if !d.tris.is_empty() {
             self.queue.push(d);
             return;
         }
-        if !d.tris.is_empty() {
-            self.hw_draw(&d);
-        }
-        (self.scratch.verts, self.scratch.params, self.scratch.tris) = (d.verts, d.params, d.tris);
+        (self.scratch.verts, self.scratch.params) = (d.verts, d.params);
     }
 
     // --- Dessin par le processeur graphique ---
@@ -1623,16 +1636,16 @@ impl Gpu {
     }
 
     /// Triangles d'un dessin, déjà à l'écran, donnés au processeur graphique.
-    fn hw_draw(&mut self, d: &Draw) {
+    fn hw_draw(&mut self, d: &Draw, tris: &[Flat]) {
         let (Some(plan), Some(hw)) = (self.plan.as_mut(), self.hw.as_mut()) else { return };
         let st = &*d.st;
-        let z_of = |t: &Tri, j: usize| d.verts[t.v[j] as usize].p[2] + t.offset;
+        let z_of = |t: &Flat, j: usize| d.verts[t.v[j] as usize].p[2] + t.offset;
         // Profondeur hors de l'intervalle : bornée par le nuanceur, comme le fait le dessin logiciel.
         let (lo, hi) = (st.z_range.0.max(0.0), st.z_range.1.min(1.0));
         let fixed = plan.fixed.clone();
         let mut key = std::borrow::Cow::Borrowed(&fixed.key);
         let mut pipe = fixed.pipe.clone();
-        if key.link.zmode == 0 && d.tris.iter().any(|t| (0..3).any(|j| !(z_of(t, j) >= lo && z_of(t, j) <= hi))) {
+        if key.link.zmode == 0 && tris.iter().any(|t| (0..3).any(|j| !(z_of(t, j) >= lo && z_of(t, j) <= hi))) {
             key.to_mut().link.zmode = 1;
             pipe = match hw.pipes.best(&key, plan.sh.as_ref(), &fixed.lay) {
                 Ok((p, _)) => p,
@@ -1643,30 +1656,39 @@ impl Gpu {
         let words = key.link.vertex_words();
         let (w, h) = (fixed.dims.0 as f32, fixed.dims.1 as f32);
         let mut v = reuse(&mut self.scratch.words);
-        v.reserve(d.tris.len() * 3 * words);
+        let mut ind = reuse(&mut self.scratch.tri);
         let slots: Vec<(usize, bool)> = var.iter().map(|(r, f)| (st.inputs[*r].param.unwrap_or(0) as usize, f & wgsl::IN_FLAT != 0)).collect();
-        for t in &d.tris {
-            // Face avant : sens des aiguilles d'une montre à l'écran (les sommets sont déjà rangés ainsi).
-            for j in if t.front { [0, 1, 2] } else { [0, 2, 1] } {
-                let p = d.verts[t.v[j] as usize].p;
-                let cw = 1.0 / p[3];
-                let snap = |x: f32| (x * 256.0).round_ties_even() / 256.0;
-                let (x, y) = (snap(p[0]) / w * 2.0 - 1.0, 1.0 - snap(p[1]) / h * 2.0);
-                let z = p[2] + t.offset;
-                let zc = if key.link.zmode == 1 { 0.5 } else { z };
-                v.extend_from_slice(&[(x * cw).to_bits(), (y * cw).to_bits(), (zc * cw).to_bits(), cw.to_bits()]);
-                for &(slot, flat) in &slots {
-                    let i = if flat { t.v[0] } else { t.v[j] } as usize * d.n + slot;
-                    v.extend_from_slice(&d.params.get(i).copied().unwrap_or([0.0; 4]).map(f32::to_bits));
-                }
-                if key.link.zmode == 1 {
-                    v.extend_from_slice(&[z.to_bits(), 0, 0, 0]);
-                }
+        let zmode = key.link.zmode == 1;
+        let mut put = |i: u32, first: u32, offset: f32| {
+            let Vertex { p, q } = d.verts[i as usize];
+            let cw = 1.0 / p[3];
+            let (x, y) = (q[0] as f32 / 256.0 / w * 2.0 - 1.0, 1.0 - q[1] as f32 / 256.0 / h * 2.0);
+            let z = p[2] + offset;
+            let zc = if zmode { 0.5 } else { z };
+            v.extend_from_slice(&[(x * cw).to_bits(), (y * cw).to_bits(), (zc * cw).to_bits(), cw.to_bits()]);
+            for &(slot, flat) in &slots {
+                let i = if flat { first } else { i } as usize * d.n + slot;
+                v.extend_from_slice(&d.params.get(i).copied().unwrap_or([0.0; 4]).map(f32::to_bits));
             }
+            if zmode {
+                v.extend_from_slice(&[z.to_bits(), 0, 0, 0]);
+            }
+        };
+        let offset = tris[0].offset;
+        if d.verts.len() <= tris.len() * 3 && tris.iter().all(|t| t.offset == offset) {
+            // Sommets partagés, envoyés une fois. Une entrée plate vaut celle du premier sommet du triangle, v[0].
+            (0..d.verts.len() as u32).for_each(|i| put(i, i, offset));
+            tris.iter().for_each(|t| ind.extend_from_slice(&t.v));
+        } else {
+            for t in tris {
+                t.v.into_iter().for_each(|i| put(i, t.v[0], t.offset));
+            }
+            ind.extend(0..tris.len() as u32 * 3);
         }
         let sc = st.scissor.map(|v| v.max(0) as u32);
-        hw.draw(gfx::Cmd { colors: &plan.colors, depth: plan.depth.as_ref(), pipe, texs: &plan.texs, uni: &plan.uni, verts: &v, words, scissor: [sc[0], sc[1], sc[2].saturating_sub(sc[0]), sc[3].saturating_sub(sc[1])], sref: fixed.sref, bconst: st.blend_const });
+        hw.draw(gfx::Cmd { colors: &plan.colors, depth: plan.depth.as_ref(), pipe, texs: &plan.texs, uni: &plan.uni, verts: &v, inds: &ind, words, scissor: [sc[0], sc[1], sc[2].saturating_sub(sc[0]), sc[3].saturating_sub(sc[1])], sref: fixed.sref, bconst: st.blend_const });
         self.scratch.words = v;
+        self.scratch.tri = ind;
     }
 }
 
@@ -1686,6 +1708,10 @@ fn clip_planes(p: &[f32; 4], clip: u32) -> [f32; 8] {
     [w - 1e-6, near, far, m - x, m + x, m - y, m + y, 1.0]
 }
 fn push_tri(d: &mut Draw, i: [u32; 3], cull: (bool, bool, bool), offs: [(f32, f32, f32); 2]) {
+    if let Some(f) = &mut d.flat {
+        f.extend(raster::setup_flat(&d.st, &d.verts, i, cull, offs));
+        return;
+    }
     let t: Option<Tri> = raster::setup(&d.st, &d.verts, i, cull, offs[0]);
     if let Some(t) = t {
         let t = if !t.front && offs[1] != offs[0] { raster::setup(&d.st, &d.verts, i, cull, offs[1]) } else { Some(t) };
@@ -1695,7 +1721,7 @@ fn push_tri(d: &mut Draw, i: [u32; 3], cull: (bool, bool, bool), offs: [(f32, f3
 fn self_quad(d: &mut Draw, _i: usize, p: [[f32; 4]; 4], from: [usize; 4], st: &State, cull: (bool, bool, bool), offs: [(f32, f32, f32); 2]) {
     let m = d.verts.len() as u32;
     for (k, p) in p.into_iter().enumerate() {
-        d.verts.push(Vertex { p });
+        d.verts.push(Vertex::new(p));
         for j in 0..d.n {
             let mut v = d.params[from[k] * d.n + j];
             if st.inputs.iter().any(|x| x.sprite && x.param == Some(j as u8)) {

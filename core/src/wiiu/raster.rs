@@ -141,6 +141,22 @@ pub struct State {
 pub struct Vertex {
     /// Écran : x, y, z, 1 / w.
     pub p: [f32; 4],
+    /// x et y en 1/256 de pixel.
+    pub q: [i64; 2],
+}
+impl Vertex {
+    #[inline]
+    pub fn new(p: [f32; 4]) -> Vertex {
+        Vertex { p, q: [fix(p[0]), fix(p[1])] }
+    }
+}
+/// Arrondi au 1/256 de pixel le plus proche (au pair quand il y a égalité).
+#[inline]
+fn fix(f: f32) -> i64 {
+    // Sous 2^22, l'addition fait l'arrondi : sans l'appel de bibliothèque des processeurs x86 de base.
+    const M: f32 = 12_582_912.0;
+    let x = f * 256.0;
+    if x.abs() < 4_194_304.0 { ((x + M) - M) as i32 as i64 } else { x.round_ties_even() as i64 }
 }
 
 pub struct Tri {
@@ -158,6 +174,37 @@ pub struct Tri {
     pub offset: f32,
 }
 
+/// Triangle pour le processeur graphique : sommets dans l'ordre d'envoi, décalage de profondeur.
+#[derive(Clone, Copy)]
+pub struct Flat {
+    pub v: [u32; 3],
+    pub offset: f32,
+}
+/// Mêmes choix que `setup` (aire nulle, faces cachées, hors du cadre), sans préparer les arêtes.
+/// `offs` : décalages de profondeur de l'avant et de l'arrière.
+#[inline]
+pub fn setup_flat(st: &State, v: &[Vertex], i: [u32; 3], cull: (bool, bool, bool), offs: [(f32, f32, f32); 2]) -> Option<Flat> {
+    let p = i.map(|k| v[k as usize].q);
+    let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
+    if area == 0 {
+        return None;
+    }
+    let front = (area > 0) == cull.2;
+    if if front { cull.0 } else { cull.1 } {
+        return None;
+    }
+    let (minx, maxx) = (p[0][0].min(p[1][0]).min(p[2][0]), p[0][0].max(p[1][0]).max(p[2][0]));
+    let (miny, maxy) = (p[0][1].min(p[1][1]).min(p[2][1]), p[0][1].max(p[1][1]).max(p[2][1]));
+    let s = st.scissor;
+    if ((minx + 127 >> 8) as i32).max(s[0]) >= ((maxx - 128 >> 8) as i32 + 1).min(s[2]) || ((miny + 127 >> 8) as i32).max(s[1]) >= ((maxy - 128 >> 8) as i32 + 1).min(s[3]) {
+        return None;
+    }
+    let o = offs[!front as usize];
+    let offset = if o.0 != 0.0 || o.1 != 0.0 { setup(st, v, i, cull, o)?.offset } else { 0.0 };
+    // Sens des aiguilles d'une montre pour une face avant, l'inverse pour une face arrière.
+    Some(Flat { v: if (area < 0) == front { [i[0], i[2], i[1]] } else { i }, offset })
+}
+
 /// Dessin : état, sommets et triangles.
 pub struct Draw {
     pub st: Arc<State>,
@@ -166,12 +213,13 @@ pub struct Draw {
     pub params: Vec<[f32; 4]>,
     pub n: usize,
     pub tris: Vec<Tri>,
+    /// Dessin par le processeur graphique : triangles gardés ici, sans leurs arêtes.
+    pub flat: Option<Vec<Flat>>,
 }
 
 /// Prépare un triangle ; None s'il est vide, caché ou hors de la découpe.
 pub fn setup(st: &State, v: &[Vertex], i: [u32; 3], cull: (bool, bool, bool), offset: (f32, f32, f32)) -> Option<Tri> {
-    let fix = |f: f32| (f * 256.0).round_ties_even() as i64;
-    let p = i.map(|k| (fix(v[k as usize].p[0]), fix(v[k as usize].p[1])));
+    let p = i.map(|k| (v[k as usize].q[0], v[k as usize].q[1]));
     let area = (p[1].0 - p[0].0) * (p[2].1 - p[0].1) - (p[2].0 - p[0].0) * (p[1].1 - p[0].1);
     if area == 0 {
         return None;
@@ -719,9 +767,9 @@ mod tests {
             let tg = Arc::new(Target::new(64, 64, 26, tex::UNORM, false));
             let st = state(&tg, true);
             let c = (8.0 + rnd() * 48.0, 8.0 + rnd() * 48.0);
-            let mut v = vec![Vertex { p: [c.0, c.1, 0.0, 1.0] }];
+            let mut v = vec![Vertex::new([c.0, c.1, 0.0, 1.0])];
             let ring = [(0.0, 0.0), (rnd() * 64.0, 0.0), (64.0, 0.0), (64.0, rnd() * 64.0), (64.0, 64.0), (rnd() * 64.0, 64.0), (0.0, 64.0), (0.0, rnd() * 64.0)];
-            v.extend(ring.iter().map(|p| Vertex { p: [p.0, p.1, 0.0, 1.0] }));
+            v.extend(ring.iter().map(|p| Vertex::new([p.0, p.1, 0.0, 1.0])));
             let mut covered = vec![0u32; 64 * 64];
             for k in 0..8u32 {
                 let Some(t) = setup(&st, &v, [0, 1 + k, 1 + (k + 1) % 8], (false, false, true), (0.0, 0.0, 0.0)) else { continue };
@@ -757,7 +805,7 @@ mod tests {
             let mut n = 0;
             let mut brute = 0;
             let draws: Vec<Draw> = tri.iter().enumerate().map(|(i, t)| {
-                let verts: Vec<Vertex> = (0..3).map(|k| Vertex { p: [t[2 * k], t[2 * k + 1], (i * 7 % 300) as f32 / 300.0, 1.0] }).collect();
+                let verts: Vec<Vertex> = (0..3).map(|k| Vertex::new([t[2 * k], t[2 * k + 1], (i * 7 % 300) as f32 / 300.0, 1.0])).collect();
                 let tris: Vec<Tri> = setup(&st, &verts, [0, 1, 2], (false, false, true), (0.0, 0.0, 0.0)).into_iter().collect();
                 for t in &tris {
                     for y in t.y0..t.y1 {
@@ -766,7 +814,7 @@ mod tests {
                         }
                     }
                 }
-                Draw { st: st.clone(), verts, params: Vec::new(), n: 0, tris }
+                Draw { st: st.clone(), verts, params: Vec::new(), n: 0, tris, flat: None }
             }).collect();
             n += run(&draws, &Pool::new(threads - 1));
             assert!(n <= brute);

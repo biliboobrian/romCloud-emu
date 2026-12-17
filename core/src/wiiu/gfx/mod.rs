@@ -135,6 +135,8 @@ struct Rec {
     /// Octets dans le tampon des sommets.
     v0: u64,
     v1: u64,
+    /// Numéros de sommets (comptés depuis v0) : premier et nombre.
+    i0: u32,
     n: u32,
     scissor: [u32; 4],
     sref: u32,
@@ -156,6 +158,8 @@ pub struct Cmd<'a> {
     pub texs: &'a [TexRef],
     pub uni: &'a [u32],
     pub verts: &'a [u32],
+    /// Trois numéros de sommets par triangle.
+    pub inds: &'a [u32],
     /// Mots par sommet.
     pub words: usize,
     /// x, y, largeur, hauteur à la taille de la console.
@@ -267,15 +271,17 @@ pub struct Hw {
     tex_bgl: Vec<wgpu::BindGroupLayout>,
     ubuf: Option<(wgpu::Buffer, u64, wgpu::BindGroup)>,
     vbuf: Option<(wgpu::Buffer, u64)>,
+    ibuf: Option<(wgpu::Buffer, u64)>,
     ualign: usize,
     passes: Vec<Pass>,
     pass: Option<Pass>,
     verts: Vec<u32>,
+    inds: Vec<u32>,
     unis: Vec<u32>,
     last_uni: Option<(u32, usize)>,
     /// Travail encodé pas encore envoyé, et place de ses sommets et constantes dans les tampons (octets).
     held: Vec<wgpu::CommandBuffer>,
-    base: (u64, u64),
+    base: (u64, u64, u32),
     clears: Vec<(Arc<SurfTex>, ClearV)>,
     texs: crate::jit::MixMap<usize, (Weak<Texture>, Sent)>,
     /// Textures que l'hôte a oubliées : `dead` sert peut-être encore à un dessin pas envoyé, `pool` peut resservir
@@ -373,14 +379,16 @@ impl Hw {
             tex_bgl,
             ubuf: None,
             vbuf: None,
+            ibuf: None,
             ualign,
             passes: Vec::new(),
             pass: None,
             verts: Vec::new(),
+            inds: Vec::new(),
             unis: Vec::new(),
             last_uni: None,
             held: Vec::new(),
-            base: (0, 0),
+            base: (0, 0, 0),
             clears: Vec::new(),
             texs: Default::default(),
             dead: Vec::new(),
@@ -774,7 +782,7 @@ impl Hw {
     // --- Dessin ---
 
     pub fn draw(&mut self, c: Cmd) {
-        if c.verts.is_empty() || c.scissor[2] == 0 || c.scissor[3] == 0 {
+        if c.inds.is_empty() || c.scissor[2] == 0 || c.scissor[3] == 0 {
             return;
         }
         // Textures prises à des surfaces : leurs dessins d'abord.
@@ -817,20 +825,25 @@ impl Hw {
         };
         let v0 = self.verts.len() as u64 * 4;
         self.verts.extend_from_slice(c.verts);
+        let i0 = self.inds.len();
+        self.inds.extend_from_slice(c.inds);
         let k = self.k;
         self.stats.draws += 1;
-        let r = Rec { pipe: c.pipe, bg, uni, v0, v1: v0 + c.verts.len() as u64 * 4, n: (c.verts.len() / c.words) as u32, scissor: [(c.scissor[0] + (self.fault == 3) as u32) * k, c.scissor[1] * k, (c.scissor[2] - (self.fault == 3) as u32) * k, c.scissor[3] * k], sref: c.sref ^ (self.fault == 4) as u32, bconst: c.bconst };
+        let r = Rec { pipe: c.pipe, bg, uni, v0, v1: v0 + c.verts.len() as u64 * 4, i0: i0 as u32, n: c.inds.len() as u32, scissor: [(c.scissor[0] + (self.fault == 3) as u32) * k, c.scissor[1] * k, (c.scissor[2] - (self.fault == 3) as u32) * k, c.scissor[3] * k], sref: c.sref ^ (self.fault == 4) as u32, bconst: c.bconst };
         let draws = &mut self.pass.as_mut().unwrap().draws;
         match draws.last_mut() {
             // Mêmes réglages, sommets à la suite : un seul dessin (les triangles gardent leur ordre).
             Some(l) if l.v1 == r.v0 && l.uni == r.uni && l.scissor == r.scissor && l.sref == r.sref && l.bconst.map(f32::to_bits) == r.bconst.map(f32::to_bits) && l.pipe == r.pipe && l.bg == r.bg => {
+                // Numéros comptés depuis le premier sommet du dessin gardé.
+                let d = ((r.v0 - l.v0) / 4 / c.words as u64) as u32;
+                self.inds[i0..].iter_mut().for_each(|i| *i += d);
                 l.v1 = r.v1;
                 l.n += r.n;
                 self.stats.merged += 1;
             }
             _ => draws.push(r),
         }
-        if self.verts.len() > 4 << 20 || self.unis.len() > 2 << 20 {
+        if self.verts.len() > 4 << 20 || self.inds.len() > 4 << 20 || self.unis.len() > 2 << 20 {
             self.submit();
         }
     }
@@ -842,7 +855,7 @@ impl Hw {
     }
     /// Travail encodé envoyé, en une fois.
     fn send(&mut self) {
-        self.base = (0, 0);
+        self.base = (0, 0, 0);
         if !self.held.is_empty() {
             self.stats.submits += 1;
             self.queue.submit(self.held.drain(..));
@@ -864,17 +877,22 @@ impl Hw {
             return;
         }
         let t0 = std::time::Instant::now();
-        if self.base != (0, 0) && (self.vbuf.as_ref().is_none_or(|b| b.1 < self.base.0 + self.verts.len() as u64 * 4) || self.ubuf.as_ref().is_none_or(|b| b.1 < self.base.1 + self.unis.len() as u64 * 4)) {
+        if self.base != (0, 0, 0) && (self.vbuf.as_ref().is_none_or(|b| b.1 < self.base.0 + self.verts.len() as u64 * 4) || self.ibuf.as_ref().is_none_or(|b| b.1 < (self.base.2 as u64 + self.inds.len() as u64) * 4) || self.ubuf.as_ref().is_none_or(|b| b.1 < self.base.1 + self.unis.len() as u64 * 4)) {
             self.send();
         }
-        let (v0, u0) = self.base;
+        let (v0, u0, i0) = self.base;
         self.stats.uni_bytes += self.unis.len() as u64 * 4;
-        self.stats.vert_bytes += self.verts.len() as u64 * 4;
+        self.stats.vert_bytes += (self.verts.len() + self.inds.len()) as u64 * 4;
         let d = &self.device;
         let need = (self.verts.len() as u64 * 4).max(4);
         if self.vbuf.as_ref().is_none_or(|b| b.1 < need) {
             let cap = need.next_power_of_two().max(1 << 18);
             self.vbuf = Some((d.create_buffer(&wgpu::BufferDescriptor { label: Some("gx2 sommets"), size: cap, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), cap));
+        }
+        let need = (self.inds.len() as u64 * 4).max(4);
+        if self.ibuf.as_ref().is_none_or(|b| b.1 < need) {
+            let cap = need.next_power_of_two().max(1 << 16);
+            self.ibuf = Some((d.create_buffer(&wgpu::BufferDescriptor { label: Some("gx2 numéros"), size: cap, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }), cap));
         }
         let need = (self.unis.len() as u64 * 4).max(4);
         if self.ubuf.as_ref().is_none_or(|b| b.1 < need) {
@@ -885,9 +903,13 @@ impl Hw {
             self.ubuf = Some((b, cap, bg));
         }
         let (vb, _) = self.vbuf.as_ref().unwrap();
+        let (ib, _) = self.ibuf.as_ref().unwrap();
         let (ub, _, ubg) = self.ubuf.as_ref().unwrap();
         if !self.verts.is_empty() {
             self.queue.write_buffer(vb, v0, bytemuck::cast_slice(&self.verts));
+        }
+        if !self.inds.is_empty() {
+            self.queue.write_buffer(ib, i0 as u64 * 4, bytemuck::cast_slice(&self.inds));
         }
         if !self.unis.is_empty() {
             self.queue.write_buffer(ub, u0, bytemuck::cast_slice(&self.unis));
@@ -903,6 +925,7 @@ impl Hw {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor { label: None, color_attachments: &ca, depth_stencil_attachment: da, ..Default::default() });
             // Seuls les réglages qui changent d'un dessin à l'autre sont redonnés.
             let mut last: Option<&Rec> = None;
+            rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             for r in &p.draws {
                 let l = last.replace(r);
                 // Programme d'une autre disposition : les groupes sont redonnés avec lui.
@@ -928,12 +951,13 @@ impl Hw {
                 if l.is_none_or(|l| l.bconst.map(f32::to_bits) != r.bconst.map(f32::to_bits)) {
                     rp.set_blend_constant(wgpu::Color { r: r.bconst[0] as f64, g: r.bconst[1] as f64, b: r.bconst[2] as f64, a: r.bconst[3] as f64 });
                 }
-                rp.draw(0..r.n, 0..1);
+                rp.draw_indexed(i0 + r.i0..i0 + r.i0 + r.n, 0, 0..1);
             }
         }
         self.held.push(enc.finish());
-        self.base = (v0 + self.verts.len() as u64 * 4, (u0 + self.unis.len() as u64 * 4).next_multiple_of(self.ualign as u64));
+        self.base = (v0 + self.verts.len() as u64 * 4, (u0 + self.unis.len() as u64 * 4).next_multiple_of(self.ualign as u64), i0 + self.inds.len() as u32);
         self.verts.clear();
+        self.inds.clear();
         self.unis.clear();
         self.last_uni = None;
         self.stats.t_submit += t0.elapsed().as_secs_f64();

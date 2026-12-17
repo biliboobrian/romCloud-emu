@@ -594,3 +594,97 @@ fn reproductible() {
         assert!(a.c == b.c && a.z == b.z, "scène {seed}");
     }
 }
+
+/// Maillage indexé de 4096 sommets et 7938 triangles : coût du processeur par dessin.
+#[test]
+#[ignore]
+fn banc_sommets() {
+    const IB: u32 = base::VB + 0x4_0000;
+    let Some(h) = hw() else { return };
+    let mut s = side(Some(h));
+    let (g, m) = (&mut s.g, &s.m);
+    target(g, m, 2, 26, 0);
+    // Mailles de 2 pixels : presque tous les triangles couvrent des pixels.
+    let at = |i: u32| (i as f32 * 2.0 + 0.3) / 32.0 - 2.0;
+    let v: Vec<_> = (0..4096).map(|k| vx(at(k % 64), at(k / 64), 0.0, 1.0, [k as f32 / 4096.0, 0.5, 0.25, 1.0])).collect();
+    verts(m, &v);
+    res(g, m, 0x140, &[base::VB, 32 * 4096 - 1, 32 << 8, 0, 0, 0, 3 << 30]);
+    let mut n = 0;
+    for j in 0..63 {
+        for i in 0..63u32 {
+            let a = j * 64 + i;
+            for x in [a, a + 1, a + 64, a + 64, a + 1, a + 65] {
+                m.w16(IB + 2 * n, x as u16);
+                n += 1;
+            }
+        }
+    }
+    let go = |g: &mut Gpu| g.run(m, &[0xC001_6800, (0x8958 - 0x8000) / 4, 4, 0xC000_2F00, 1, 0xC000_2A00, 4, 0xC003_2700, n, IB, 0, n, 0]);
+    go(g);
+    pixels(g, m, 2, 32);
+    let t = std::time::Instant::now();
+    let k: u32 = std::env::var("TOURS").ok().and_then(|x| x.parse().ok()).unwrap_or(1000);
+    for _ in 0..k {
+        go(g);
+    }
+    println!("{:.3} ms par maillage ; {} sommets, {} triangles, {} dessins matériels", t.elapsed().as_secs_f64() * 1e3 / k as f64, g.stats.verts, g.stats.tris, g.stats.hw_draws);
+}
+
+/// Maillages à sommets partagés : entrées plates ou interpolées, faces cachées, décalages de profondeur (uniformes
+/// ou propres à chaque triangle), dessins réunis en un seul. Même image et même profondeur que le dessin logiciel.
+#[test]
+fn maillages() {
+    const IB: u32 = base::VB + 0x1_0000;
+    let Some(h) = hw() else { return };
+    let (mut sa, mut sb) = (side(None), side(Some(h)));
+    let f = Fam { depth: true, ..Default::default() };
+    for seed in 0..60 {
+        let go = |g: &mut Gpu, m: &Mem| {
+            let mut r = Rng(seed * 7919 + 5);
+            target(g, m, 2, 26, 0);
+            ctx(g, m, 0x2_8000, &[7 | 63 << 10, 0]);
+            ctx(g, m, 0x2_800C, &[ZB >> 8, D24]);
+            g.run(m, &[0xC009_1000, 0x5249_4F4D, 2, ZB >> 8, 7 | 63 << 10, D24, 0, 1f32.to_bits(), 0, 3]);
+            // Toujours accepté : l'ordre des triangles compte.
+            ctx(g, m, 0x2_8800, &[2 | 4 | 7 << 4]);
+            ctx(g, m, 0x2_8644, &[0x100 | (seed & 1) << 10]);
+            let (cull, offs) = ([0, 0, 1, 2, 5][r.n(5) as usize], r.n(4) << 11);
+            ctx(g, m, 0x2_8814, &[cull | offs]);
+            let slope = if seed & 2 != 0 { r.f(0.0, 40.0) } else { 0.0 };
+            ctx(g, m, 0x2_8E00, &[slope.to_bits(), 1000f32.to_bits(), slope.to_bits(), (-3000f32).to_bits()]);
+            res(g, m, 0x140, &[base::VB, 0xFFFF, 32 << 8, 0, 0, 0, 3 << 30]);
+            let v: Vec<_> = (0..100)
+                .map(|k| {
+                    let w = r.f(0.6, 2.0);
+                    let (x, y) = ((k % 10) as f32 * 0.2 - 0.9 + r.f(-0.12, 0.12), (k / 10) as f32 * 0.2 - 0.9 + r.f(-0.12, 0.12));
+                    vx(x * w, y * w, r.f(-0.8, 0.8) * w, w, [r.c(), r.c(), r.c(), r.c()])
+                })
+                .collect();
+            verts(m, &v);
+            let mut n = 0;
+            for k in (0..90).filter(|k| k % 10 != 9) {
+                let q = [k, k + 1, k + 10, k + 10, k + 1, k + 11];
+                let t = r.n(3) as usize;
+                for j in 0..6 {
+                    m.w16(IB + 2 * n, q[j / 3 * 3 + (j + t) % 3] as u16);
+                    n += 1;
+                }
+            }
+            // En deux moitiés, réunies par la file de dessins.
+            for (a, n) in [(IB, n / 2), (IB + n, n / 2)] {
+                g.run(m, &[0xC001_6800, (0x8958 - 0x8000) / 4, 4, 0xC000_2F00, 1, 0xC000_2A00, 4, 0xC003_2700, n, a, 0, n, 0]);
+            }
+        };
+        let (a, b) = (run(&mut sa, &f, &go), run(&mut sb, &f, &go));
+        assert!(a.c.iter().any(|x| *x != 0) && b.hw == 2 && b.sw == 0, "scène {seed} : {} dessins matériels, {} logiciels", b.hw, b.sw);
+        let dc = a.c.iter().zip(&b.c).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+        let z = |v: &[u8]| -> Vec<u32> { v.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) & 0xFF_FFFF).collect() };
+        // Pentes fortes : 2 millions d'unités par pixel, soit un dix-millième de pixel d'écart.
+        let dz = z(&a.z).iter().zip(z(&b.z)).map(|(x, y)| x.abs_diff(y)).max().unwrap();
+        if std::env::var("WIIU_DIAG").is_ok() {
+            eprintln!("scène {seed} : écart de couleur {dc}, de profondeur {dz}");
+        } else {
+            assert!(dc <= 1 && dz <= 300, "scène {seed} : écart de couleur {dc}, de profondeur {dz}");
+        }
+    }
+}
