@@ -11,6 +11,9 @@ pub const H: usize = 192;
 const LAYER: u32 = 24;
 const SEMI: u32 = 1 << 27;
 const OPAQUE: u32 = 1 << 31;
+/// Couche première cible, seconde cible des mélanges (posés avec son numéro).
+const FIRST: u32 = 1 << 28;
+const SECOND: u32 = 1 << 29;
 
 pub struct Gpu {
     pub regs: [[u8; 0x70]; 2],
@@ -36,6 +39,9 @@ pub struct Gpu {
     /// Palettes converties (512 couleurs par moteur, bit d'opacité posé).
     colors: Vec<u32>,
     mosaic_y: [[u32; 2]; 2],
+    ext: ExtPals,
+    /// Essais : chemins généraux seuls, point par point (référence des chemins rapides).
+    reference: bool,
 }
 
 struct ObjLine {
@@ -48,6 +54,41 @@ struct ObjLine {
     from: usize,
     to: usize,
     blends: bool,
+}
+
+/// Palettes étendues converties, gardées tant que la mémoire vidéo n'a pas changé (vérifié une fois par ligne).
+/// Couleur 0 : transparente.
+struct ExtPals {
+    line: u32,
+    sets: Vec<ExtPal>,
+}
+struct ExtPal {
+    at: usize,
+    line: u32,
+    raw: [u8; 512],
+    rgb: [u32; 256],
+}
+impl ExtPals {
+    fn new() -> ExtPals {
+        ExtPals { line: 0, sets: (0..512).map(|_| ExtPal { at: usize::MAX, line: 0, raw: [0; 512], rgb: [0; 256] }).collect() }
+    }
+    #[inline]
+    fn get(&mut self, m: &Mem, at: usize) -> &[u32; 256] {
+        let s = &mut self.sets[at >> 9 & 511];
+        if s.at != at || s.line != self.line {
+            let raw = &m.bytes()[at..at + 512];
+            if s.at != at || s.raw != raw {
+                s.raw.copy_from_slice(raw);
+                for (o, c) in s.rgb.iter_mut().zip(raw.chunks_exact(2)) {
+                    *o = rgb6(u16::from_le_bytes([c[0], c[1]])) | OPAQUE;
+                }
+                s.rgb[0] = 0;
+                s.at = at;
+            }
+            s.line = self.line;
+        }
+        &s.rgb
+    }
 }
 
 fn rgb6(c: u16) -> u32 {
@@ -75,6 +116,8 @@ impl Gpu {
             capture: false,
             colors: vec![OPAQUE; 1024],
             mosaic_y: [[0; 2]; 2],
+            ext: ExtPals::new(),
+            reference: false,
         }
     }
     pub fn reg16(&self, e: usize, r: usize) -> u16 {
@@ -132,6 +175,7 @@ impl Gpu {
     /// Une ligne des deux écrans ; `gx` : ligne de 3D (6 bits par composante, opacité 0-31 en 24-28).
     pub fn line(&mut self, y: usize, m: &mut Mem, pal: &[u8], pal_dirty: bool, oam: &[u8], gx: &[u32]) {
         self.l3d = None;
+        self.ext.line = self.ext.line.wrapping_add(1);
         if pal_dirty {
             for (c, b) in self.colors.iter_mut().zip(pal.chunks_exact(2)) {
                 *c = rgb6(u16::from_le_bytes([b[0], b[1]])) | OPAQUE;
@@ -297,6 +341,7 @@ impl Gpu {
             self.objects(e, y, m, pal, oam, dispcnt);
         }
         let mut bg = std::mem::take(&mut self.bg);
+        let mut ext = std::mem::replace(&mut self.ext, ExtPals { line: 0, sets: Vec::new() });
         let mut enabled = [false; 4];
         for n in 0..4 {
             if dispcnt >> (8 + n) & 1 == 0 {
@@ -314,24 +359,29 @@ impl Gpu {
                     }
                 }
                 (0, 6 | 7) if e == 0 => enabled[0] = false,
-                (0 | 1, 0..=5) => self.text(e, n, y, m, pal, out, dispcnt),
-                (2, 0 | 1 | 3) | (3, 0) => self.text(e, n, y, m, pal, out, dispcnt),
+                (0 | 1, 0..=5) => self.text(e, n, y, m, pal, out, dispcnt, &mut ext),
+                (2, 0 | 1 | 3) | (3, 0) => self.text(e, n, y, m, pal, out, dispcnt, &mut ext),
                 (2, 2 | 4) | (3, 1 | 2) => self.affine_bg(e, n, m, pal, out, dispcnt),
-                (2, 5) | (3, 3..=5) => self.extended(e, n, m, pal, out, dispcnt),
+                (2, 5) | (3, 3..=5) => self.extended(e, n, m, pal, out, dispcnt, &mut ext),
                 (2, 6) if e == 0 => self.large(e, m, pal, out),
                 _ => enabled[n] = false,
             }
         }
         self.bg = bg;
+        self.ext = ext;
         let win = self.windows(e, y, dispcnt, has_obj);
         let backdrop = pal[0] & 0x3F3F3F | 5 << LAYER;
-        self.lines[e] = self.mix(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx, None);
+        self.lines[e] = if self.reference {
+            self.mix(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx, None)
+        } else {
+            self.compose(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx)
+        };
         // Composition refaite sur le processeur graphique (couche 3D plus fine) : la ligne sans la 3D, puis ce
         // que devient chaque pixel là où la 3D est opaque.
         if use3d && enabled[0] && self.layers.is_some() {
             let h = self.reg16(0, 0x10) as usize & 0x1FF;
             self.bg[0] = [0; W];
-            let without = self.mix(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx, None);
+            let without = self.compose(e, dispcnt, enabled, &win, backdrop, has_obj, use3d, gx);
             for (x, o) in self.bg[0].iter_mut().enumerate() {
                 *o = if (x + h) & 0x1FF < W { OPAQUE } else { 0 };
             }
@@ -341,7 +391,103 @@ impl Gpu {
         }
     }
 
-    /// Plans superposés puis mélanges : la ligne du moteur. Avec `classify` (ligne sans la 3D, mots à remplir),
+    /// Plans superposés puis mélanges : la ligne du moteur, sans condition par point (les boucles se font par
+    /// paquets). La couche du dessous n'est suivie que si un mélange peut s'en servir.
+    #[allow(clippy::too_many_arguments)]
+    fn compose(&self, e: usize, dispcnt: u32, enabled: [bool; 4], win: &[u8; W], backdrop: u32, has_obj: bool, use3d: bool, gx: &[u32]) -> [u32; W] {
+        let gx: &[u32; W] = gx[..W].try_into().unwrap();
+        let cnt = self.reg16(e, 0x50) as u32;
+        let ab = self.reg16(e, 0x52) as u32;
+        let (eva, evb) = ((ab & 31).min(16), (ab >> 8 & 31).min(16));
+        let evy = (self.reg16(e, 0x54) as u32 & 31).min(16);
+        let mode = cnt >> 6 & 3;
+        let windowed = dispcnt >> 13 & 7 != 0;
+        let semi = has_obj && self.obj.blends;
+        let with3d = use3d && enabled[0];
+        // La 3D se mêle à la couche du dessous si elle n'est pas opaque ; opaque, elle échappe aussi aux effets.
+        let soft = with3d && (mode != 0 && cnt & 1 != 0 || gx.iter().fold(false, |s, &p| s | ((p >> 24).wrapping_sub(1) & 31 < 30)));
+        let below = semi || soft || mode == 1;
+        let tag = |n: u32| n << LAYER | (cnt >> n & 1) * FIRST | (cnt >> (8 + n) & 1) * SECOND;
+        let backdrop = backdrop & 0x3F3F3F | tag(5);
+        let mut top = [backdrop; W];
+        let mut second = [backdrop; W];
+        for p in (0..4u8).rev() {
+            for n in (0..4).rev() {
+                if !enabled[n] || self.reg16(e, 8 + 2 * n) as u8 & 3 != p {
+                    continue;
+                }
+                let (tag, src) = (tag(n as u32), &self.bg[n]);
+                let mut put = |x: usize, take: u32| {
+                    if below {
+                        second[x] = top[x] & take | second[x] & !take;
+                    }
+                    top[x] = (src[x] & 0x3F3F3F | tag) & take | top[x] & !take;
+                };
+                if windowed {
+                    for x in 0..W {
+                        put(x, (src[x] >> 31 & win[x] as u32 >> n & 1).wrapping_neg());
+                    }
+                } else {
+                    for x in 0..W {
+                        put(x, (src[x] >> 31).wrapping_neg());
+                    }
+                }
+            }
+            if has_obj && self.obj.from < self.obj.to {
+                let tag = tag(4);
+                let r = self.obj.from..self.obj.to;
+                let it = top[r.clone()].iter_mut().zip(&mut second[r.clone()]).zip(&self.obj.color[r.clone()]).zip(&self.obj.prio[r.clone()]).zip(&win[r]);
+                for ((((t, s), &c), &pr), &w) in it {
+                    let take = ((pr == p) as u32 & w as u32 >> 4 & 1).wrapping_neg();
+                    *s = *t & take | *s & !take;
+                    *t = (c | tag) & take | *t & !take;
+                }
+            }
+        }
+        let mut out = [0u32; W];
+        match mode {
+            1 => {
+                for x in 0..W {
+                    let (a, b) = (top[x], second[x]);
+                    let m = (a >> 28 & b >> 29 & win[x] as u32 >> 5 & 1).wrapping_neg();
+                    out[x] = blend(a, b, eva, evb) & m | a & 0x3F3F3F & !m;
+                }
+            }
+            2 | 3 => {
+                for x in 0..W {
+                    let a = top[x];
+                    let m = (a >> 28 & win[x] as u32 >> 5 & 1).wrapping_neg();
+                    out[x] = if mode == 2 { bright_up(a, evy) } else { bright_down(a, evy) } & m | a & 0x3F3F3F & !m;
+                }
+            }
+            _ => {
+                for x in 0..W {
+                    out[x] = top[x] & 0x3F3F3F;
+                }
+            }
+        }
+        if semi {
+            for x in self.obj.from..self.obj.to {
+                let (a, b, al) = (top[x], second[x], self.obj.alpha[x] as u32);
+                if a >> LAYER & 7 == 4 && (a & SEMI != 0 || al != 0) && b & SECOND != 0 {
+                    let (ea, eb) = if al != 0 { (al, 16 - al) } else { (eva, evb) };
+                    out[x] = blend(a, b, ea, eb);
+                }
+            }
+        }
+        if soft {
+            let h = self.reg16(0, 0x10) as usize & 0x1FF;
+            for x in 0..W {
+                let (a, b) = (top[x], second[x]);
+                let m = ((a >> LAYER & 7 == 0) as u32 & b >> 29 & 1).wrapping_neg();
+                let al = (gx[(x + h) & 0xFF] >> 24 & 31) + 1;
+                out[x] = blend5(a, b, al, 32 - al) & m | out[x] & !m;
+            }
+        }
+        out
+    }
+
+    /// Le même calcul point par point. Avec `classify` (ligne sans la 3D, mots à remplir),
     /// la 3D étant tenue pour opaque partout : le rôle de la 3D dans chaque pixel (voir `layers`).
     #[allow(clippy::too_many_arguments)]
     fn mix(&self, e: usize, dispcnt: u32, enabled: [bool; 4], win: &[u8; W], backdrop: u32, has_obj: bool, use3d: bool, gx: &[u32], mut classify: Option<(&[u32; W], &mut [u32; W])>) -> [u32; W] {
@@ -513,7 +659,7 @@ impl Gpu {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn text(&self, e: usize, n: usize, y: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
+    fn text(&self, e: usize, n: usize, y: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32, pals: &mut ExtPals) {
         let (z, ext) = self.zones(e, m);
         let cnt = self.reg16(e, 8 + 2 * n) as u32;
         let (hofs, vofs) = (self.reg16(e, 0x10 + 4 * n) as u32 & 0x1FF, self.reg16(e, 0x12 + 4 * n) as u32 & 0x1FF);
@@ -550,9 +696,16 @@ impl Gpu {
                 }
                 if extpal {
                     let base = ext.off(slot as u32 * 0x2000 + (entry >> 12) * 512);
-                    for (i, o) in span.iter_mut().enumerate() {
-                        let c = (d >> (8 * i)) as u8 as usize;
-                        *o = (rgb6(m.r16(base + c * 2)) | OPAQUE) & ((c != 0) as u32).wrapping_neg();
+                    if self.reference {
+                        for (i, o) in span.iter_mut().enumerate() {
+                            let c = (d >> (8 * i)) as u8 as usize;
+                            *o = (rgb6(m.r16(base + c * 2)) | OPAQUE) & ((c != 0) as u32).wrapping_neg();
+                        }
+                        continue;
+                    }
+                    let set = pals.get(m, base);
+                    for (o, c) in span.iter_mut().zip(d.to_le_bytes()) {
+                        *o = set[c as usize];
                     }
                 } else {
                     for (i, o) in span.iter_mut().enumerate() {
@@ -609,7 +762,7 @@ impl Gpu {
     fn straight(&self, e: usize, n: usize, cnt: u32) -> Option<(i32, i32)> {
         let b = n - 2;
         let (pa, pc) = (self.reg16(e, 0x20 + b * 0x10) as i16 as i32, self.reg16(e, 0x24 + b * 0x10) as i16 as i32);
-        (pa == 0x100 && pc == 0 && cnt & 0x40 == 0).then(|| (self.affine[e][b * 2] >> 8, self.affine[e][b * 2 + 1] >> 8))
+        (pa == 0x100 && pc == 0 && cnt & 0x40 == 0 && !self.reference).then(|| (self.affine[e][b * 2] >> 8, self.affine[e][b * 2 + 1] >> 8))
     }
 
     fn affine_bg(&self, e: usize, n: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
@@ -635,7 +788,8 @@ impl Gpu {
         });
     }
 
-    fn extended(&self, e: usize, n: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32) {
+    #[allow(clippy::too_many_arguments)]
+    fn extended(&self, e: usize, n: usize, m: &Mem, pal: &[u32], out: &mut [u32; W], dispcnt: u32, pals: &mut ExtPals) {
         let (z, ext) = self.zones(e, m);
         let cnt = self.reg16(e, 8 + 2 * n) as u32;
         let wrap = cnt & 0x2000 != 0;
@@ -671,18 +825,28 @@ impl Gpu {
                     // Jusqu'à la fin de la tuile (ou de la ligne).
                     let first = (um & 7) as usize;
                     let count = (8 - first).min(W - x);
-                    for k in 0..count {
-                        let px = first + k;
-                        let c = (d >> (8 * if flip { 7 - px } else { px })) as u8 as usize;
-                        out[x + k] = if c == 0 {
-                            0
-                        } else if extpal {
-                            rgb6(m.r16(base + c * 2)) | OPAQUE
-                        } else {
-                            pal[c]
-                        };
-                    }
+                    let dst = &mut out[x..x + count];
                     x += count;
+                    if d == 0 {
+                        dst.fill(0);
+                        continue;
+                    }
+                    let d = if flip { d.swap_bytes() } else { d } >> (8 * first);
+                    if extpal {
+                        let set = pals.get(m, base);
+                        if let Ok(dst) = <&mut [u32; 8]>::try_from(&mut *dst) {
+                            *dst = d.to_le_bytes().map(|c| set[c as usize]);
+                        } else {
+                            for (o, c) in dst.iter_mut().zip(d.to_le_bytes()) {
+                                *o = set[c as usize];
+                            }
+                        }
+                    } else {
+                        for (k, o) in dst.iter_mut().enumerate() {
+                            let c = (d >> (8 * k)) as u8 as usize;
+                            *o = pal[c] & ((c != 0) as u32).wrapping_neg();
+                        }
+                    }
                 }
                 return;
             }
@@ -715,25 +879,33 @@ impl Gpu {
                 return;
             }
             let row = ((v & (h - 1)) * w) as u32;
-            for (x, o) in out.iter_mut().enumerate() {
+            // Une rangée tient dans une page de la mémoire vidéo : lue d'un trait, reprise au début si elle boucle.
+            let size = if direct { 2 } else { 1 };
+            let row = z.off(base + row * size);
+            let row = &m.bytes()[row..row + w as usize * size as usize];
+            let mut x = 0usize;
+            while x < W {
                 let u = u0 + x as i32;
-                *o = if !wrap && (u < 0 || u >= w) {
-                    0
-                } else if direct {
-                    let c = m.r16(z.off(base + (row + (u & (w - 1)) as u32) * 2));
-                    if c & 0x8000 != 0 {
-                        rgb6(c) | OPAQUE
-                    } else {
-                        0
+                if !wrap && !(0..w).contains(&u) {
+                    let n = if u < 0 { (-u) as usize } else { W }.min(W - x);
+                    out[x..x + n].fill(0);
+                    x += n;
+                    continue;
+                }
+                let u = (u & (w - 1)) as usize;
+                let n = (w as usize - u).min(W - x);
+                let dst = &mut out[x..x + n];
+                x += n;
+                if direct {
+                    for (o, c) in dst.iter_mut().zip(row[u * 2..].chunks_exact(2)) {
+                        let c = u16::from_le_bytes([c[0], c[1]]);
+                        *o = (rgb6(c) | OPAQUE) & (c as u32 >> 15).wrapping_neg();
                     }
                 } else {
-                    let c = m.r8(z.off(base + row + (u & (w - 1)) as u32)) as usize;
-                    if c == 0 {
-                        0
-                    } else {
-                        pal[c]
+                    for (o, &c) in dst.iter_mut().zip(&row[u..]) {
+                        *o = pal[c as usize] & ((c != 0) as u32).wrapping_neg();
                     }
-                };
+                }
             }
             return;
         }
@@ -863,6 +1035,56 @@ impl Gpu {
             } else {
                 (tile * 32, 1024, false)
             };
+            // Objet ordinaire (ni rotation, ni mosaïque, ni image directe) : une rangée de tuiles, huit points à la fois.
+            if !affine && !bitmap && !(mosaic && mw > 1) && !self.reference {
+                let vv = (v >> 8) as u32;
+                let flip = pa < 0;
+                let extpal = deep && dispcnt & 0x8000_0000 != 0;
+                let opal: &[u32] = if extpal {
+                    self.ext.get(m, ext.off(palette * 512))
+                } else if deep {
+                    opal
+                } else {
+                    &opal[palette as usize * 16..][..16]
+                };
+                let row = base + (vv >> 3) * pitch + (vv & 7) * if deep { 8 } else { 4 };
+                for t in 0..w / 8 {
+                    let x = x0 + t as i32 * 8;
+                    if x <= -8 || x >= W as i32 {
+                        continue;
+                    }
+                    let tile = if flip { w / 8 - 1 - t } else { t };
+                    let d = if deep {
+                        let at = z.off(row + tile * 64);
+                        m.r32(at) as u64 | (m.r32(at + 4) as u64) << 32
+                    } else {
+                        // Quatre bits par point, écartés sur huit.
+                        let d = m.r32(z.off(row + tile * 32)) as u64;
+                        let d = (d | d << 16) & 0x0000_FFFF_0000_FFFF;
+                        let d = (d | d << 8) & 0x00FF_00FF_00FF_00FF;
+                        (d | d << 4) & 0x0F0F_0F0F_0F0F_0F0F
+                    };
+                    if d == 0 {
+                        continue;
+                    }
+                    let d = if flip { d.swap_bytes() } else { d };
+                    for k in (-x).max(0)..(W as i32 - x).min(8) {
+                        let c = (d >> (8 * k)) as u8 as usize;
+                        let x = (x + k) as usize;
+                        if c == 0 {
+                            continue;
+                        }
+                        if mode == 2 {
+                            o.window[x] = true;
+                        } else if prio < o.prio[x] {
+                            o.prio[x] = prio;
+                            o.color[x] = opal[c] & 0x3F3F3F | if mode == 1 { SEMI } else { 0 };
+                            o.alpha[x] = 0;
+                        }
+                    }
+                }
+                continue;
+            }
             for dx in 0..bw as i32 {
                 let x = x0 + dx;
                 if (0..W as i32).contains(&x) {
@@ -917,25 +1139,142 @@ impl Gpu {
     }
 }
 
+/// Mélanges : rouge et bleu ensemble, vert à part (16 bits par composante, sans débordement).
+#[inline(always)]
+fn parts(c: u32) -> (u32, u32) {
+    (c & 0x3F_003F, c >> 8 & 63)
+}
+#[inline(always)]
 fn blend(a: u32, b: u32, ea: u32, eb: u32) -> u32 {
-    let f = |s: u32| (((a >> s & 63) * ea + (b >> s & 63) * eb + 8) >> 4).min(63) << s;
-    f(0) | f(8) | f(16)
+    let ((ar, ag), (br, bg)) = (parts(a), parts(b));
+    let rb = (ar * ea + br * eb + 0x8_0008) >> 4 & 0x7F_007F;
+    let g = (ag * ea + bg * eb + 8) >> 4;
+    // 63 au plus : le bit 6 remplit les six autres.
+    let cap = |v: u32| (v | (v & 0x40_0040) - (v >> 6 & 0x1_0001)) & 0x3F_003F;
+    cap(rb) | cap(g) << 8
 }
+#[inline(always)]
 fn blend5(a: u32, b: u32, ea: u32, eb: u32) -> u32 {
-    let f = |s: u32| (((a >> s & 63) * ea + (b >> s & 63) * eb + 16) >> 5).min(63) << s;
-    f(0) | f(8) | f(16)
+    let ((ar, ag), (br, bg)) = (parts(a), parts(b));
+    (ar * ea + br * eb + 0x10_0010) >> 5 & 0x3F_003F | (ag * ea + bg * eb + 16) >> 5 << 8
 }
+#[inline(always)]
 fn bright_up(c: u32, f: u32) -> u32 {
-    let g = |s: u32| {
-        let v = c >> s & 63;
-        (v + ((63 - v) * f + 8 >> 4)) << s
-    };
-    g(0) | g(8) | g(16)
+    let (r, g) = parts(c);
+    (r + (((0x3F_003F - r) * f + 0x8_0008) >> 4 & 0x3F_003F)) | (g + (((63 - g) * f + 8) >> 4)) << 8
 }
+#[inline(always)]
 fn bright_down(c: u32, f: u32) -> u32 {
-    let g = |s: u32| {
-        let v = c >> s & 63;
-        (v - (v * f + 7 >> 4)) << s
-    };
-    g(0) | g(8) | g(16)
+    let (r, g) = parts(c);
+    (r - ((r * f + 0x7_0007) >> 4 & 0x3F_003F)) | (g - ((g * f + 7) >> 4)) << 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct R(u64);
+    impl R {
+        fn n(&mut self, n: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 20) as u32) % n
+        }
+    }
+
+    #[test]
+    fn melanges() {
+        // Formules composante par composante.
+        let each = |f: &dyn Fn(u32) -> u32| f(0) | f(8) << 8 | f(16) << 16;
+        let mut r = R(0x1234_5678_9ABC_DEF1);
+        for _ in 0..200_000 {
+            let (a, b) = (r.n(1 << 30), r.n(1 << 30));
+            let (ea, eb, al) = (r.n(17), r.n(17), r.n(32) + 1);
+            let p = |c: u32, s: u32| c >> s & 63;
+            assert_eq!(blend(a, b, ea, eb), each(&|s| ((p(a, s) * ea + p(b, s) * eb + 8) >> 4).min(63)));
+            assert_eq!(blend5(a, b, al, 32 - al), each(&|s| ((p(a, s) * al + p(b, s) * (32 - al) + 16) >> 5).min(63)));
+            assert_eq!(bright_up(a, ea), each(&|s| p(a, s) + (((63 - p(a, s)) * ea + 8) >> 4)));
+            assert_eq!(bright_down(a, ea), each(&|s| p(a, s) - ((p(a, s) * ea + 7) >> 4)));
+        }
+    }
+
+    /// Lignes au hasard (réglages, mémoire, objets, 3D) : les chemins rapides donnent ce que donnent les généraux.
+    #[test]
+    fn lignes() {
+        let mut r = R(0xA5A5_1234_0F0F_7777);
+        let mut m = Mem::new();
+        let len = m.bytes().len();
+        for (i, b) in m.bytes_mut().iter_mut().enumerate() {
+            // Moitié de tuiles vides ou presque.
+            *b = if i / 64 % 3 == 0 { 0 } else { r.n(256) as u8 };
+        }
+        // Zones réparties sur des pages de la mémoire vidéo.
+        let pages = (len / 0x4000) as u32;
+        for z in [&mut m.abg, &mut m.bbg, &mut m.aobj, &mut m.bobj, &mut m.abgext, &mut m.bbgext, &mut m.aobjext, &mut m.bobjext] {
+            for a in &mut z.at {
+                *a = r.n(pages - 1) * 0x4000;
+            }
+        }
+        let (mut a, mut b) = (Gpu::new(), Gpu::new());
+        b.reference = true;
+        let (mut pal, mut oam) = (vec![0u8; 0x800], vec![0u8; 0x800]);
+        let mut kinds = [0u32; 4];
+        for t in 0..12_000u32 {
+            if t % 16 == 0 {
+                pal.iter_mut().for_each(|p| *p = r.n(256) as u8);
+                for o in oam.chunks_exact_mut(8) {
+                    (0..8).for_each(|k| o[k] = r.n(256) as u8);
+                    // Pas trop de rotations, petits pas.
+                    if r.n(4) != 0 {
+                        o[1] &= !1;
+                    }
+                    o[6] = r.n(3) as u8;
+                    o[7] = 1;
+                }
+            }
+            let gx: Vec<u32> = {
+                let k = r.n(3);
+                (0..W).map(|_| r.n(1 << 24) & 0x3F3F3F | match k { 0 => r.n(2) * 31, 1 => r.n(32), _ => 31 } << 24).collect()
+            };
+            for e in 0..2 {
+                let mut regs = [0u8; 0x70];
+                regs.iter_mut().for_each(|v| *v = r.n(256) as u8);
+                regs[0] = regs[0] & !0x87 | r.n(7) as u8;
+                regs[2] = regs[2] & !3 | 1;
+                if r.n(2) == 0 {
+                    regs[1] &= 0x1F;
+                }
+                for bg in [0x20, 0x30] {
+                    if r.n(4) != 0 {
+                        regs[bg..bg + 8].copy_from_slice(&[0, 1, 0, 0, 0, 0, 0, 1]);
+                    }
+                }
+                // Forces des mélanges : souvent dans les bornes.
+                if r.n(3) != 0 {
+                    regs[0x52] &= 15;
+                    regs[0x53] &= 15;
+                }
+                for g in [&mut a, &mut b] {
+                    g.regs[e] = regs;
+                }
+                for k in 0..4 {
+                    let v = (r.n(1 << 18) as i32) - (1 << 17);
+                    a.affine[e][k] = v;
+                    b.affine[e][k] = v;
+                }
+                kinds[regs[0x50] as usize >> 6] += 1;
+            }
+            let y = r.n(192) as usize;
+            for g in [&mut a, &mut b] {
+                g.line(y, &mut m, &pal, true, &oam, &gx);
+            }
+            for s in [0, W * H] {
+                let l = s + y * W..s + y * W + W;
+                let bad = a.frame[l.clone()].iter().zip(&b.frame[l]).position(|(x, y)| x != y);
+                assert!(bad.is_none(), "essai {t}, écran {}, point {bad:?}, réglages {:02x?}", s != 0, a.regs);
+            }
+        }
+        assert!(kinds.iter().all(|&k| k > 1000));
+    }
 }
