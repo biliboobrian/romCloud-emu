@@ -288,6 +288,9 @@ impl Rig {
         vec![[p(r[0], r[1]), p(r[2], r[1]), p(r[0], r[3])], [p(r[2], r[1]), p(r[2], r[3]), p(r[0], r[3])]]
     }
     fn rect(&mut self, t: &Target) -> [i32; 4] {
+        if self.n(4) == 0 {
+            return [-(self.n(3) as i32), -(self.n(2) as i32), t.w + self.n(3) as i32, t.h + self.n(2) as i32];
+        }
         let (x0, y0) = (self.n(t.w as u32 - 8) as i32 - 4, self.n(t.h as u32 - 8) as i32 - 4);
         [x0, y0, x0 + 4 + self.n(t.w as u32) as i32, y0 + 4 + self.n(t.h as u32) as i32]
     }
@@ -309,7 +312,7 @@ impl Rig {
         for (i, f) in sc.flushes.iter().enumerate() {
             if !gpu {
                 raster::flush(t, &mut d, f, 1);
-            } else if !self.g.flush(t, f, &DepthSpec { key: 1, load: false, z: sc.z, s: sc.s, first: i == 0 }) {
+            } else if !self.g.flush(t, f, &DepthSpec { key: 1, load: false, z: sc.z, s: sc.s, first: i == 0, drop: i + 1 == sc.flushes.len() }) {
                 return Err(format!("vidage refusé : {:?}", self.g.notes));
             }
             for p in sc.pokes.iter().filter(|p| p.0 == i) {
@@ -587,7 +590,7 @@ fn memoire(fault: u32) -> Option<Result<Stat, String>> {
             m.slice_mut(FB, n1).copy_from_slice(&i1);
             m.slice_mut(FB2, n2).copy_from_slice(&i2);
             if gpu {
-                if !g.g.flush(&t2, &d2, &DepthSpec { key: 2, load: false, z: 1.0, s: 0, first: true }) {
+                if !g.g.flush(&t2, &d2, &DepthSpec { key: 2, load: false, z: 1.0, s: 0, first: true, drop: true }) {
                     return Some(Err("vidage refusé".into()));
                 }
                 g.g.end_scene(2, false);
@@ -602,7 +605,7 @@ fn memoire(fault: u32) -> Option<Result<Stat, String>> {
                         Sampler::new(&words, Arc::new(crate::vita::tex::decode(&m, &words)))
                     }
                 })];
-                if !g.g.flush(&t1, std::slice::from_ref(&d1), &DepthSpec { key: 1, load: false, z: 1.0, s: 0, first: true }) {
+                if !g.g.flush(&t1, std::slice::from_ref(&d1), &DepthSpec { key: 1, load: false, z: 1.0, s: 0, first: true, drop: true }) {
                     return Some(Err("vidage refusé".into()));
                 }
                 g.g.end_scene(1, false);
@@ -741,7 +744,7 @@ fn gpu_affichage() {
         }
         sc.flushes.push(f);
         g.v.mem.slice_mut(FB, sc.init.len() as u32).copy_from_slice(&sc.init);
-        assert!(g.g.flush(&t, &sc.flushes[0], &DepthSpec { key: 1, load: false, z: 1.0, s: 0, first: true }));
+        assert!(g.g.flush(&t, &sc.flushes[0], &DepthSpec { key: 1, load: false, z: 1.0, s: 0, first: true, drop: true }));
         g.g.end_scene(1, false);
         assert!(g.g.present(FB, 64, 64, 48));
         view.capture(0);

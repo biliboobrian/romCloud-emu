@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use self::pipes::{Pipes, Ready, COLOR};
-use super::raster::{Draw, Target};
+use super::raster::{Draw, Target, Vert};
 use super::tex::{Image, Sampler, TexWords, Texels};
 use crate::arm7::Mem;
 use crate::gpu_view::GpuView;
@@ -178,6 +178,9 @@ pub struct Stats {
     pub merges: u64,
     pub patches: u64,
     pub copies: u64,
+    /// Passes sans reprise de l'image (un premier dessin la recouvre) et sans garder la profondeur.
+    pub fresh: u64,
+    pub dropped: u64,
     pub textures: u64,
     pub groups: u64,
     pub direct: u64,
@@ -195,6 +198,68 @@ pub struct DepthSpec {
     pub z: f32,
     pub s: u8,
     pub first: bool,
+    /// Derniers dessins de la scène, dont la profondeur ne resservira pas.
+    pub drop: bool,
+}
+
+/// Le dessin remplace-t-il tous les pixels de l'image ? Sans mélange ni rejet, par un triangle ou un rectangle, la
+/// profondeur passant partout (`z` : celle de toute l'image avant ce dessin, si elle est connue).
+fn covers(d: &Draw, t: &Target, k: u32, z: Option<f32>) -> bool {
+    let Some(f) = &d.frag else { return false };
+    let s = &d.stencil;
+    let plain = !f.blend.on && f.blend.mask == 15 && s.func == 7 && !f.gxp.primary.kills;
+    let (w, h) = (t.w as f32, t.h as f32);
+    if !plain || d.clip[0] > 0 || d.clip[1] > 0 || d.clip[2] < t.w || d.clip[3] < t.h {
+        return false;
+    }
+    let p = |v: &Vert| [v.pos[0], v.pos[1]];
+    // Passe partout : assez loin de la profondeur connue, ou aux bornes (valeurs exactes).
+    let pass = |v: &Vert| {
+        let (a, Some(b)) = ((v.pos[2] + d.bias).clamp(0.0, 1.0), z) else { return false };
+        let same = a == b && (a == 0.0 || a == 1.0);
+        match d.depth_func & 7 {
+            1 => a < b - 1e-3,
+            3 => a < b - 1e-3 || same,
+            4 => a > b + 1e-3,
+            6 => a > b + 1e-3 || same,
+            _ => false,
+        }
+    };
+    let ok = |q: &[Vert; 3]| q.iter().all(|v| v.pos.iter().all(|x| x.is_finite()) && v.pos[3] > 0.0 && (d.depth_func & 7 == 7 || pass(v)));
+    let one = |q: &[Vert; 3]| {
+        let q = q.each_ref().map(p);
+        let side = |i: usize, c: [f32; 2]| {
+            let (a, b) = (q[i], q[(i + 1) % 3]);
+            let (x, y) = (b[0] - a[0], b[1] - a[1]);
+            (x * (c[1] - a[1]) - y * (c[0] - a[0])) / x.hypot(y)
+        };
+        // Centres des pixels des quatre coins, à distance sûre des arêtes.
+        let (area, e) = (side(0, q[2]).signum(), 0.5 / k as f32);
+        [[e, e], [w - e, e], [e, h - e], [w - e, h - e]].iter().all(|&c| (0..3).all(|i| side(i, c) * area >= 0.05))
+    };
+    if d.tris.iter().take(2).any(|q| ok(q) && one(q)) {
+        return true;
+    }
+    // Rectangle : deux triangles posés sur ses quatre coins, chacun sans un coin, opposé à celui de l'autre.
+    let [a, b, ..] = &d.tris[..] else { return false };
+    if !ok(a) || !ok(b) {
+        return false;
+    }
+    let all = || a.iter().chain(b).map(p);
+    let lo = all().fold([f32::MAX; 2], |m, v| [m[0].min(v[0]), m[1].min(v[1])]);
+    let hi = all().fold([f32::MIN; 2], |m, v| [m[0].max(v[0]), m[1].max(v[1])]);
+    if lo[0] > 0.0 || lo[1] > 0.0 || hi[0] < w || hi[1] < h {
+        return false;
+    }
+    let corners = |q: &[Vert; 3]| {
+        q.iter().map(p).try_fold(0u32, |m, v| {
+            let x = if v[0] == lo[0] { 0 } else if v[0] == hi[0] { 1 } else { return None };
+            let y = if v[1] == lo[1] { 0 } else if v[1] == hi[1] { 1 } else { return None };
+            Some(m | 1 << (x | y << 1))
+        })
+    };
+    let (Some(ca), Some(cb)) = (corners(a), corners(b)) else { return false };
+    ca.count_ones() == 3 && cb.count_ones() == 3 && matches!((15 ^ ca) | (15 ^ cb), 0b1001 | 0b0110)
 }
 
 type BgKey = (wgpu::BindGroupLayout, Vec<(wgpu::TextureView, wgpu::Sampler)>, Option<wgpu::TextureView>);
@@ -995,6 +1060,8 @@ impl Gpu {
         let mut need_copy = false;
         let mut last_bg: Option<(Vec<(usize, u32, u64)>, wgpu::BindGroup)> = None;
         let mut prev_uni: Option<usize> = None;
+        // Image entièrement recouverte par le premier dessin : inutile de la reprendre.
+        let mut fresh = None;
         for (d, r) in &items {
             let b = &r.prog.built;
             let (cx0, cy0) = (d.clip[0].clamp(0, t.w) as u32, d.clip[1].clamp(0, t.h) as u32);
@@ -1023,6 +1090,9 @@ impl Gpu {
                 continue;
             }
             self.stats.tris += n as u64 / 3;
+            if fresh.is_none() {
+                fresh = Some(!b.native && covers(d, t, k, clear.map(|c| c.0)) && !self.fault(1));
+            }
             // Réglages : taille, textures, registres secondaires.
             let uoff = unis.len();
             unis.extend_from_slice(bytemuck::cast_slice(&[2.0 / t.w as f32, 2.0 / t.h as f32, k as f32, 0.0]));
@@ -1190,16 +1260,32 @@ impl Gpu {
                 (true, Some((z, s))) => (wgpu::LoadOp::Clear(z), wgpu::LoadOp::Clear(s as u32)),
                 _ => (wgpu::LoadOp::Load, wgpu::LoadOp::Load),
             };
+            let mut next = at;
+            while next < list.len() && (next == at || !list[next].native) {
+                next += 1;
+            }
+            let cl = if first && fresh == Some(true) {
+                self.stats.fresh += 1;
+                wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+            } else {
+                wgpu::LoadOp::Load
+            };
+            let zs = if ds.drop && next == list.len() {
+                self.stats.dropped += 1;
+                wgpu::StoreOp::Discard
+            } else {
+                wgpu::StoreOp::Store
+            };
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &cview, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &zview, depth_ops: Some(wgpu::Operations { load: zl.0, store: wgpu::StoreOp::Store }), stencil_ops: Some(wgpu::Operations { load: zl.1, store: wgpu::StoreOp::Store }) }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &cview, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: cl, store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &zview, depth_ops: Some(wgpu::Operations { load: zl.0, store: zs }), stencil_ops: Some(wgpu::Operations { load: zl.1, store: zs }) }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
             let start = at;
-            while at < list.len() && (at == start || !list[at].native) {
+            while at < next {
                 let it = &list[at];
                 // Seuls les réglages qui changent d'un dessin à l'autre sont redonnés (les groupes avec le programme,
                 // dont la disposition peut différer).
@@ -1336,8 +1422,8 @@ impl Gpu {
     pub fn stats_line(&self) -> String {
         let s = &self.stats;
         format!(
-            "{} ×{} : {} vidages ({} en logiciel), {} tracés ({} triangles), {} relectures ({:.2} s d'attente), {} envois de mémoire, {} fusions, {} retouches, {} copies, {} textures ({} prises d'une image), {} groupes, {} affichages, {:.2} s (programmes {:.2}, préparation {:.2}, tracés {:.2}, envoi {:.2}) ; {}",
-            self.name, self.k, s.flushes, s.soft, s.draws, s.tris, s.downloads, s.t_wait, s.uploads, s.merges, s.patches, s.copies, s.textures, s.direct, s.groups, s.shows, s.time, s.t_parts[0], s.t_parts[1], s.t_parts[2], s.t_parts[3], self.pipes.stats()
+            "{} ×{} : {} vidages ({} en logiciel), {} tracés ({} triangles), {} relectures ({:.2} s d'attente), {} envois de mémoire, {} fusions, {} retouches, {} copies, {} images non reprises, {} profondeurs abandonnées, {} textures ({} prises d'une image), {} groupes, {} affichages, {:.2} s (programmes {:.2}, préparation {:.2}, tracés {:.2}, envoi {:.2}) ; {}",
+            self.name, self.k, s.flushes, s.soft, s.draws, s.tris, s.downloads, s.t_wait, s.uploads, s.merges, s.patches, s.copies, s.fresh, s.dropped, s.textures, s.direct, s.groups, s.shows, s.time, s.t_parts[0], s.t_parts[1], s.t_parts[2], s.t_parts[3], self.pipes.stats()
         )
     }
 }

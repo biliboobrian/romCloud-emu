@@ -719,7 +719,7 @@ impl Vita {
         0
     }
 
-    fn flush_scene(&mut self, cxp: u32) {
+    fn flush_scene(&mut self, cxp: u32, last: bool) {
         let t0 = std::time::Instant::now();
         let g = &mut self.gxm;
         let threads = g.threads;
@@ -729,7 +729,7 @@ impl Vita {
         let mut done = false;
         if let (Some(gpu), false) = (g.gpu.as_mut(), draws.is_empty()) {
             // La vérification des programmes traduits se fait dans le dessin logiciel.
-            done = !verify && gpu.flush(&s.target, &draws, &gpu::DepthSpec { key: s.depth_key, load: s.load, z: s.bg.0, s: s.bg.1, first: s.gpu_flushes == 0 });
+            done = !verify && gpu.flush(&s.target, &draws, &gpu::DepthSpec { key: s.depth_key, load: s.load, z: s.bg.0, s: s.bg.1, first: s.gpu_flushes == 0, drop: last && !(s.store && s.depth_key != 0) });
             if done {
                 s.gpu_flushes += 1;
             } else {
@@ -1037,7 +1037,7 @@ fn end(v: &mut Vita) -> u32 {
     if v.gxm.contexts.get(&cxp).is_none_or(|c| c.scene.is_none()) {
         return E_NOT_WITHIN;
     }
-    v.flush_scene(cxp);
+    v.flush_scene(cxp, true);
     let s = v.gxm.contexts.get_mut(&cxp).unwrap().scene.take().unwrap();
     if let Some(g) = v.gxm.gpu.as_mut() {
         g.end_scene(s.depth_key, s.store);
@@ -1054,7 +1054,7 @@ fn end(v: &mut Vita) -> u32 {
 }
 fn mid(v: &mut Vita) -> u32 {
     let (cxp, n) = (v.a(0), v.a(3));
-    v.flush_scene(cxp);
+    v.flush_scene(cxp, false);
     v.notify_gpu(n);
     0
 }
