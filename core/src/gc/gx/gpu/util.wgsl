@@ -4,6 +4,21 @@ struct P { a: vec4<u32>, b: vec4<u32>, c: vec4<u32>, d: vec4<u32> }
 @group(0) @binding(1) var col: texture_2d<f32>;
 @group(0) @binding(2) var dep: texture_depth_2d;
 
+// Réglages figés (versions réduites des copies) : format et drapeaux ; affichage sans gamma
+// (1 : une ligne, 2 : filtre de trois lignes). Par défaut, lus dans `p`.
+const ANY: u32 = 0xFFFFFFFFu;
+override FORMAT: u32 = ANY;
+override FLAGS: u32 = ANY;
+override SHOW: u32 = 0u;
+fn flags() -> u32 {
+    if FLAGS != ANY { return FLAGS; }
+    return p.b.y;
+}
+fn format() -> u32 {
+    if FORMAT != ANY { return FORMAT; }
+    return p.b.x;
+}
+
 @vertex fn vs_full(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32((i << 1u) & 2u) * 2.0 - 1.0, 1.0 - f32(i & 2u) * 2.0, 0.0, 1.0);
 }
@@ -37,7 +52,7 @@ fn raw(x: u32, y: u32) -> vec4<i32> {
     let q = min(vec2<u32>(x, y), p.a.zw);
     let d = textureDimensions(col);
     let out = q.x >= d.x || q.y >= d.y;
-    if (p.b.y & 4u) != 0u {
+    if (flags() & 4u) != 0u {
         var z = p.b.w;
         if !out { z = min(u32(textureLoad(dep, q, 0) * 16777216.0), 0xFFFFFFu); }
         return vec4<i32>(i32(z >> 16u), i32((z >> 8u) & 255u), i32(z & 255u), 255);
@@ -45,7 +60,7 @@ fn raw(x: u32, y: u32) -> vec4<i32> {
     if out { return bytes(unpack4x8unorm(p.b.z)); }
     let c = bytes(textureLoad(col, q, 0));
     // Précision du format de l'EFB (le mélange matériel garde 8 bits).
-    let f = (p.b.y >> 4u) & 3u;
+    let f = (flags() >> 4u) & 3u;
     if f == 1u { return (c & vec4<i32>(252)) | (c >> vec4<u32>(6u)); }
     if f == 2u { return vec4<i32>((c.r & 248) | (c.r >> 5u), (c.g & 252) | (c.g >> 6u), (c.b & 248) | (c.b >> 5u), 255); }
     return c;
@@ -55,19 +70,19 @@ fn raw(x: u32, y: u32) -> vec4<i32> {
 @fragment fn fs_copy(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let o = vec2<u32>(pos.xy);
     var c: vec4<i32>;
-    if (p.b.y & 1u) == 0u {
+    if (flags() & 1u) == 0u {
         c = raw(p.a.x + o.x, p.a.y + o.y);
     } else {
         let x = p.a.x + 2u * o.x;
         let y = p.a.y + 2u * o.y;
         c = raw(x, y);
-        if (p.b.y & 4u) == 0u { c = (c + raw(x + 1u, y) + raw(x, y + 1u) + raw(x + 1u, y + 1u)) >> vec4<u32>(2u); }
+        if (flags() & 4u) == 0u { c = (c + raw(x + 1u, y) + raw(x, y + 1u) + raw(x + 1u, y + 1u)) >> vec4<u32>(2u); }
     }
-    if (p.b.y & 4u) == 0u && (p.b.y & 8u) == 0u { c.a = 255; }
-    if (p.b.y & 2u) != 0u { let l = yuv(c.rgb).x; c = vec4<i32>(l, l, l, c.a); }
-    let z = (p.b.y & 4u) != 0u;
+    if (flags() & 4u) == 0u && (flags() & 8u) == 0u { c.a = 255; }
+    if (flags() & 2u) != 0u { let l = yuv(c.rgb).x; c = vec4<i32>(l, l, l, c.a); }
+    let z = (flags() & 4u) != 0u;
     var v: vec4<i32>;
-    switch p.b.x {
+    switch format() {
         case 0u: { v = vec4<i32>((c.r >> 4u) * 17); }
         case 1u, 8u: { v = vec4<i32>(c.r); }
         case 2u: { let i = (c.r >> 4u) * 17; v = vec4<i32>(i, i, i, (c.a >> 4u) * 17); }
@@ -91,7 +106,7 @@ fn raw(x: u32, y: u32) -> vec4<i32> {
 // Copie vers l'image affichée : a = origine, bornes (colonne, ligne) ; c = lignes source / destination (256 = 1),
 // première et dernière lignes du filtre, écart des lignes ; d = filtre (trois poids), gamma.
 fn gamma(c: vec3<i32>) -> vec3<i32> {
-    if p.d.w == 0u { return c; }
+    if SHOW != 0u || p.d.w == 0u { return c; }
     let e = select(1.0 / 2.2, 1.0 / 1.7, p.d.w == 1u);
     return vec3<i32>(pow(vec3<f32>(c) / 255.0, vec3<f32>(e)) * 255.0 + 0.5);
 }
@@ -101,7 +116,7 @@ fn line(x: u32, y: i32) -> vec3<i32> {
 fn filtered(x: u32, l: u32) -> vec3<i32> {
     let y = i32(select((l * p.c.x) >> 8u, l, p.c.x == 256u) + p.a.y);
     let s = i32(p.c.w);
-    if p.d.x == 0u && p.d.z == 0u && p.d.y == 64u { return gamma(line(x, y)); }
+    if SHOW == 1u || (SHOW == 0u && p.d.x == 0u && p.d.z == 0u && p.d.y == 64u) { return gamma(line(x, y)); }
     let v = (line(x, y - s) * i32(p.d.x) + line(x, y) * i32(p.d.y) + line(x, y + s) * i32(p.d.z)) >> vec3<u32>(6u);
     return gamma(min(v, vec3<i32>(255)));
 }

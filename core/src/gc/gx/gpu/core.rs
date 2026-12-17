@@ -208,6 +208,7 @@ pub struct Core {
 }
 
 struct Util {
+    lean: Lean,
     bgl: wgpu::BindGroupLayout,
     cbgl: wgpu::BindGroupLayout,
     copy: wgpu::RenderPipeline,
@@ -265,6 +266,44 @@ impl Gpu {
     }
 }
 
+/// Copies réduites à un réglage (format, drapeaux, affichage) : préparées à part, la version générale sert en attendant.
+struct Lean {
+    device: wgpu::Device,
+    module: wgpu::ShaderModule,
+    layout: wgpu::PipelineLayout,
+    cache: crate::gpu_cache::Shared,
+    made: Arc<std::sync::Mutex<HashMap<[u32; 3], Option<wgpu::RenderPipeline>>>>,
+}
+
+impl Lean {
+    fn get(&self, k: [u32; 3]) -> Option<wgpu::RenderPipeline> {
+        let mut made = self.made.lock().unwrap();
+        if let Some(p) = made.get(&k) {
+            return p.clone();
+        }
+        made.insert(k, None);
+        drop(made);
+        let (d, m, l, c, made) = (self.device.clone(), self.module.clone(), self.layout.clone(), self.cache.clone(), self.made.clone());
+        let _ = std::thread::Builder::new().name("copies gx".into()).spawn(move || {
+            let consts = [("FORMAT", k[0] as f64), ("FLAGS", k[1] as f64), ("SHOW", k[2] as f64)];
+            let fs = if k[2] != 0 { "fs_xfb" } else { "fs_copy" };
+            let p = d.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(fs),
+                layout: Some(&l),
+                vertex: wgpu::VertexState { module: &m, entry_point: Some("vs_full"), compilation_options: Default::default(), buffers: &[] },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState { module: &m, entry_point: Some(fs), compilation_options: wgpu::PipelineCompilationOptions { constants: &consts, ..Default::default() }, targets: &[Some(wgpu::ColorTargetState { format: COLOR, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+                multiview_mask: None,
+                cache: crate::gpu_cache::of(&c),
+            });
+            made.lock().unwrap().insert(k, Some(p));
+        });
+        None
+    }
+}
+
 impl Util {
     fn new(d: &wgpu::Device, fixed: &crate::gpu_cache::Shared) -> Util {
         let m = d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("gx copies"), source: wgpu::ShaderSource::Wgsl(include_str!("util.wgsl").into()) });
@@ -316,7 +355,8 @@ impl Util {
             })
             .collect();
         let comp = |e: &str| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(&cpl), module: &c, entry_point: Some(e), compilation_options: Default::default(), cache: crate::gpu_cache::of(fixed) });
-        Util { copy: pipe("vs_full", "fs_copy", None, wgpu::ColorWrites::ALL, false), xfb: pipe("vs_full", "fs_xfb", None, wgpu::ColorWrites::ALL, false), blit: pipe("vs_full", "fs_blit", Some(ds(true)), wgpu::ColorWrites::ALL, false), quads, zdummy: texture(d, 1, 1, 1, DEPTH, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()), present: comp("present"), read: comp("read"), bgl, cbgl }
+        let lean = Lean { device: d.clone(), module: m.clone(), layout: pl.clone(), cache: fixed.clone(), made: Default::default() };
+        Util { lean, copy: pipe("vs_full", "fs_copy", None, wgpu::ColorWrites::ALL, false), xfb: pipe("vs_full", "fs_xfb", None, wgpu::ColorWrites::ALL, false), blit: pipe("vs_full", "fs_blit", Some(ds(true)), wgpu::ColorWrites::ALL, false), quads, zdummy: texture(d, 1, 1, 1, DEPTH, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT).create_view(&Default::default()), present: comp("present"), read: comp("read"), bgl, cbgl }
     }
 }
 
@@ -1066,7 +1106,8 @@ impl Core {
         let view = self.image(id, w, h);
         let flags = c.half as u32 | (c.lum as u32) << 1 | (c.depth as u32) << 2 | ((c.pf == 1) as u32) << 3 | if c.pf < 3 { c.pf << 4 } else { 0 };
         let p = [c.x0 * k, c.y0 * k, EFB_W as u32 * k - 1, EFB_H as u32 * k - 1, c.fmt, flags, self.bg_val.0, self.bg_val.1, 0, 0, 0, 0, 0, 0, 0, 0];
-        self.full_pass(self.util.copy.clone(), &view, p);
+        let pipe = self.util.lean.get([c.fmt, flags, 0]).unwrap_or_else(|| self.util.copy.clone());
+        self.full_pass(pipe, &view, p);
     }
 
     /// Copie vers l'image affichée.
@@ -1088,7 +1129,9 @@ impl Core {
         let hi = if c.bottom { (c.y0 + c.h).min(EFB_H as u32) } else { EFB_H as u32 };
         let scale = if c.lines == c.h { 256 } else { c.ys };
         let p = [c.x0 * k, c.y0 * k, EFB_W as u32 * k - 1, EFB_H as u32 * k - 1, 0, 0, self.bg_val.0, self.bg_val.1, scale, lo * k, hi.max(lo + 1) * k - 1, 1, c.filter[0], c.filter[1], c.filter[2], c.gamma];
-        self.full_pass(self.util.xfb.clone(), &view, p);
+        let plain = c.filter[0] == 0 && c.filter[2] == 0 && c.filter[1] == 64;
+        let lean = if c.gamma == 0 { self.util.lean.get([0, 0, if plain { 1 } else { 2 }]) } else { None };
+        self.full_pass(lean.unwrap_or_else(|| self.util.xfb.clone()), &view, p);
         self.send();
         self.trim();
     }
