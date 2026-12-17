@@ -203,6 +203,7 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
     let t = Instant::now();
     let mut slow: Vec<(u32, f64)> = Vec::new();
     let pace = std::env::var_os("EMU_PACE").is_some();
+    let mut cadence = std::env::var_os("EMU_CADENCE").map(|_| (0u64, Vec::new()));
     let mut each = std::env::var_os("EMU_FILTER_EACH").map(|_| (Vec::new(), 0.0f64, 0xCBF2_9CE4_8422_2325u64));
     for f in 0..frames {
         while next < inputs.len() && inputs[next].0 <= f {
@@ -230,6 +231,13 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
         if dt > 1000.0 / info.fps {
             slow.push((f, dt));
         }
+        // EMU_CADENCE : images qui diffèrent de la précédente.
+        if let Some((last, seen)) = cadence.as_mut() {
+            let (px, ..) = shot(&*m, f as usize % romcloud_emu::gpu_view::SLOTS);
+            let h = px.iter().fold(0u64, |h, &p| (h ^ p as u64).wrapping_mul(0x100_0000_01B3).rotate_left(9));
+            seen.push(h != *last);
+            *last = h;
+        }
         m.take_audio(&mut audio);
         if let Some((every, d)) = &png_every {
             if f % every == 0 {
@@ -240,6 +248,11 @@ fn run_generic(system: &str, path: &str, frames: u32, inputs: &[(u32, u32)], png
         }
     }
     let secs = t.elapsed().as_secs_f64();
+    if let Some((_, seen)) = &cadence {
+        for (k, c) in seen.chunks(100).enumerate() {
+            println!("cadence {:5} : {:3} % {}", 100 * k, c.iter().filter(|x| **x).count() * 100 / c.len(), c.iter().map(|&x| if x { 'X' } else { '.' }).collect::<String>());
+        }
+    }
     println!("{frames} images en {secs:.2} s ({:.0} images/s, {:.1} × la vitesse réelle)", frames as f64 / secs, frames as f64 / secs / info.fps);
     if let Some((s, n)) = romcloud_emu::vk_driver::gpu_time() {
         let per = frames.max(1) as f64;

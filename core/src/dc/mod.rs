@@ -140,6 +140,15 @@ fn bios_files(dir: Option<&Path>) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
 }
 
 /// Mémoire flash d'une console neuve : région et norme vidéo du jeu.
+/// En-têtes des partitions à blocs (2 : réglages, 3 : jeux) : nom, numéro, version. Les jeux vérifient les trois.
+fn flash_heads(f: &mut [u8]) {
+    for (at, n) in [(0x1_C000, 2), (0x1_0000, 3)] {
+        if matches!(f[at], b'K' | 0xFF) && f[at + 16] == 0xFF {
+            f[at..at + 16].copy_from_slice(b"KATANA_FLASH____");
+            f[at + 16..at + 18].copy_from_slice(&[n, 0]);
+        }
+    }
+}
 fn new_flash(region: u8, pal: bool) -> Vec<u8> {
     let mut f = vec![0xFF; 0x2_0000];
     let sys = [b'0', b'0', region, if region == b'0' { b'0' } else { b'1' }, if pal { b'1' } else { b'0' }];
@@ -147,7 +156,7 @@ fn new_flash(region: u8, pal: bool) -> Vec<u8> {
     f[0x1_A0A0..0x1_A0A5].copy_from_slice(&sys);
     f[0x1_A056..0x1_A05E].copy_from_slice(&[0, 0, 0, 0x12, 0x34, 0x56, 0x78, 0]);
     // Réglages (partition 2) : en-tête et un bloc de réglages (langue anglaise, stéréo, démarrage direct).
-    f[0x1_C000..0x1_C010].copy_from_slice(b"KATANA_FLASH____");
+    flash_heads(&mut f);
     let mut b = [0xFFu8; 64];
     b[0..2].copy_from_slice(&5u16.to_le_bytes());
     b[2..6].fill(0);
@@ -302,6 +311,11 @@ impl Dc {
             if let Ok(v) = std::fs::read(dir.join("flash.bin")) {
                 if v.len() == 0x2_0000 {
                     d.flash = v;
+                    flash_heads(&mut d.flash);
+                    // Réglages effacés (aucun bloc pris) : ceux d'origine, sans quoi certains jeux attendent sans fin.
+                    if d.flash[0x1_FFC0] == 0xFF {
+                        d.flash[0x1_C000..].copy_from_slice(&new_flash(b'2', true)[0x1_C000..]);
+                    }
                 }
             }
         }
