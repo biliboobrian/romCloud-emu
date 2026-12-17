@@ -4,14 +4,28 @@
 use std::fmt::Write;
 
 /// Réglage d'un programme et de sa chaîne : combineurs (0..35), étages (35), entrées (36), drapeaux du
-/// programme (37), mélange et masque (38), profondeur et stencil (39), masques du stencil (40).
-pub type Key = [u32; 41];
+/// programme (37), mélange et masque (38), profondeur et stencil (39), masques du stencil (40), textures (41..45),
+/// test alpha et brouillard (45).
+pub const KEY: usize = 46;
+pub type Key = [u32; KEY];
 pub const K_STAGES: usize = 35;
 pub const K_INPUT: usize = 36;
 pub const K_FLAGS: usize = 37;
 pub const K_BLEND: usize = 38;
 pub const K_DEPTH: usize = 39;
 pub const K_SMASK: usize = 40;
+pub const K_TEX: usize = 41;
+pub const K_TEST: usize = 45;
+
+/// K_TEX, par étage : répétition en x (bits 0-2) et en y (bits 3-5) : 1 répétée, 2 en miroir, 3 bornée, 4 bordure ;
+/// filtre linéaire, pixel écarté si l'alpha est nul, largeur puis hauteur puissances de deux ; faces (bits 10-12).
+pub const T_LINEAR: u32 = 1 << 6;
+pub const T_KILL: u32 = 1 << 7;
+pub const T_POW2X: u32 = 1 << 8;
+pub const T_POW2Y: u32 = 1 << 9;
+pub const T_FACES_SHIFT: u32 = 10;
+/// K_TEST : fonction du test alpha (bits 0-2, 7 : sans test), brouillard (bit 3).
+pub const A_FOG: u32 = 8;
 
 /// Drapeaux du programme : découpe par rectangles, profondeur bornée écrite par le programme, arrondi de la
 /// sortie (bits 2-3 : 0 sur 8 bits, 1 sur 5-5-5, 2 sur 5-6-5, 3 aucun), alpha de sortie nul.
@@ -91,107 +105,6 @@ struct VOut {
 const V0 = vec3<f32>(0.0);
 const V1 = vec3<f32>(1.0);
 
-fn wrapc(v: i32, n: i32, m: u32) -> i32 {
-    switch m {
-        case 1u {
-            return ((v % n) + n) % n;
-        }
-        case 2u {
-            let p = ((v % (2 * n)) + 2 * n) % (2 * n);
-            if p < n {
-                return p;
-            }
-            return 2 * n - 1 - p;
-        }
-        case 4u {
-            if v < 0 || v >= n {
-                return -1;
-            }
-            return v;
-        }
-        default {
-            return clamp(v, 0, n - 1);
-        }
-    }
-}
-fn texel(t: texture_2d_array<f32>, s: i32, face: i32, x: i32, y: i32, cl: bool) -> vec4<f32> {
-    let m = u.tmode[s];
-    let n = vec2<i32>(u.tsize[s].zw);
-    var wx = m.x;
-    var wy = m.y;
-    if cl {
-        wx = 3u;
-        wy = 3u;
-    }
-    let cx = wrapc(x, n.x, wx);
-    let cy = wrapc(y, n.y, wy);
-    if cx < 0 || cy < 0 {
-        return u.border[s];
-    }
-    return textureLoad(t, vec2<i32>(cx, cy), face, 0);
-}
-fn samp(t: texture_2d_array<f32>, s: i32, face: i32, uv: vec2<f32>, cl: bool) -> vec4<f32> {
-    let p = clamp(uv * u.tsize[s].xy, vec2<f32>(-1.0e9), vec2<f32>(1.0e9));
-    if u.tmode[s].z == 0u {
-        let f = floor(p);
-        return texel(t, s, face, i32(f.x), i32(f.y), cl);
-    }
-    let q = p - vec2<f32>(0.5);
-    let f0 = floor(q);
-    let fr = q - f0;
-    let x0 = i32(f0.x);
-    let y0 = i32(f0.y);
-    let a = texel(t, s, face, x0, y0, cl);
-    let b = texel(t, s, face, x0 + 1, y0, cl);
-    let c = texel(t, s, face, x0, y0 + 1, cl);
-    let d = texel(t, s, face, x0 + 1, y0 + 1, cl);
-    let pp = a + (b - a) * fr.x;
-    let qq = c + (d - c) * fr.x;
-    return pp + (qq - pp) * fr.y;
-}
-fn cube(t: texture_2d_array<f32>, s: i32, d: vec3<f32>) -> vec4<f32> {
-    let a = abs(d);
-    var face = 0;
-    var sc = 0.0;
-    var tc = 0.0;
-    var ma = 0.0;
-    if a.x >= a.y && a.x >= a.z {
-        ma = a.x;
-        tc = -d.y;
-        if d.x >= 0.0 {
-            sc = -d.z;
-        } else {
-            face = 1;
-            sc = d.z;
-        }
-    } else if a.y >= a.z {
-        ma = a.y;
-        sc = d.x;
-        if d.y >= 0.0 {
-            face = 2;
-            tc = d.z;
-        } else {
-            face = 3;
-            tc = -d.z;
-        }
-    } else {
-        ma = a.z;
-        tc = -d.y;
-        if d.z >= 0.0 {
-            face = 4;
-            sc = d.x;
-        } else {
-            face = 5;
-            sc = -d.x;
-        }
-    }
-    if ma == 0.0 {
-        return vec4<f32>(0.0);
-    }
-    face = min(face, i32(u.tmode[s].w >> 8u) - 1);
-    return samp(t, s, face, vec2<f32>((sc / ma + 1.0) * 0.5, (tc / ma + 1.0) * 0.5), true);
-}
-
 @vertex
 fn vs(v: VIn) -> VOut {
     var o: VOut;
@@ -215,6 +128,76 @@ fn vs(v: VIn) -> VOut {
     return o;
 }
 "#;
+
+/// Coordonnée entière `v` ramenée dans la texture de `n` points (bordure : -1).
+fn wrap(v: &str, n: &str, mode: u32, pow2: bool) -> String {
+    match (mode, pow2) {
+        (1, true) => format!("({v} & ({n} - 1))"),
+        (1, false) => format!("((({v} % {n}) + {n}) % {n})"),
+        // Miroir : la seconde moitié de la période, à l'envers.
+        (2, true) => format!("min({v} & (2 * {n} - 1), 2 * {n} - 1 - ({v} & (2 * {n} - 1)))"),
+        (2, false) => format!("min((({v} % (2 * {n})) + 2 * {n}) % (2 * {n}), 2 * {n} - 1 - (({v} % (2 * {n})) + 2 * {n}) % (2 * {n}))"),
+        (4, _) => format!("select({v}, -1, {v} < 0 || {v} >= {n})"),
+        _ => format!("clamp({v}, 0, {n} - 1)"),
+    }
+}
+
+/// Lecture de la texture de l'étage `st`, réglages `t` (K_TEX) connus.
+fn sampler(s: &mut String, st: usize, t: u32, cube: bool) {
+    let (wx, wy) = if cube { (3, 3) } else { (t & 7, t >> 3 & 7) };
+    let x = |v: &str| wrap(v, "n.x", wx, t & T_POW2X != 0);
+    let y = |v: &str| wrap(v, "n.y", wy, t & T_POW2Y != 0);
+    let load = |x: &str, y: &str| {
+        if wx == 4 || wy == 4 {
+            format!("select(textureLoad(t{st}, vec2<i32>(max({x}, 0), max({y}, 0)), face, 0), u.border[{st}], {x} < 0 || {y} < 0)")
+        } else {
+            format!("textureLoad(t{st}, vec2<i32>({x}, {y}), face, 0)")
+        }
+    };
+    let _ = write!(s, "fn samp{st}(uv: vec2<f32>, face: i32) -> vec4<f32> {{\n    let p = clamp(uv * u.tsize[{st}].xy, vec2<f32>(-1.0e9), vec2<f32>(1.0e9));\n    let n = vec2<i32>(u.tsize[{st}].zw);\n");
+    if t & T_LINEAR == 0 {
+        let _ = write!(s, "    let f = vec2<i32>(floor(p));\n    let x = {};\n    let y = {};\n    return {};\n}}\n", x("f.x"), y("f.y"), load("x", "y"));
+    } else {
+        let _ = write!(
+            s,
+            "    let q = p - vec2<f32>(0.5);\n    let f0 = floor(q);\n    let fr = q - f0;\n    let i = vec2<i32>(f0);\n    let j = i + vec2<i32>(1);\n    let x0 = {};\n    let x1 = {};\n    let y0 = {};\n    let y1 = {};\n    let a = {};\n    let b = {};\n    let c = {};\n    let d = {};\n    let pp = a + (b - a) * fr.x;\n    let qq = c + (d - c) * fr.x;\n    return pp + (qq - pp) * fr.y;\n}}\n",
+            x("i.x"),
+            x("j.x"),
+            y("i.y"),
+            y("j.y"),
+            load("x0", "y0"),
+            load("x1", "y0"),
+            load("x0", "y1"),
+            load("x1", "y1")
+        );
+    }
+    if cube {
+        let _ = write!(
+            s,
+            r#"fn cube{st}(d: vec3<f32>) -> vec4<f32> {{
+    let a = abs(d);
+    var face = 0;
+    var c = vec3<f32>(0.0);
+    if a.x >= a.y && a.x >= a.z {{
+        face = select(1, 0, d.x >= 0.0);
+        c = vec3<f32>(select(d.z, -d.z, d.x >= 0.0), -d.y, a.x);
+    }} else if a.y >= a.z {{
+        face = select(3, 2, d.y >= 0.0);
+        c = vec3<f32>(d.x, select(-d.z, d.z, d.y >= 0.0), a.y);
+    }} else {{
+        face = select(5, 4, d.z >= 0.0);
+        c = vec3<f32>(select(-d.x, d.x, d.z >= 0.0), -d.y, a.z);
+    }}
+    if c.z == 0.0 {{
+        return vec4<f32>(0.0);
+    }}
+    return samp{st}((c.xy / c.z + vec2<f32>(1.0)) * 0.5, min(face, {}));
+}}
+"#,
+            (t >> T_FACES_SHIFT & 7).max(1) - 1
+        );
+    }
+}
 
 fn byte(w: u32, i: u32) -> u32 {
     w >> (24 - 8 * i) & 0xFF
@@ -278,6 +261,12 @@ pub fn wgsl(k: &Key) -> String {
     let mut s = String::with_capacity(8192);
     s.push_str(COMMON);
     let flags = k[K_FLAGS];
+    for st in 0..4usize {
+        let mode = k[K_STAGES] >> (5 * st) & 31;
+        if k[K_STAGES] >> (20 + st) & 1 != 0 && !matches!(mode, 0 | 4 | 5) {
+            sampler(&mut s, st, k[K_TEX + st], mode == 3);
+        }
+    }
     s.push_str("struct FOut {\n    @location(0) c: vec4<f32>,\n");
     if flags & F_ZFRAG != 0 {
         s.push_str("    @builtin(frag_depth) z: f32,\n");
@@ -289,23 +278,32 @@ pub fn wgsl(k: &Key) -> String {
         );
     }
     s.push_str("    let r0 = vec4<f32>(0.0);\n    var r1 = vec4<f32>(0.0);\n    var r2 = vec4<f32>(0.0);\n");
-    s.push_str("    var r3 = vec4<f32>(u.fogc.rgb, 1.0);\n    if u.misc.z != 0u {\n        r3.a = clamp(i.fog, 0.0, 1.0);\n    }\n");
+    s.push_str("    var r3 = vec4<f32>(u.fogc.rgb, 1.0);\n");
+    if k[K_TEST] & A_FOG != 0 {
+        s.push_str("    r3.a = clamp(i.fog, 0.0, 1.0);\n");
+    }
     s.push_str("    var r4 = clamp(i.d, vec4<f32>(0.0), vec4<f32>(1.0));\n    var r5 = clamp(i.s, vec4<f32>(0.0), vec4<f32>(1.0));\n");
-    s.push_str("    var r6 = vec4<f32>(0.0);\n    var r7 = vec4<f32>(0.0);\n    var kill = false;\n");
+    s.push_str("    var r6 = vec4<f32>(0.0);\n    var r7 = vec4<f32>(0.0);\n    ");
+    // Pixel écarté par un étage : la variable n'existe que si un étage peut le faire (sans elle, le matériel trie
+    // les pixels cachés avant le programme).
+    let kills = (0..4).any(|st| k[K_STAGES] >> (5 * st) & 31 == 5 || k[K_STAGES] >> (20 + st) & 1 != 0 && k[K_TEX + st] & T_KILL != 0);
+    if kills {
+        s.push_str("    var kill = false;\n");
+    }
     let input = k[K_INPUT];
     for st in 0..4usize {
         let mode = k[K_STAGES] >> (5 * st) & 31;
         let has = k[K_STAGES] >> (20 + st) & 1 != 0;
         let r = 8 + st;
         let none = "vec4<f32>(0.0, 0.0, 0.0, 1.0)".to_string();
-        let f2 = |uv: String| if has { format!("samp(t{st}, {st}, 0, {uv}, false)") } else { none.clone() };
+        let f2 = |uv: String| if has { format!("samp{st}({uv}, 0)") } else { none.clone() };
         let q = format!("select(1.0, i.a{st}.w, i.a{st}.w != 0.0)");
         let e = match mode {
             0 => none.clone(),
             1 | 2 => f2(format!("i.a{st}.xy / {q}")),
             3 => {
                 if has {
-                    format!("cube(t{st}, {st}, i.a{st}.xyz)")
+                    format!("cube{st}(i.a{st}.xyz)")
                 } else {
                     none.clone()
                 }
@@ -338,11 +336,13 @@ pub fn wgsl(k: &Key) -> String {
             _ => f2(format!("i.a{st}.xy")),
         };
         let _ = writeln!(s, "    var r{r} = {e};");
-        if has {
-            let _ = writeln!(s, "    if (u.tmode[{st}].w & 1u) != 0u && r{r}.a == 0.0 {{\n        kill = true;\n    }}");
+        if has && k[K_TEX + st] & T_KILL != 0 {
+            let _ = writeln!(s, "    if r{r}.a == 0.0 {{\n        kill = true;\n    }}");
         }
     }
-    s.push_str("    if kill {\n        discard;\n    }\n");
+    if kills {
+        s.push_str("    if kill {\n        discard;\n    }\n");
+    }
     s.push_str("    var r12 = vec4<f32>(0.0, 0.0, 0.0, r8.a);\n    var r13 = vec4<f32>(0.0);\n    var r14 = vec4<f32>(0.0);\n    var r15 = vec4<f32>(0.0);\n");
     let control = k[32];
     let n = (control & 15).min(8) as usize;
@@ -437,9 +437,15 @@ pub fn wgsl(k: &Key) -> String {
         let _ = writeln!(s, "    var o = vec4<f32>(clamp((fa * fb + (V1 - fa) * fc) + fd, V0, V1), {ga});");
     }
     // Test alpha : entiers sur 8 bits, comme le dessin logiciel.
-    s.push_str(
-        "    let ai = u32(o.a * 255.0 + 0.5);\n    var ok = true;\n    switch u.misc.x {\n        case 0u { ok = false; }\n        case 1u { ok = ai < u.misc.y; }\n        case 2u { ok = ai == u.misc.y; }\n        case 3u { ok = ai <= u.misc.y; }\n        case 4u { ok = ai > u.misc.y; }\n        case 5u { ok = ai != u.misc.y; }\n        case 6u { ok = ai >= u.misc.y; }\n        default {}\n    }\n    if !ok {\n        discard;\n    }\n",
-    );
+    let test = k[K_TEST] & 7;
+    if test != 7 {
+        let op = ["", "<", "==", "<=", ">", "!=", ">="][test as usize];
+        if test == 0 {
+            s.push_str("    discard;\n");
+        } else {
+            let _ = write!(s, "    if !(u32(o.a * 255.0 + 0.5) {op} u.misc.y) {{\n        discard;\n    }}\n");
+        }
+    }
     match flags >> F_QUANT_SHIFT & 3 {
         0 => s.push_str("    o = floor(o * 255.0 + vec4<f32>(0.5)) / 255.0;\n"),
         1 => s.push_str("    o = vec4<f32>(floor(o.rgb * 31.0 + vec3<f32>(0.5)) / 31.0, o.a);\n"),
@@ -518,13 +524,13 @@ fn read_z(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 // Renvoi de la mémoire : image (au plus proche, agrandie), profondeur, bit du stencil.
 @fragment
 fn up_c(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let k = i32(p.b.x);
-    return textureLoad(src, vec2<i32>(pos.xy) / k, 0);
+    let k = f32(p.b.x);
+    return textureLoad(src, vec2<i32>(pos.xy / k), 0);
 }
 @fragment
 fn up_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
-    let k = i32(p.b.x);
-    let v = textureLoad(srcu, vec2<i32>(pos.xy) / k, 0).x;
+    let k = f32(p.b.x);
+    let v = textureLoad(srcu, vec2<i32>(pos.xy / k), 0).x;
     if p.b.y == 1u {
         return f32(v & 0xFFFFu) * (1.0 / 65536.0);
     }
@@ -532,8 +538,8 @@ fn up_z(@builtin(position) pos: vec4<f32>) -> @builtin(frag_depth) f32 {
 }
 @fragment
 fn up_s(@builtin(position) pos: vec4<f32>) {
-    let k = i32(p.b.x);
-    let v = textureLoad(srcu, vec2<i32>(pos.xy) / k, 0).x;
+    let k = f32(p.b.x);
+    let v = textureLoad(srcu, vec2<i32>(pos.xy / k), 0).x;
     if (v & p.b.z) == 0u {
         discard;
     }
@@ -606,7 +612,7 @@ mod tests {
         check(UTIL);
         check(SHOW);
         for _ in 0..300 {
-            let mut k: Key = [0; 41];
+            let mut k: Key = [0; KEY];
             for v in k.iter_mut().take(35) {
                 *v = rnd();
             }
@@ -623,6 +629,10 @@ mod tests {
             k[K_STAGES] = (0..4).map(|s| modes[(rnd() % 11) as usize] << (5 * s)).sum::<u32>() | (rnd() & 15) << 20;
             k[K_INPUT] = rnd() & 0x31_0000;
             k[K_FLAGS] = rnd() & 31;
+            for st in 0..4 {
+                k[K_TEX + st] = 1 + rnd() % 4 | (1 + rnd() % 4) << 3 | rnd() & 0x3C0 | (1 + rnd() % 6) << T_FACES_SHIFT;
+            }
+            k[K_TEST] = rnd() & 15;
             check(&wgsl(&k));
         }
     }

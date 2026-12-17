@@ -222,7 +222,7 @@ impl Pipes {
             return;
         }
         let mut w = self.s.w.lock().unwrap();
-        for c in v[1..].chunks_exact(41) {
+        for c in v[1..].chunks_exact(KEY) {
             let k: Key = c.try_into().unwrap();
             w.map.insert(k, None);
             w.queue.push_back(k);

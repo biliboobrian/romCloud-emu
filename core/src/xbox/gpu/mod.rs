@@ -978,7 +978,7 @@ impl Gpu {
     /// Réglage de la chaîne pour ce tracé ; None : le dessin logiciel s'en charge.
     fn key(&self, d: &Draw, zeta: bool) -> Option<(Key, bool, [f32; 4])> {
         let s = &d.surf;
-        let mut k: Key = [0; 41];
+        let mut k: Key = [0; KEY];
         k[..8].copy_from_slice(&d.cfg.color_i);
         k[8..16].copy_from_slice(&d.cfg.color_o);
         k[16..24].copy_from_slice(&d.cfg.alpha_i);
@@ -994,6 +994,21 @@ impl Gpu {
                     return None;
                 }
                 k[K_STAGES] |= 1 << (20 + st);
+                let side = |w: u32| if matches!(w, 1 | 2 | 4) { w } else { 3 };
+                let mut x = side(if self.fault == 2 { t.wrap[1] } else { t.wrap[0] }) | side(t.wrap[1]) << 3;
+                let pow2 = |n: u32, b: u32| if n.is_power_of_two() { b } else { 0 };
+                x |= pow2(t.tex.w, T_POW2X) | pow2(t.tex.h, T_POW2Y);
+                x |= if t.smooth { T_LINEAR } else { 0 };
+                // Seulement ce dont le programme se sert : moins de programmes différents.
+                x &= match d.stages[st] & 31 {
+                    0 | 4 | 5 => 0,
+                    3 => T_LINEAR,
+                    _ => !0,
+                };
+                if d.stages[st] & 31 == 3 {
+                    x |= t.tex.faces.min(7) << T_FACES_SHIFT;
+                }
+                k[K_TEX + st] = x | if t.alpha_kill { T_KILL } else { 0 };
                 discard |= t.alpha_kill;
             }
             discard |= d.stages[st] == 5;
@@ -1091,6 +1106,8 @@ impl Gpu {
             }
             flags |= F_CLIPS;
         }
+        let func = if d.alpha_test { d.alpha_func & 7 } else { 7 };
+        k[K_TEST] = if self.fault == 6 && func == 4 { 1 } else { func } | if d.fog { A_FOG } else { 0 };
         k[K_FLAGS] = flags;
         k[K_BLEND] = b;
         k[K_DEPTH] = dk;
@@ -1146,12 +1163,9 @@ impl Gpu {
             f(&mut u, 320 + 16 * st, &t.border);
             let (tw, th) = (t.tex.w as f32, t.tex.h as f32);
             f(&mut u, 512 + 16 * st, &if t.tex.linear_coord { [1.0, 1.0, tw, th] } else { [tw, th, tw, th] });
-            w(&mut u, 576 + 16 * st, &[if self.fault == 2 { t.wrap[1] } else { t.wrap[0] }, t.wrap[1], t.smooth as u32, t.alpha_kill as u32 | t.tex.faces << 8]);
             ids[st] = self.tex_view(&t.tex);
         }
-        let func = if d.alpha_test { d.alpha_func & 7 } else { 7 };
-        let func = if self.fault == 6 && func == 4 { 1 } else { func };
-        w(&mut u, 640, &[func, (d.alpha_ref * 255.0 + 0.5) as u32, d.fog as u32, d.clips.len() as u32 | (d.clip_exclude as u32) << 8]);
+        w(&mut u, 640, &[0, if d.alpha_test { (d.alpha_ref * 255.0 + 0.5) as u32 } else { 0 }, 0, d.clips.len() as u32 | (d.clip_exclude as u32) << 8]);
         w(&mut u, 656, &[self.k, 0, 0, 0]);
         let mut sc = [0, 0, s.w as u32, s.h as u32];
         if key[K_FLAGS] & F_CLIPS != 0 {
