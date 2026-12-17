@@ -13,10 +13,11 @@
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::arm::recomp::{self, MAX_INSTRUCTIONS};
 use crate::arm::{Arm, Bus, PENDING_BIT, P_SWI, SLOW, SVC, SYS};
+use crate::jit::kept::Kept;
 use crate::jit::{self, BlockFn, Jit, KeyHasher};
 use crate::system::{Machine, SystemInfo};
 
@@ -66,10 +67,11 @@ struct Block {
 }
 
 /// Code traduit d'une partie précédente : longueur et empreinte du code ARM, octets.
+#[derive(Clone)]
 struct Saved {
     len: u32,
     hash: u64,
-    code: Vec<u8>,
+    code: Arc<[u8]>,
 }
 
 /// Journal des accès d'un bloc (mode de vérification).
@@ -93,8 +95,7 @@ pub struct Nds {
     blocks: Vec<Block>,
     index: HashMap<u64, u32, BuildHasherDefault<KeyHasher>>,
     regions: Vec<Vec<u32>>,
-    saved: HashMap<u64, Vec<Saved>>,
-    unsaved: usize,
+    saved: Kept<HashMap<u64, Vec<Saved>>>,
     /// Temps de chaque processeur, dans ses propres cycles.
     time: [u64; 2],
     now: u64,
@@ -279,8 +280,7 @@ impl Nds {
             blocks: Vec::new(),
             index: HashMap::default(),
             regions: vec![Vec::new(); (mem::ARENA >> REGION) + 1],
-            saved: HashMap::new(),
-            unsaved: 0,
+            saved: Self::kept(dir, rom_hash),
             time: [0; 2],
             now: 0,
             line_start: 0,
@@ -539,7 +539,7 @@ impl Nds {
         // Code d'une partie précédente dont le contenu est le même.
         let mut found = None;
         if !self.verify {
-            if let Some(list) = self.saved.get(&key) {
+            if let Some(list) = self.saved.get().get(&key) {
                 for s in list {
                     let code = &self.sys.mem.bytes()[off as usize..(off + s.len) as usize];
                     if jit::hash_fast(code) == s.hash {
@@ -572,8 +572,7 @@ impl Nds {
                 };
                 if !self.verify {
                     let hash = jit::hash_fast(&self.sys.mem.bytes()[off as usize..(off + len) as usize]);
-                    self.saved.entry(key).or_default().push(Saved { len, hash, code: bytes });
-                    self.unsaved += 1;
+                    self.saved.add(|m| m.entry(key).or_default().push(Saved { len, hash, code: bytes.into() }));
                 }
                 (f, len)
             }
@@ -590,11 +589,28 @@ impl Nds {
         f
     }
 
-    fn code_file(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("nds-code-{}.bin", std::env::consts::ARCH)))
+    fn code_file(dir: Option<&Path>) -> Option<PathBuf> {
+        dir.map(|d| d.join(format!("nds-code-{}.bin", std::env::consts::ARCH)))
+    }
+    fn kept(dir: Option<&Path>, rom_hash: u64) -> Kept<HashMap<u64, Vec<Saved>>> {
+        Kept::new(Self::code_file(dir), HashMap::new(), move |m: &HashMap<u64, Vec<Saved>>| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&version().to_le_bytes());
+            out.extend_from_slice(&rom_hash.to_le_bytes());
+            for (key, list) in m {
+                for s in list {
+                    out.extend_from_slice(&key.to_le_bytes());
+                    out.extend_from_slice(&s.len.to_le_bytes());
+                    out.extend_from_slice(&s.hash.to_le_bytes());
+                    out.extend_from_slice(&(s.code.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&s.code);
+                }
+            }
+            out
+        })
     }
     fn load_code(&mut self) {
-        let Some(d) = self.code_file().and_then(|p| std::fs::read(p).ok()) else { return };
+        let Some(d) = Self::code_file(self.dir.as_deref()).and_then(|p| std::fs::read(p).ok()) else { return };
         let u32_at = |p: usize| d.get(p..p + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
         let u64_at = |p: usize| d.get(p..p + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
         if u64_at(0) != Some(version()) || u64_at(8) != Some(self.rom_hash) {
@@ -603,31 +619,12 @@ impl Nds {
         let mut p = 16;
         while let (Some(key), Some(len), Some(hash), Some(n)) = (u64_at(p), u32_at(p + 8), u64_at(p + 12), u32_at(p + 20)) {
             let Some(code) = d.get(p + 24..p + 24 + n as usize) else { break };
-            self.saved.entry(key).or_default().push(Saved { len, hash, code: code.to_vec() });
+            self.saved.get().entry(key).or_default().push(Saved { len, hash, code: code.into() });
             p += 24 + n as usize;
         }
     }
     fn save_code(&mut self) {
-        let Some(path) = self.code_file() else { return };
-        if self.unsaved == 0 {
-            return;
-        }
-        let mut out = Vec::new();
-        out.extend_from_slice(&version().to_le_bytes());
-        out.extend_from_slice(&self.rom_hash.to_le_bytes());
-        for (key, list) in &self.saved {
-            for s in list {
-                out.extend_from_slice(&key.to_le_bytes());
-                out.extend_from_slice(&s.len.to_le_bytes());
-                out.extend_from_slice(&s.hash.to_le_bytes());
-                out.extend_from_slice(&(s.code.len() as u32).to_le_bytes());
-                out.extend_from_slice(&s.code);
-            }
-        }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            self.unsaved = 0;
-        }
+        self.saved.save();
     }
 
     // --- Exécution ---

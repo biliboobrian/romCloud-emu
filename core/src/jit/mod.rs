@@ -6,7 +6,7 @@
 //! contient aucune adresse absolue et se recharge tel quel à n'importe quelle adresse.
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use cranelift_codegen::control::ControlPlane;
@@ -16,6 +16,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 
 mod exec;
+pub mod kept;
 pub use exec::ExecMemory;
 
 /// Version du format des blocs : un cache d'une autre version est ignoré.
@@ -123,10 +124,8 @@ pub struct Jit {
     memory: ExecMemory,
     blocks: HashMap<u32, BlockFn, BuildHasherDefault<KeyHasher>>,
     /// Code de chaque bloc (clé, octets), pour l'écrire dans le cache du jeu.
-    saved: Vec<(u32, Vec<u8>)>,
-    /// Blocs ajoutés depuis la dernière écriture du cache.
-    unsaved: usize,
-    cache_dir: Option<PathBuf>,
+    saved: kept::Kept<Vec<(u32, std::sync::Arc<[u8]>)>>,
+    cache_file: Option<PathBuf>,
     /// Empreinte du jeu : un cache fait pour un autre fichier est ignoré.
     pub rom_hash: u64,
     pub compiled: u64,
@@ -145,13 +144,24 @@ impl Jit {
     pub fn with_opt(cache_dir: Option<&Path>, rom_hash: u64, opt: &str) -> Result<Jit, String> {
         let isa = make_isa_opt(opt)?;
         let memory = ExecMemory::new(cache_dir)?;
+        let file = cache_dir.map(|d| d.join(format!("blocks-{}.bin", std::env::consts::ARCH)));
         let mut jit = Jit {
             isa,
             memory,
             blocks: HashMap::default(),
-            saved: Vec::new(),
-            unsaved: 0,
-            cache_dir: cache_dir.map(Path::to_path_buf),
+            saved: kept::Kept::new(file.clone(), Vec::new(), move |v: &Vec<(u32, std::sync::Arc<[u8]>)>| {
+                let mut out = Vec::with_capacity(16 + v.iter().map(|(_, b)| b.len() + 8).sum::<usize>());
+                out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+                out.extend_from_slice(&rom_hash.to_le_bytes());
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                for (key, bytes) in v {
+                    out.extend_from_slice(&key.to_le_bytes());
+                    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    out.extend_from_slice(bytes);
+                }
+                out
+            }),
+            cache_file: file,
             rom_hash,
             compiled: 0,
             loaded: 0,
@@ -186,8 +196,7 @@ impl Jit {
         let bytes = code.code_buffer().to_vec();
         let f = self.install(key, &bytes)?;
         if keep {
-            self.saved.push((key, bytes));
-            self.unsaved += 1;
+            self.saved.add(|v| v.push((key, bytes.into())));
         }
         self.compiled += 1;
         Ok(f)
@@ -227,13 +236,9 @@ impl Jit {
         Ok(f)
     }
 
-    fn cache_file(&self) -> Option<PathBuf> {
-        self.cache_dir.as_ref().map(|d| d.join(format!("blocks-{}.bin", std::env::consts::ARCH)))
-    }
-
     /// Relit les blocs traduits lors des parties précédentes (ou à l'import).
     fn load_cache(&mut self) {
-        let Some(path) = self.cache_file() else { return };
+        let Some(path) = self.cache_file.clone() else { return };
         let Ok(mut file) = std::fs::File::open(&path) else { return };
         let mut data = Vec::new();
         if file.read_to_end(&mut data).is_err() || data.len() < 16 {
@@ -258,7 +263,7 @@ impl Jit {
             let bytes = data[at..at + len].to_vec();
             at += len;
             if self.install(key, &bytes).is_ok() {
-                self.saved.push((key, bytes));
+                self.saved.get().push((key, bytes.into()));
                 self.loaded += 1;
             }
         }
@@ -266,24 +271,7 @@ impl Jit {
 
     /// Écrit le cache du jeu s'il a des blocs nouveaux.
     pub fn save_cache(&mut self) {
-        if self.unsaved == 0 {
-            return;
-        }
-        let Some(path) = self.cache_file() else { return };
-        let mut out = Vec::with_capacity(16 + self.saved.iter().map(|(_, b)| b.len() + 8).sum::<usize>());
-        out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
-        out.extend_from_slice(&self.rom_hash.to_le_bytes());
-        out.extend_from_slice(&(self.saved.len() as u32).to_le_bytes());
-        for (key, bytes) in &self.saved {
-            out.extend_from_slice(&key.to_le_bytes());
-            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-            out.extend_from_slice(bytes);
-        }
-        let tmp = path.with_extension("tmp");
-        let ok = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&out)).is_ok();
-        if ok && std::fs::rename(&tmp, &path).is_ok() {
-            self.unsaved = 0;
-        }
+        self.saved.save();
     }
 }
 

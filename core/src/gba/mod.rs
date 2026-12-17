@@ -12,9 +12,11 @@
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::arm::recomp::{self, Timing};
 use crate::arm::{Arm, Bus, LEAD_JUMP, PENDING_BIT, P_RESTORE, P_SWI, SLOW, SVC, SYS};
+use crate::jit::kept::Kept;
 use crate::jit::{self, BlockFn, Jit, KeyHasher};
 use crate::system::{Machine, SystemInfo};
 
@@ -58,11 +60,12 @@ struct Block {
 }
 
 /// Code traduit : longueur et empreinte du code ARM, octets (d'une partie précédente), fonction placée.
+#[derive(Clone)]
 struct Saved {
     len: u32,
     est: u32,
     hash: u64,
-    code: Vec<u8>,
+    code: Arc<[u8]>,
     f: Option<BlockFn>,
 }
 
@@ -84,8 +87,7 @@ pub struct Gba {
     blocks: Vec<Block>,
     index: HashMap<u64, u32, BuildHasherDefault<KeyHasher>>,
     regions: Vec<Vec<u32>>,
-    saved: HashMap<u64, Vec<Saved>>,
-    unsaved: usize,
+    saved: Kept<HashMap<u64, Vec<Saved>>>,
     /// Le processeur reprend au milieu d'un bloc ; passages à ces endroits.
     middle: bool,
     seen: HashMap<u32, u32, BuildHasherDefault<KeyHasher>>,
@@ -277,8 +279,7 @@ impl Gba {
             blocks: Vec::new(),
             index: HashMap::default(),
             regions: vec![Vec::new(); (arena_len >> REGION) + 2],
-            saved: HashMap::new(),
-            unsaved: 0,
+            saved: Self::kept(dir, rom_hash),
             middle: false,
             seen: HashMap::default(),
             prof: std::env::var("GBA_PROFILE").is_ok().then_some([0; 3]),
@@ -468,7 +469,7 @@ impl Gba {
             Some(&f) => f,
             None => {
                 let start = self.prof.map(|_| std::time::Instant::now());
-                let old = self.saved.get(&key).and_then(|l| l.first()).and_then(|s| self.jit.place(&s.code).ok());
+                let old = self.saved.get().get(&key).and_then(|l| l.first()).and_then(|s| self.jit.place(&s.code).ok());
                 let f = match old {
                     Some(f) => {
                         self.jit.loaded += 1;
@@ -477,8 +478,7 @@ impl Gba {
                     None => {
                         let b = recomp::build_timed(&*self.jit.isa, &|_| Some(word), 0x4000_0000, thumb, false, None, 1, Some(t));
                         let (f, code) = self.jit.compile_code(0, b.func).unwrap_or_else(|e| panic!("instruction {word:08X} non traduite : {e}"));
-                        self.saved.entry(key).or_default().push(Saved { len: 0, est: 0, hash: 0, code, f: Some(f) });
-                        self.unsaved += 1;
+                        self.saved.add(|m| m.entry(key).or_default().push(Saved { len: 0, est: 0, hash: 0, code: code.into(), f: Some(f) }));
                         f
                     }
                 };
@@ -541,7 +541,7 @@ impl Gba {
         // Code déjà traduit dont le contenu est le même.
         let mut found = None;
         if !self.verify {
-            if let Some(list) = self.saved.get_mut(&key) {
+            if let Some(list) = self.saved.get().get_mut(&key) {
                 for s in list {
                     // SAFETY : arène de la machine.
                     let code = unsafe { std::slice::from_raw_parts(self.sys.base.add(off as usize), s.len as usize) };
@@ -576,8 +576,7 @@ impl Gba {
                 };
                 if !self.verify {
                     let hash = jit::hash_fast(&self.sys.bytes()[off as usize..(off + len) as usize]);
-                    self.saved.entry(key).or_default().push(Saved { len, est, hash, code: bytes, f: Some(f) });
-                    self.unsaved += 1;
+                    self.saved.add(|m| m.entry(key).or_default().push(Saved { len, est, hash, code: bytes.into(), f: Some(f) }));
                 }
                 (f, len, est)
             }
@@ -594,11 +593,29 @@ impl Gba {
         b
     }
 
-    fn code_file(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("gba-code-{}.bin", std::env::consts::ARCH)))
+    fn code_file(dir: Option<&Path>) -> Option<PathBuf> {
+        dir.map(|d| d.join(format!("gba-code-{}.bin", std::env::consts::ARCH)))
+    }
+    fn kept(dir: Option<&Path>, rom_hash: u64) -> Kept<HashMap<u64, Vec<Saved>>> {
+        Kept::new(Self::code_file(dir), HashMap::new(), move |m: &HashMap<u64, Vec<Saved>>| {
+            let mut out = Vec::new();
+            out.extend_from_slice(&version().to_le_bytes());
+            out.extend_from_slice(&rom_hash.to_le_bytes());
+            for (key, list) in m {
+                for s in list {
+                    out.extend_from_slice(&key.to_le_bytes());
+                    out.extend_from_slice(&s.len.to_le_bytes());
+                    out.extend_from_slice(&s.est.to_le_bytes());
+                    out.extend_from_slice(&s.hash.to_le_bytes());
+                    out.extend_from_slice(&(s.code.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&s.code);
+                }
+            }
+            out
+        })
     }
     fn load_code(&mut self) {
-        let Some(d) = self.code_file().and_then(|p| std::fs::read(p).ok()) else { return };
+        let Some(d) = Self::code_file(self.dir.as_deref()).and_then(|p| std::fs::read(p).ok()) else { return };
         let u32_at = |p: usize| d.get(p..p + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
         let u64_at = |p: usize| d.get(p..p + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
         if u64_at(0) != Some(version()) || u64_at(8) != Some(self.rom_hash) {
@@ -607,32 +624,12 @@ impl Gba {
         let mut p = 16;
         while let (Some(key), Some(len), Some(est), Some(hash), Some(n)) = (u64_at(p), u32_at(p + 8), u32_at(p + 12), u64_at(p + 16), u32_at(p + 24)) {
             let Some(code) = d.get(p + 28..p + 28 + n as usize) else { break };
-            self.saved.entry(key).or_default().push(Saved { len, est, hash, code: code.to_vec(), f: None });
+            self.saved.get().entry(key).or_default().push(Saved { len, est, hash, code: code.into(), f: None });
             p += 28 + n as usize;
         }
     }
     fn save_code(&mut self) {
-        let Some(path) = self.code_file() else { return };
-        if self.unsaved == 0 {
-            return;
-        }
-        let mut out = Vec::new();
-        out.extend_from_slice(&version().to_le_bytes());
-        out.extend_from_slice(&self.rom_hash.to_le_bytes());
-        for (key, list) in &self.saved {
-            for s in list {
-                out.extend_from_slice(&key.to_le_bytes());
-                out.extend_from_slice(&s.len.to_le_bytes());
-                out.extend_from_slice(&s.est.to_le_bytes());
-                out.extend_from_slice(&s.hash.to_le_bytes());
-                out.extend_from_slice(&(s.code.len() as u32).to_le_bytes());
-                out.extend_from_slice(&s.code);
-            }
-        }
-        let tmp = path.with_extension("tmp");
-        if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
-            self.unsaved = 0;
-        }
+        self.saved.save();
     }
 
     // --- Exécution ---

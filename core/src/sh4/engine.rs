@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::cpu::*;
 use super::decode::decode;
 use super::recomp::{self, Code, Mode};
-use crate::jit::{hash, Jit};
+use crate::jit::{hash, kept, Jit};
 
 type Tramp = unsafe extern "C" fn(*mut Cpu, usize, u32);
 pub const RAM_SIZE: usize = 0x100_0000;
@@ -34,11 +34,10 @@ pub struct Engine {
     pages: Vec<Vec<u32>>,
     code_map: Vec<u8>,
     by_hash: HashMap<(u32, u64), usize>,
-    code: HashMap<(u32, u64), Vec<u8>>,
+    code: kept::Kept<kept::CodeMap>,
     /// Traductions perdues par adresse : au-delà de quelques-unes, les littéraux ne sont plus repliés.
     kills: HashMap<u32, u32>,
-    unsaved: usize,
-    dir: Option<PathBuf>,
+    file: Option<PathBuf>,
     tramp: usize,
     rom: *const u8,
     rom_len: u32,
@@ -234,6 +233,7 @@ impl Engine {
         let mut jit = Jit::with_opt(dir, 0, "none")?;
         let f = recomp::trampoline(&*jit.isa);
         let (t, _) = jit.compile_code(0, f)?;
+        let file = dir.map(|d| d.join(format!("sh4-{}.bin", std::env::consts::ARCH)));
         let mut cpu = Box::new(Cpu::new(ram, read, write, burst));
         let table = || vec![0usize; TABLE];
         let mut e = Box::new(Engine {
@@ -246,10 +246,9 @@ impl Engine {
             pages: vec![Vec::new(); RAM_SIZE >> 8],
             code_map: vec![0; (RAM_SIZE >> 8) + 1],
             by_hash: HashMap::new(),
-            code: HashMap::new(),
+            code: kept::code_map(file.clone(), Self::version()),
             kills: HashMap::new(),
-            unsaved: 0,
-            dir: dir.map(Path::to_path_buf),
+            file,
             tramp: t as usize,
             rom: rom.0,
             rom_len: rom.1,
@@ -371,8 +370,7 @@ impl Engine {
         let func = recomp::build(&*self.jit.isa, f, &region, mode);
         let (p, bytes) = self.jit.compile_code(0, func)?;
         if !mode.verify && self.limit == 0 {
-            self.code.insert(key, bytes);
-            self.unsaved += 1;
+            self.code.add(|m| drop(m.insert(key, bytes.into())));
         }
         self.translated += 1;
         self.instructions += region.instructions as u64;
@@ -687,14 +685,11 @@ impl Engine {
 
     // --- Cache ---
 
-    fn cache_file(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("sh4-{}.bin", std::env::consts::ARCH)))
-    }
     fn version() -> u64 {
         hash(include_str!("recomp.rs").as_bytes()) ^ hash(include_str!("cpu.rs").as_bytes()).rotate_left(1) ^ hash(include_str!("decode.rs").as_bytes()).rotate_left(2)
     }
     fn load_cache(&mut self) {
-        let Some(p) = self.cache_file() else { return };
+        let Some(p) = &self.file else { return };
         let Ok(d) = std::fs::read(p) else { return };
         if d.len() < 8 || d[..8] != Self::version().to_le_bytes() {
             return;
@@ -710,27 +705,13 @@ impl Engine {
             }
             if let Ok(f) = self.jit.place(&d[at..at + n]) {
                 self.by_hash.insert((pc, h), f as usize);
-                self.code.insert((pc, h), d[at..at + n].to_vec());
+                self.code.get().insert((pc, h), d[at..at + n].into());
             }
             at += n;
         }
     }
     pub fn save_cache(&mut self) {
-        let Some(p) = self.cache_file() else { return };
-        if self.unsaved == 0 {
-            return;
-        }
-        let mut out = Self::version().to_le_bytes().to_vec();
-        for ((pc, h), b) in &self.code {
-            out.extend_from_slice(&pc.to_le_bytes());
-            out.extend_from_slice(&h.to_le_bytes());
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-            self.unsaved = 0;
-        }
+        self.code.save();
     }
     pub fn blocks(&self) -> usize {
         self.by_hash.len()

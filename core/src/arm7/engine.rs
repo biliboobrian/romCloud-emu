@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 use super::decode::{M, V};
 use super::recomp::{self, Mode};
 use super::*;
-use crate::jit::{hash, Jit};
+use crate::jit::{hash, kept, Jit};
 
+/// Code gardé, par clé et empreinte.
+type Code = std::collections::BTreeMap<(u64, u64), std::sync::Arc<[u8]>>;
 type RegionFn = unsafe extern "C" fn(*mut Cpu, usize);
 
 pub struct Engine {
@@ -20,9 +22,8 @@ pub struct Engine {
     regions: HashMap<u64, usize>,
     /// Régions traduites, par contenu.
     by_hash: HashMap<(u64, u64), usize>,
-    code: std::collections::BTreeMap<(u64, u64), Vec<u8>>,
-    unsaved: usize,
-    dir: Option<PathBuf>,
+    code: kept::Kept<Code>,
+    file: Option<PathBuf>,
     tramp: usize,
     pub verify: bool,
     /// Essais : interpréteur seul.
@@ -126,6 +127,18 @@ impl Engine {
             h_excl as *const () as usize,
         ];
         let mut table = vec![Slot { key: u64::MAX, f: 0 }; SLOTS];
+        let file = dir.map(|d| d.join(format!("arm7-{}.bin", std::env::consts::ARCH)));
+        let version = Self::version() ^ cpu.mem.size as u64 ^ (cpu.mem.base as u64) << 32;
+        let kept = kept::Kept::new(file.clone(), Code::new(), move |m: &Code| {
+            let mut out = version.to_le_bytes().to_vec();
+            for ((k, h), b) in m {
+                out.extend_from_slice(&k.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+                out.extend_from_slice(b);
+            }
+            out
+        });
         cpu.table = table.as_mut_ptr();
         let mut e = Engine {
             cpu,
@@ -133,9 +146,8 @@ impl Engine {
             table,
             regions: HashMap::new(),
             by_hash: HashMap::new(),
-            code: Default::default(),
-            unsaved: 0,
-            dir: dir.map(Path::to_path_buf),
+            code: kept,
+            file,
             tramp: t as usize,
             verify: false,
             interp: false,
@@ -175,8 +187,7 @@ impl Engine {
         let func = recomp::build(&*self.jit.isa, &region, mode);
         let (f, bytes) = self.jit.compile_code(0, func)?;
         if !mode.verify {
-            self.code.insert(k, bytes);
-            self.unsaved += 1;
+            self.code.add(|m| drop(m.insert(k, bytes.into())));
         }
         self.compiled += 1;
         self.translated += region.instructions as u64;
@@ -285,9 +296,6 @@ impl Engine {
 
     // --- Cache ---
 
-    fn cache_file(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("arm7-{}.bin", std::env::consts::ARCH)))
-    }
     fn version() -> u64 {
         let mut h = 0u64;
         for s in [include_str!("recomp.rs"), include_str!("decode.rs"), include_str!("mod.rs"), include_str!("engine.rs"), include_str!("interp.rs"), include_str!("vfp.rs"), include_str!("neon.rs"), include_str!("../jit/mod.rs")] {
@@ -296,7 +304,7 @@ impl Engine {
         h
     }
     fn load_cache(&mut self) {
-        let Some(p) = self.cache_file() else { return };
+        let Some(p) = &self.file else { return };
         let Ok(d) = std::fs::read(p) else { return };
         if d.len() < 8 || d[..8] != (Self::version() ^ self.cpu.mem.size as u64 ^ (self.cpu.mem.base as u64) << 32).to_le_bytes() {
             return;
@@ -312,27 +320,13 @@ impl Engine {
             }
             if let Ok(f) = self.jit.place(&d[at..at + n]) {
                 self.by_hash.insert((k, h), f as usize);
-                self.code.insert((k, h), d[at..at + n].to_vec());
+                self.code.get().insert((k, h), d[at..at + n].into());
             }
             at += n;
         }
     }
     pub fn save_cache(&mut self) {
-        let Some(p) = self.cache_file() else { return };
-        if self.unsaved == 0 {
-            return;
-        }
-        let mut out = (Self::version() ^ self.cpu.mem.size as u64 ^ (self.cpu.mem.base as u64) << 32).to_le_bytes().to_vec();
-        for ((k, h), b) in &self.code {
-            out.extend_from_slice(&k.to_le_bytes());
-            out.extend_from_slice(&h.to_le_bytes());
-            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-            out.extend_from_slice(b);
-        }
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, &p).is_ok() {
-            self.unsaved = 0;
-        }
+        self.code.save();
     }
     pub fn blocks(&self) -> usize {
         self.by_hash.len()

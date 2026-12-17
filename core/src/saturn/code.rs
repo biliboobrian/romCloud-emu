@@ -1,10 +1,12 @@
 //! Blocs traduits des SH-2 : recherche, oubli quand leur code change, reprise d'après le contenu et cache du jeu.
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::sh2::{Ref, RefBus, Sh2};
 use super::sh2_recomp as recomp;
 use super::Sys;
+use crate::jit::kept::Kept;
 use crate::jit::{BlockFn, Jit};
 
 /// Blocs d'une adresse, d'après le contenu du code.
@@ -14,6 +16,9 @@ struct Known {
     hash: u64,
     f: BlockFn,
 }
+
+/// Bloc gardé : adresse, fin, littéraux (adresse, taille), empreinte, code.
+type Entry = (u32, u32, Vec<(u32, u32)>, u64, Vec<u8>);
 
 pub struct Code {
     pub jit: Jit,
@@ -26,8 +31,7 @@ pub struct Code {
     lines: [Vec<u8>; 3],
     file: Option<PathBuf>,
     hash: u64,
-    saved: Vec<(u32, u32, Vec<(u32, u32)>, u64, Vec<u8>)>,
-    unsaved: usize,
+    saved: Kept<Vec<Arc<Entry>>>,
     pub invalidations: u64,
     pub loaded: usize,
 }
@@ -45,7 +49,24 @@ pub fn zone(a: u32) -> Option<(usize, u32, u32)> {
 
 impl Code {
     pub fn new(jit: Jit, file: Option<PathBuf>, hash: u64) -> Code {
-        let mut c = Code { jit, live: HashMap::new(), known: HashMap::new(), pages: HashMap::new(), lines: [vec![0; 0x8000], vec![0; 0x8000], vec![0; 0x2_0000]], file, hash, saved: Vec::new(), unsaved: 0, invalidations: 0, loaded: 0 };
+        let saved = Kept::new(file.clone(), Vec::new(), move |v: &Vec<Arc<Entry>>| {
+            let mut out = hash.to_le_bytes().to_vec();
+            for e in v {
+                let (pc, end, lits, h, code) = &**e;
+                out.extend_from_slice(&pc.to_le_bytes());
+                out.extend_from_slice(&end.to_le_bytes());
+                out.extend_from_slice(&h.to_le_bytes());
+                out.extend_from_slice(&(lits.len() as u32).to_le_bytes());
+                out.extend_from_slice(&(code.len() as u32).to_le_bytes());
+                for (a, n) in lits {
+                    out.extend_from_slice(&a.to_le_bytes());
+                    out.extend_from_slice(&n.to_le_bytes());
+                }
+                out.extend_from_slice(code);
+            }
+            out
+        });
+        let mut c = Code { jit, live: HashMap::new(), known: HashMap::new(), pages: HashMap::new(), lines: [vec![0; 0x8000], vec![0; 0x8000], vec![0; 0x2_0000]], file, hash, saved, invalidations: 0, loaded: 0 };
         c.load();
         c
     }
@@ -57,7 +78,7 @@ impl Code {
             return;
         }
         let mut at = 8;
-        let mut entry = || -> Option<(u32, u32, Vec<(u32, u32)>, u64, Vec<u8>)> {
+        let mut entry = || -> Option<Entry> {
             let (pc, end, h, n, len) = (u32_at(at)?, u32_at(at + 4)?, u64_at(at + 8)?, u32_at(at + 16)? as usize, u32_at(at + 20)? as usize);
             at += 24;
             let mut lits = Vec::with_capacity(n);
@@ -72,32 +93,12 @@ impl Code {
         while let Some((pc, end, literals, hash, code)) = entry() {
             let Ok(f) = self.jit.place(&code) else { break };
             self.known.entry(pc).or_default().push(Known { end, literals: literals.clone(), hash, f });
-            self.saved.push((pc, end, literals, hash, code));
+            self.saved.get().push(Arc::new((pc, end, literals, hash, code)));
             self.loaded += 1;
         }
     }
     pub fn save(&mut self) {
-        let Some(file) = &self.file else { return };
-        if self.unsaved == 0 {
-            return;
-        }
-        let mut out = self.hash.to_le_bytes().to_vec();
-        for (pc, end, lits, h, code) in &self.saved {
-            out.extend_from_slice(&pc.to_le_bytes());
-            out.extend_from_slice(&end.to_le_bytes());
-            out.extend_from_slice(&h.to_le_bytes());
-            out.extend_from_slice(&(lits.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(code.len() as u32).to_le_bytes());
-            for (a, n) in lits {
-                out.extend_from_slice(&a.to_le_bytes());
-                out.extend_from_slice(&n.to_le_bytes());
-            }
-            out.extend_from_slice(code);
-        }
-        let tmp = file.with_extension("tmp");
-        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, file).is_ok() {
-            self.unsaved = 0;
-        }
+        self.saved.save();
     }
     /// Écriture de `n` octets dans une zone : vrai si elle touche du code.
     #[inline]
@@ -169,9 +170,8 @@ impl Sys {
                     list.remove(0);
                 }
                 list.push(Known { end: b.end, literals: b.literals.clone(), hash: h, f });
-                if self.code.file.is_some() && self.code.saved.len() < 60_000 {
-                    self.code.saved.push((pc, b.end, b.literals.clone(), h, bytes));
-                    self.code.unsaved += 1;
+                if self.code.file.is_some() && self.code.saved.get().len() < 60_000 {
+                    self.code.saved.add(|v| v.push(Arc::new((pc, b.end, b.literals.clone(), h, bytes))));
                 }
                 (f, b.end, b.literals)
             }

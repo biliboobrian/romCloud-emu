@@ -2,12 +2,11 @@
 //! du code, qui est toujours en RAM), vérification par l'interpréteur.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use super::cpu::*;
 use super::recomp::{self, Mode};
 use super::vfpu;
-use crate::jit::{hash, Jit};
+use crate::jit::{hash, kept, Jit};
 
 /// Durée du suivi des drapeaux de FCR31 après un accès (instructions).
 const TRACK: i64 = 100_000;
@@ -25,11 +24,8 @@ pub struct Engine {
     other: HashMap<(u32, bool), (usize, u64)>,
     /// Régions déjà traduites, par contenu.
     by_hash: HashMap<(u32, u64), usize>,
-    code: HashMap<(u32, u64), Arc<[u8]>>,
-    unsaved: usize,
-    /// Première et dernière régions pas encore écrites (voir `save_maybe`).
-    new_at: Option<(std::time::Instant, std::time::Instant)>,
-    dir: Option<PathBuf>,
+    code: kept::Kept<kept::CodeMap>,
+    file: Option<PathBuf>,
     tramp: usize,
     /// Instructions restantes avec suivi des drapeaux de FCR31.
     tracking: i64,
@@ -152,6 +148,7 @@ impl Engine {
         };
         let f = recomp::trampoline(&*jit.isa);
         let (t, _) = jit.compile_code(0, f)?;
+        let file = dir.map(|d| d.join(format!("psp-{}.bin", std::env::consts::ARCH)));
         let mut cpu = Box::new(Cpu::new(mem));
         cpu.helpers = [
             h_load as *const () as usize,
@@ -173,10 +170,8 @@ impl Engine {
             live: [Vec::new(), Vec::new()],
             other: HashMap::new(),
             by_hash: HashMap::new(),
-            code: HashMap::new(),
-            unsaved: 0,
-            new_at: None,
-            dir: dir.map(Path::to_path_buf),
+            code: kept::code_map(file.clone(), Self::version()),
+            file,
             tramp: t as usize,
             tracking: 0,
             verify: false,
@@ -269,10 +264,7 @@ impl Engine {
             None => self.jit.compile_code(0, recomp::build(&*self.jit.isa, &self.cpu.mem, &region, mode))?,
         };
         if !mode.verify {
-            self.code.insert(key, bytes.into());
-            let now = std::time::Instant::now();
-            self.new_at = Some((self.new_at.map_or(now, |t| t.0), now));
-            self.unsaved += 1;
+            self.code.add(|m| drop(m.insert(key, bytes.into())));
         }
         self.compiled += 1;
         self.translated += region.instructions as u64;
@@ -408,14 +400,11 @@ impl Engine {
 
     // --- Cache ---
 
-    fn cache_file(&self) -> Option<PathBuf> {
-        self.dir.as_ref().map(|d| d.join(format!("psp-{}.bin", std::env::consts::ARCH)))
-    }
     fn version() -> u64 {
         hash(include_str!("recomp.rs").as_bytes()) ^ hash(include_str!("cpu.rs").as_bytes()).rotate_left(1) ^ hash(include_str!("vfpu.rs").as_bytes()).rotate_left(2)
     }
     fn load_cache(&mut self) {
-        let Some(p) = self.cache_file() else { return };
+        let Some(p) = &self.file else { return };
         let Ok(d) = std::fs::read(p) else { return };
         if d.len() < 8 || d[..8] != Self::version().to_le_bytes() {
             return;
@@ -431,50 +420,17 @@ impl Engine {
             }
             if let Ok(f) = self.jit.place(&d[at..at + n]) {
                 self.by_hash.insert((pc, h), f as usize);
-                self.code.insert((pc, h), d[at..at + n].into());
+                self.code.get().insert((pc, h), d[at..at + n].into());
             }
             at += n;
         }
     }
     pub fn save_cache(&mut self) {
-        let Some(p) = self.cache_file() else { return };
-        if self.unsaved == 0 {
-            return;
-        }
-        self.new_at = None;
-        if write_code(&p, "tmp", &self.code) {
-            self.unsaved = 0;
-        }
-    }
-
-    /// Code écrit aussi en cours de partie, par un autre fil (3 s sans région nouvelle, 30 s au plus) : un arrêt
-    /// brutal le perdait.
-    pub fn save_maybe(&mut self) {
-        let Some((first, last)) = self.new_at else { return };
-        if last.elapsed().as_secs() < 3 && first.elapsed().as_secs() < 30 {
-            return;
-        }
-        self.new_at = None;
-        let Some(p) = self.cache_file() else { return };
-        // (Le code est partagé, pas recopié.) `unsaved` reste : la sortie du jeu l'écrit encore si ceci échoue.
-        let code = self.code.clone();
-        let _ = std::thread::Builder::new().name("cache code".into()).spawn(move || write_code(&p, "tmp2", &code));
+        self.code.save();
     }
     pub fn blocks(&self) -> usize {
         self.by_hash.len()
     }
-}
-
-fn write_code(p: &Path, ext: &str, code: &HashMap<(u32, u64), Arc<[u8]>>) -> bool {
-    let mut out = Engine::version().to_le_bytes().to_vec();
-    for ((pc, h), b) in code {
-        out.extend_from_slice(&pc.to_le_bytes());
-        out.extend_from_slice(&h.to_le_bytes());
-        out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-        out.extend_from_slice(b);
-    }
-    let tmp = p.with_extension(ext);
-    std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, p).is_ok()
 }
 
 /// Première différence entre deux états, bit à bit. `flags` : drapeaux et cause de FCR31 compris (ils ne sont

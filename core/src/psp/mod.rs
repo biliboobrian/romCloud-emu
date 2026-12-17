@@ -404,7 +404,6 @@ impl Machine for Psp {
         self.run_to_vblank();
         self.frames += 1;
         self.present();
-        self.e.save_maybe();
     }
     fn frame(&self) -> &[u32] {
         &self.frame

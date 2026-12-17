@@ -2,11 +2,13 @@
 //! par jeu (régions retrouvées par le contenu de leur code), vérification contre l'interpréteur.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::interp;
 use super::mem::Log;
 use super::recomp::{self, Mode};
 use super::*;
+use crate::jit::kept::Kept;
 use crate::jit::{hash_fast, BlockFn, Jit};
 
 /// Pourquoi `run` rend la main.
@@ -31,12 +33,20 @@ struct Region {
 }
 
 /// Région gardée sur disque : variante, étendues (décalage depuis le début, longueur), code.
+#[derive(Clone)]
 struct Saved {
     key: u32,
     /// Blocs de code à accès par routines lors de la traduction (empreinte).
     sites: u32,
-    ranges: Vec<(u32, u32)>,
-    code: Vec<u8>,
+    ranges: Arc<[(u32, u32)]>,
+    code: Arc<[u8]>,
+}
+
+/// Contenu du fichier de code : blocs de code à accès par routines, régions de chaque adresse.
+#[derive(Clone, Default)]
+struct Cache {
+    sites: HashSet<u32>,
+    regions: HashMap<(u32, u32), Vec<Saved>>,
 }
 
 pub struct Engine {
@@ -64,9 +74,8 @@ pub struct Engine {
     pub smc_exits: u64,
     pub mem_exits: u64,
     pub compile_ns: u64,
-    cache: HashMap<(u32, u32), Vec<Saved>>,
+    cache: Kept<Cache>,
     cache_path: Option<PathBuf>,
-    cache_new: usize,
     cache_tag: u64,
     pub no_chain: bool,
     /// Essais : toutes les instructions x87 (SSE) par les routines exactes.
@@ -227,6 +236,7 @@ impl Engine {
         }
         let src = concat!(include_str!("recomp.rs"), include_str!("decode.rs"), include_str!("mod.rs"), include_str!("engine.rs"));
         let cache_tag = crate::jit::hash(src.as_bytes()) ^ tag;
+        let path = dir.map(|d| d.join(format!("x86-{}.bin", std::env::consts::ARCH)));
         let mut e = Engine {
             jit,
             entry,
@@ -248,9 +258,32 @@ impl Engine {
             smc_exits: 0,
             mem_exits: 0,
             compile_ns: 0,
-            cache: HashMap::new(),
-            cache_path: dir.map(|d| d.join(format!("x86-{}.bin", std::env::consts::ARCH))),
-            cache_new: 0,
+            cache: Kept::new(path.clone(), Cache::default(), move |m: &Cache| {
+                let mut out: Vec<u8> = Vec::new();
+                out.extend_from_slice(&CACHE_MAGIC.to_le_bytes());
+                out.extend_from_slice(&cache_tag.to_le_bytes());
+                out.extend_from_slice(&(m.sites.len() as u32).to_le_bytes());
+                for b in &m.sites {
+                    out.extend_from_slice(&b.to_le_bytes());
+                }
+                for ((eip, _), v) in &m.regions {
+                    for s in v {
+                        out.extend_from_slice(&eip.to_le_bytes());
+                        out.extend_from_slice(&s.key.to_le_bytes());
+                        out.extend_from_slice(&s.sites.to_le_bytes());
+                        out.extend_from_slice(&(s.ranges.len() as u32).to_le_bytes());
+                        for (o, l) in s.ranges.iter() {
+                            out.extend_from_slice(&o.to_le_bytes());
+                            out.extend_from_slice(&l.to_le_bytes());
+                        }
+                        out.extend_from_slice(&(s.code.len() as u32).to_le_bytes());
+                        out.extend_from_slice(&s.code);
+                        out.resize(out.len().next_multiple_of(4), 0);
+                    }
+                }
+                out
+            }),
+            cache_path: path,
             cache_tag,
             no_chain: false,
             force_slow: false,
@@ -349,11 +382,12 @@ impl Engine {
                 let rel: Vec<(u32, u32)> = built.ranges.iter().map(|&(s, l)| (s.wrapping_sub(eip), l)).collect();
                 let mut code = code;
                 code.extend_from_slice(&h.to_le_bytes());
-                let v = self.cache.entry((eip, 0)).or_default();
-                // Même code, autres accès : l'ancienne traduction est remplacée.
-                v.retain(|s| s.key != key || s.ranges != rel || s.code[s.code.len() - 8..] != h.to_le_bytes());
-                v.push(Saved { key, sites, ranges: rel, code });
-                self.cache_new += 1;
+                self.cache.add(|m| {
+                    let v = m.regions.entry((eip, 0)).or_default();
+                    // Même code, autres accès : l'ancienne traduction est remplacée.
+                    v.retain(|s| s.key != key || *s.ranges != *rel || s.code[s.code.len() - 8..] != h.to_le_bytes());
+                    v.push(Saved { key, sites, ranges: rel.into(), code: code.into() });
+                });
             }
         }
         Ok(r)
@@ -410,9 +444,9 @@ impl Engine {
     }
 
     fn from_cache(&mut self, c: &mut Cpu, eip: u32, mode: Mode) -> Option<usize> {
-        let v = self.cache.get(&(eip, 0))?;
+        let v = self.cache.get().regions.get(&(eip, 0))?.clone();
         let keys = Self::keys(mode);
-        for s in v {
+        for s in &v {
             if s.key != 0xFFFF && !keys.contains(&s.key) {
                 continue;
             }
@@ -448,6 +482,7 @@ impl Engine {
         for _ in 0..r32(&d).unwrap_or(0) {
             let Some(b) = r32(&d) else { return };
             self.sites.insert(b);
+            self.cache.get().sites.insert(b);
         }
         while let Some(eip) = r32(&d) {
             let (Some(key), Some(sites), Some(n)) = (r32(&d), r32(&d), r32(&d)) else { return };
@@ -463,42 +498,13 @@ impl Engine {
                 code.extend_from_slice(&w.to_le_bytes());
             }
             code.truncate(len as usize);
-            self.cache.entry((eip, 0)).or_default().push(Saved { key, sites, ranges, code });
+            self.cache.get().regions.entry((eip, 0)).or_default().push(Saved { key, sites, ranges: ranges.into(), code: code.into() });
         }
     }
 
     /// Écrit le cache du jeu s'il a des régions nouvelles.
     pub fn save_cache(&mut self) {
-        if self.cache_new == 0 {
-            return;
-        }
-        let Some(p) = &self.cache_path else { return };
-        let mut out: Vec<u8> = Vec::new();
-        out.extend_from_slice(&CACHE_MAGIC.to_le_bytes());
-        out.extend_from_slice(&self.cache_tag.to_le_bytes());
-        out.extend_from_slice(&(self.sites.len() as u32).to_le_bytes());
-        for b in &self.sites {
-            out.extend_from_slice(&b.to_le_bytes());
-        }
-        for ((eip, _), v) in &self.cache {
-            for s in v {
-                out.extend_from_slice(&eip.to_le_bytes());
-                out.extend_from_slice(&s.key.to_le_bytes());
-                out.extend_from_slice(&s.sites.to_le_bytes());
-                out.extend_from_slice(&(s.ranges.len() as u32).to_le_bytes());
-                for (o, l) in &s.ranges {
-                    out.extend_from_slice(&o.to_le_bytes());
-                    out.extend_from_slice(&l.to_le_bytes());
-                }
-                out.extend_from_slice(&(s.code.len() as u32).to_le_bytes());
-                out.extend_from_slice(&s.code);
-                out.resize(out.len().next_multiple_of(4), 0);
-            }
-        }
-        let tmp = p.with_extension("tmp");
-        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, p).is_ok() {
-            self.cache_new = 0;
-        }
+        self.cache.save();
     }
 
     /// Oublie le code traduit des pages réécrites.
@@ -721,6 +727,7 @@ impl Engine {
     /// L'instruction à `at` accède souvent hors de la mémoire directe : ses régions sont retraduites.
     fn add_site(&mut self, c: &mut Cpu, at: u32) {
         self.sites.insert(at >> 8);
+        self.cache.get().sites.insert(at >> 8);
         if let Some(p) = c.mem.phys(at) {
             c.mem.dirty.push((p >> 12, 1 << ((p >> 6) & 63)));
             self.flush_dirty(c);
