@@ -805,3 +805,139 @@ fn pages_gardees() {
         m.touch_range(5 << 12, 4096);
     }
 }
+
+/// Sommets pris dans des tableaux, numéros répétés, réglages changés en cours de primitive, sommets immédiats qui
+/// gardent les attributs du dernier sommet lu.
+fn indexed(seed: u64) -> Vec<Step> {
+    const VB: u32 = 0x50_0000;
+    let mut s = scene(seed, Fam { gouraud: true, prims: true, free: true, slope: true, persp: true, ..Default::default() });
+    let r = Rng(std::cell::Cell::new(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) ^ 0x55));
+    let mut data = Vec::new();
+    for _ in 0..64 {
+        let w = r.of(&[1.0f32, 1.0, 2.0, -0.5]);
+        for x in [r.f(-20.0, W as f32 + 20.0) * w, r.f(-20.0, H as f32 + 20.0) * w, r.f(0.0, 60000.0) * w, w] {
+            data.extend_from_slice(&x.to_le_bytes());
+        }
+        data.extend_from_slice(&r.u().to_le_bytes());
+        data.extend_from_slice(&r.u().to_le_bytes());
+    }
+    s.push(Step::Poke(VB, data));
+    // Programme : position (divisée par w) et couleurs telles quelles, ou la chaîne fixe.
+    let m = |s: &mut Vec<Step>, a: u32, v: u32| s.push(Step::M(a, v));
+    m(&mut s, 0x1760, 2 | 4 << 4 | 24 << 8);
+    m(&mut s, 0x1720, VB);
+    m(&mut s, 0x1760 + 12, 4 | 4 << 4 | 24 << 8);
+    m(&mut s, 0x1720 + 12, VB + 16);
+    m(&mut s, 0x1760 + 16, 4 | 4 << 4 | 24 << 8);
+    m(&mut s, 0x1720 + 16, VB + 20);
+    for _ in 0..6 {
+        m(&mut s, 0x17FC, r.of(&[2, 3, 4, 5, 5, 6, 7, 8, 9, 10]));
+        for _ in 0..2 + r.n(12) {
+            match r.n(12) {
+                0 => m(&mut s, 0x680 + 4 * 5, f(r.f(0.5, 1.5))),
+                1 => m(&mut s, 0x1720 + 12, VB + 16 + 24 * r.n(4)),
+                2 => {
+                    // Sommet immédiat : couleurs du dernier sommet lu.
+                    for (j, x) in [r.f(0.0, W as f32), r.f(0.0, H as f32), 100.0, 1.0].iter().enumerate() {
+                        m(&mut s, 0x1518 + 4 * j as u32, f(*x));
+                    }
+                }
+                3 => m(&mut s, 0x1810, r.n(40) | 5 << 24),
+                4 => m(&mut s, 0x1808, r.n(24)),
+                _ => m(&mut s, 0x1800, r.n(24) | r.n(24) << 16),
+            }
+        }
+        m(&mut s, 0x17FC, 0);
+    }
+    for k in 0..16 {
+        m(&mut s, 0x1760 + 4 * k, 2);
+    }
+    s
+}
+
+/// Sommets repris d'une citation à l'autre : mêmes images que tout recalculer ; sur le processeur graphique aussi.
+#[test]
+fn sommets_repris() {
+    let (mut a, mut b) = (Rig::new(None, 1, 0).unwrap(), Rig::new(None, 1, 0).unwrap());
+    a.nv.no_reuse = true;
+    let mut tris = 0;
+    for seed in 0..150 {
+        let steps = indexed(seed);
+        a.ram.fill(0);
+        b.ram.fill(0);
+        a.run(&steps);
+        b.run(&steps);
+        assert!(a.ram == b.ram, "scène {seed}");
+        assert_eq!(a.nv.triangles, b.nv.triangles);
+        tris = a.nv.triangles;
+    }
+    println!("{tris} triangles");
+}
+
+/// Coût d'un maillage : 4096 sommets, 7938 triangles, programme de nxdk (8 instructions).
+#[test]
+#[ignore]
+fn banc_sommets() {
+    const VB: u32 = 0x50_0000;
+    let Some(mut g) = Rig::new(Some(&opts()), 1, 0) else { return };
+    let mut s = scene(3, Fam { fmt: Some(8), gouraud: true, ..Default::default() });
+    let mut data = Vec::new();
+    for j in 0..64 {
+        for i in 0..64 {
+            for x in [i as f32 / 32.0 - 1.0, j as f32 / 32.0 - 1.0, 0.5f32, 0.0, 0.0, 1.0, i as f32 / 8.0, j as f32 / 8.0] {
+                data.extend_from_slice(&x.to_le_bytes());
+            }
+            data.extend_from_slice(&(i * 4 | j << 10 | 0xFF00_0000u32).to_le_bytes());
+        }
+    }
+    s.push(Step::Poke(VB, data));
+    let m = |s: &mut Vec<Step>, a: u32, v: u32| s.push(Step::M(a, v));
+    for (k, o, ty, n) in [(0, 0, 2, 3), (2, 12, 2, 3), (9, 24, 2, 2), (3, 32, 4, 4)] {
+        m(&mut s, 0x1760 + 4 * k, ty | n << 4 | 36 << 8);
+        m(&mut s, 0x1720 + 4 * k, VB + o);
+    }
+    let code = [
+        [0, 0x004c2055, 0x0836186c, 0x2f0007f8],
+        [0, 0x008c0000, 0x0836186c, 0x1f0007f8],
+        [0, 0x008c40aa, 0x0836186c, 0x1f0007f8],
+        [0, 0x006c601b, 0x0436106c, 0x3f0007f8],
+        [0, 0x0400001b, 0x08361300, 0x101807f8],
+        [0, 0x0040001b, 0x0400286c, 0x2070e800],
+        [0, 0x0020061b, 0x0836106c, 0x2070f818],
+        [0, 0x0020001b, 0x0436106c, 0x20701801u32],
+    ];
+    m(&mut s, 0x1E94, 2);
+    m(&mut s, 0x1EA0, 0);
+    m(&mut s, 0x1E9C, 0);
+    for (j, w) in code.iter().flatten().enumerate() {
+        m(&mut s, 0xB00 + 4 * (j as u32 & 31), *w);
+    }
+    m(&mut s, 0x1EA4, 96);
+    for (j, c) in [100.0, 0.0, 0.0, 0.0, 0.0, -60.0, 0.0, 0.0, 0.0, 0.0, 65536.0, 0.0, 100.0, 60.0, 0.0, 1.0].iter().enumerate() {
+        m(&mut s, 0xB80 + 4 * j as u32, f(*c));
+    }
+    g.run(&s);
+    let mut d = Vec::new();
+    m(&mut d, 0x17FC, 5);
+    let mut e = Vec::new();
+    for j in 0..63 {
+        for i in 0..63 {
+            let a = j * 64 + i;
+            e.extend([a, a + 1, a + 64, a + 64, a + 1, a + 65]);
+        }
+    }
+    for c in e.chunks_exact(2) {
+        m(&mut d, 0x1800, c[0] | c[1] << 16);
+    }
+    m(&mut d, 0x17FC, 0);
+    let t = std::time::Instant::now();
+    for _ in 0..300 {
+        for s in &d {
+            if let Step::M(m, v) = s {
+                g.nv.kelvin(*m, *v);
+            }
+        }
+    }
+    let t = t.elapsed().as_secs_f64();
+    println!("{:.3} ms par maillage ; {} triangles ; {}", t / 300.0 * 1e3, g.nv.triangles, g.nv.gpu.as_ref().unwrap().stats_line());
+}

@@ -181,6 +181,8 @@ pub struct Gpu {
     salign: usize,
     enc: Option<wgpu::CommandEncoder>,
     verts: Vec<u8>,
+    ibuf: wgpu::Buffer,
+    inds: Vec<u32>,
     unis: Vec<u8>,
     vbuf: wgpu::Buffer,
     ubuf: wgpu::Buffer,
@@ -324,6 +326,7 @@ impl Gpu {
         let show_uni = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a affichage"), size: 32, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let lut_buf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a table"), size: 1024, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let vbuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a sommets"), size: 4 << 20, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let ibuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a numéros"), size: 1 << 20, usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let ubuf = d.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a réglages"), size: 1 << 20, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let (ubg, ubg_small) = Self::uni_groups(d, &bgl0, &bgl_small, &ubuf);
         let tb = wgpu::TextureUsages::TEXTURE_BINDING;
@@ -349,6 +352,8 @@ impl Gpu {
             salign,
             enc: None,
             verts: Vec::new(),
+            ibuf,
+            inds: Vec::new(),
             unis: Vec::new(),
             vbuf,
             ubuf,
@@ -421,14 +426,17 @@ impl Gpu {
     }
     /// Place pour `v` octets de sommets et un bloc de réglages dans l'envoi en cours (sinon : envoi d'abord, la
     /// passe en cours reprend ensuite).
-    fn room(&mut self, v: usize) {
-        if self.verts.len() + v <= self.vbuf.size() as usize && self.unis.len() + 2 * self.ualign + 4096 <= self.ubuf.size() as usize {
+    fn room(&mut self, v: usize, i: usize) {
+        if self.verts.len() + v <= self.vbuf.size() as usize && 4 * (self.inds.len() + i) <= self.ibuf.size() as usize && self.unis.len() + 2 * self.ualign + 4096 <= self.ubuf.size() as usize {
             return;
         }
         let again = self.pass.as_ref().map(|p| (p.c, p.z));
         self.flush();
         if v > self.vbuf.size() as usize {
             self.vbuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a sommets"), size: (v as u64).next_power_of_two(), usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        }
+        if 4 * i > self.ibuf.size() as usize {
+            self.ibuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("nv2a numéros"), size: (4 * i as u64).next_power_of_two(), usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         }
         if let Some((c, z)) = again {
             self.pass = Some(Pass { c, z, cmds: Vec::new(), load_c: None, load_z: None, load_s: None });
@@ -443,7 +451,7 @@ impl Gpu {
         self.stats.passes += 1;
         let cview = self.surfs[p.c].view.clone();
         let zv = p.z.map(|z| (self.surfs[z].view.clone(), self.surfs[z].fmt != 1));
-        let (vbuf, ubg, ubg_small) = (self.vbuf.clone(), self.ubg.clone(), self.ubg_small.clone());
+        let (vbuf, ibuf, ubg, ubg_small) = (self.vbuf.clone(), self.ibuf.clone(), self.ubg.clone(), self.ubg_small.clone());
         let k = self.k;
         let (tw, th) = (self.surfs[p.c].w * k, self.surfs[p.c].h * k);
         let load_c = match p.load_c {
@@ -464,6 +472,7 @@ impl Gpu {
             multiview_mask: None,
         });
         rp.set_vertex_buffer(0, vbuf.slice(..));
+        rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
         // Seuls les réglages qui changent d'une commande à l'autre sont redonnés.
         let mut lsc = None;
         let mut lsref = None;
@@ -503,7 +512,7 @@ impl Gpu {
                     if l.is_none_or(|l| l.3.map(f32::to_bits) != bc.map(f32::to_bits)) {
                         rp.set_blend_constant(wgpu::Color { r: bc[0] as f64, g: bc[1] as f64, b: bc[2] as f64, a: bc[3] as f64 });
                     }
-                    rp.draw(*v0..*v0 + *n, 0..1);
+                    rp.draw_indexed(*v0..*v0 + *n, 0, 0..1);
                 }
                 Cmd::Clear { pipe, uni, .. } => {
                     rp.set_pipeline(pipe);
@@ -521,11 +530,15 @@ impl Gpu {
             self.verts.resize(n, 0);
             self.queue.write_buffer(&self.vbuf, 0, &self.verts);
         }
+        if !self.inds.is_empty() {
+            self.queue.write_buffer(&self.ibuf, 0, bytemuck::cast_slice(&self.inds));
+        }
         if !self.unis.is_empty() {
             self.queue.write_buffer(&self.ubuf, 0, &self.unis);
         }
         self.queue.submit([enc.finish()]);
         self.verts.clear();
+        self.inds.clear();
         self.unis.clear();
         self.last_uni = None;
         self.stats.submits += 1;
@@ -697,7 +710,7 @@ impl Gpu {
         let src = if !depth && self.k == 1 {
             self.surfs[i].tex.clone()
         } else {
-            self.room(0);
+            self.room(0, 0);
             let t = tex2d(&self.device, w, h, 1, COLOR, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
             let tv = t.create_view(&Default::default());
             let s = &self.surfs[i];
@@ -819,7 +832,7 @@ impl Gpu {
             put(&self.queue, &self.surfs[i].tex);
             return;
         }
-        self.room(0);
+        self.room(0, 0);
         let st = tex2d(&self.device, w, h, 1, if depth { wgpu::TextureFormat::R32Uint } else { COLOR }, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
         put(&self.queue, &st);
         let sv = st.create_view(&Default::default());
@@ -1115,7 +1128,7 @@ impl Gpu {
     }
 
     /// Triangles dessinés ici (faux : réglage que seul le dessin logiciel sait faire ; rien n'est changé).
-    pub fn draw(&mut self, d: &Draw, tris: &[[Vertex; 3]], flat: Option<usize>) -> bool {
+    pub fn draw(&mut self, d: &Draw, verts: &[Vertex], tris: &[[u32; 3]], flat: Option<usize>) -> bool {
         let t0 = std::time::Instant::now();
         let s = &d.surf;
         let Some(zeta) = self.surface_ok(s) else { return false };
@@ -1132,7 +1145,8 @@ impl Gpu {
                 }
             }
         };
-        self.room(tris.len() * 3 * VSIZE as usize);
+        let flat = flat.filter(|_| d.flat);
+        self.room(if flat.is_some() { tris.len() * 3 } else { verts.len() } * VSIZE as usize, tris.len() * 3);
         self.target(s, zeta, use_z, false, false);
         // Réglages.
         let mut u = [0u8; UNI];
@@ -1187,22 +1201,33 @@ impl Gpu {
         };
         // Sommets : triangles dont un sommet n'est pas un nombre écartés ; couleur du sommet de référence
         // recopiée sur les trois quand l'ombrage est plat.
-        let v0 = (self.verts.len() / VSIZE as usize) as u32;
-        for t in tris {
-            if t.iter().any(|v| !v.x.is_finite() || !v.y.is_finite()) {
-                continue;
-            }
-            let mut t = *t;
-            if let (true, Some(p)) = (d.flat, flat) {
+        let base = (self.verts.len() / VSIZE as usize) as u32;
+        let v0 = self.inds.len() as u32;
+        // SAFETY : `Vertex` est fait de 29 flottants à la suite (repr(C)).
+        let raw = |v: &[Vertex]| unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * VSIZE as usize) };
+        let good = |v: &Vertex| v.x.is_finite() && v.y.is_finite();
+        if let Some(p) = flat {
+            for t in tris {
+                let mut t = t.map(|i| verts[i as usize]);
+                if !t.iter().all(good) {
+                    continue;
+                }
                 let c: [f32; 8] = t[p].var[..8].try_into().unwrap();
                 for v in t.iter_mut() {
                     v.var[..8].copy_from_slice(&c);
                 }
+                let at = (self.verts.len() / VSIZE as usize) as u32;
+                self.inds.extend([at, at + 1, at + 2]);
+                self.verts.extend_from_slice(raw(&t));
             }
-            // SAFETY : `Vertex` est fait de 29 flottants à la suite (repr(C)).
-            self.verts.extend_from_slice(unsafe { std::slice::from_raw_parts(t.as_ptr() as *const u8, 3 * VSIZE as usize) });
+        } else {
+            let all = verts.iter().all(good);
+            self.inds.extend(tris.iter().filter(|t| all || t.iter().all(|&i| good(&verts[i as usize]))).flat_map(|t| t.map(|i| base + i)));
+            if self.inds.len() as u32 > v0 {
+                self.verts.extend_from_slice(raw(verts));
+            }
         }
-        let n = (self.verts.len() / VSIZE as usize) as u32 - v0;
+        let n = self.inds.len() as u32 - v0;
         if n > 0 {
             let sref = d.st_ref & 0xFF;
             let cmds = &mut self.pass.as_mut().unwrap().cmds;
@@ -1248,7 +1273,7 @@ impl Gpu {
         }
         let over_c = full && cmask == 15;
         let over_z = full && do_z && (z16 || v & 3 == 3);
-        self.room(0);
+        self.room(0, 0);
         self.target(s, zok, do_z, over_c, over_z);
         let px = pixel_to(s.color_fmt, color);
         let zf = if z16 { (zeta & 0xFFFF) as f32 / 65536.0 } else { (zeta >> 8) as f32 / 16_777_216.0 };

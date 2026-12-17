@@ -34,6 +34,17 @@ pub const DISP_MODE: usize = 0x68_1000;
 pub const DISP_FORMAT: usize = 0x68_1004;
 pub const DISP_PITCH: usize = 0x68_1008;
 
+/// Attribut lu en mémoire : numéro, type, taille, adresse du premier, écart, octets.
+#[derive(Clone, Copy)]
+struct Array {
+    k: usize,
+    ty: u32,
+    size: u32,
+    base: u32,
+    stride: u32,
+    len: usize,
+}
+
 pub struct Nv2a {
     regs: Vec<u32>,
     pub ram: usize,
@@ -59,12 +70,25 @@ pub struct Nv2a {
     vp: Box<VpState>,
     vp_cache: HashMap<u64, BlockFn>,
     vp_key: Option<u64>,
+    /// Le programme en cours n'écrit pas de constante : un même sommet donne toujours le même résultat.
+    vp_pure: bool,
     ps_cache: HashMap<ps::Config, BlockFn>,
     jit: Jit,
     key: u32,
     /// Dessin en cours (BEGIN).
     prim: u32,
+    /// Sommets calculés, et numéros dans cette liste des sommets cités, dans l'ordre.
     verts: Vec<Vertex>,
+    ind: Vec<u32>,
+    /// Attributs lus en mémoire (vide : à refaire), et sommets déjà calculés avec les réglages en cours : marque et
+    /// place de chaque numéro.
+    arrays: Vec<Array>,
+    seen: Vec<(u32, u32)>,
+    mark: u32,
+    /// Dernier numéro repris sans lire ses attributs (ils restent les attributs courants).
+    stale: Option<u32>,
+    /// Essais : tout recalculer à chaque citation.
+    pub no_reuse: bool,
     inline: Vec<u32>,
     tex_cache: HashMap<(u32, u32, u32, u32, u32), (u64, u64, Arc<Tex>)>,
     pub frame: u64,
@@ -117,11 +141,18 @@ impl Nv2a {
             vp: VpState::new(),
             vp_cache: HashMap::new(),
             vp_key: None,
+            vp_pure: false,
             ps_cache: HashMap::new(),
             jit: Jit::new(None, 0)?,
             key: 0,
             prim: 0,
             verts: Vec::new(),
+            ind: Vec::new(),
+            arrays: Vec::new(),
+            seen: Vec::new(),
+            mark: 1,
+            stale: None,
+            no_reuse: false,
             inline: Vec::new(),
             tex_cache: HashMap::new(),
             frame: 0,
@@ -347,6 +378,8 @@ impl Nv2a {
             return;
         }
         self.running = true;
+        // Le programme a pu changer la mémoire ou les tables depuis.
+        self.settle();
         let mut guard = 0u64;
         while !self.stall_intr && self.regs[PGRAPH_FIFO / 4] & 1 != 0 && !self.stall_flip_now() {
             let (get, put) = (self.regs[DMA_GET / 4], self.regs[DMA_PUT / 4]);
@@ -426,6 +459,9 @@ impl Nv2a {
 
     pub(in crate::xbox) fn kelvin(&mut self, m: u32, v: u32) {
         let i = (m / 4) as usize;
+        if !matches!(m, 0x1800 | 0x1808 | 0x1810) {
+            self.settle();
+        }
         match m {
             0x100 => {
                 // NO_OPERATION avec paramètre : interruption logicielle.
@@ -524,6 +560,7 @@ impl Nv2a {
         if v != 0 {
             self.prim = v;
             self.verts.clear();
+            self.ind.clear();
             self.inline.clear();
             return;
         }
@@ -554,28 +591,63 @@ impl Nv2a {
         self.flush();
         self.prim = 0;
     }
+    /// Réglage ou mémoire changés : plus rien à reprendre des sommets calculés.
+    fn settle(&mut self) {
+        if self.arrays.is_empty() && self.stale.is_none() {
+            return;
+        }
+        if let Some(n) = self.stale.take() {
+            self.load(n);
+        }
+        self.arrays.clear();
+        self.mark = self.mark.wrapping_add(1);
+        if self.mark == 0 {
+            self.seen.clear();
+            self.mark = 1;
+        }
+    }
+    /// Attributs du sommet numéro `n` des tableaux.
+    fn load(&mut self, n: u32) {
+        for j in 0..self.arrays.len() {
+            let t = self.arrays[j];
+            let mut b = [0u8; 16];
+            let s = self.slice(t.base.wrapping_add(n.wrapping_mul(t.stride)), t.len);
+            b[..s.len()].copy_from_slice(s);
+            self.vp.v[t.k] = attr(t.ty, t.size, &b[..t.len]);
+        }
+    }
     /// Sommet numéro `n` des tableaux.
     fn element(&mut self, n: u32) {
-        let (da, db) = (self.m[0x19C / 4], self.m[0x1A0 / 4]);
-        for k in 0..16 {
-            let f = self.m[0x1760 / 4 + k];
-            let (ty, size, stride) = (f & 15, f >> 4 & 15, f >> 8);
-            if size == 0 {
-                continue;
+        if self.arrays.is_empty() {
+            let (da, db) = (self.m[0x19C / 4], self.m[0x1A0 / 4]);
+            let (mut a, mut b) = (None, None);
+            for k in 0..16 {
+                let f = self.m[0x1760 / 4 + k];
+                let (ty, size, stride) = (f & 15, f >> 4 & 15, f >> 8);
+                if size == 0 {
+                    continue;
+                }
+                let o = self.m[0x1720 / 4 + k];
+                let base = if o >> 31 != 0 { *b.get_or_insert_with(|| self.dma(db)) } else { *a.get_or_insert_with(|| self.dma(da)) };
+                self.arrays.push(Array { k, ty, size, base: base.wrapping_add(o & 0x7FFF_FFFF), stride, len: attr_size(ty, size) });
             }
-            let o = self.m[0x1720 / 4 + k];
-            let base = self.vertex_dma(if o >> 31 != 0 { db } else { da });
-            let a = base.wrapping_add(o & 0x7FFF_FFFF).wrapping_add(n.wrapping_mul(stride));
-            let len = attr_size(ty, size);
-            let mut b = [0u8; 16];
-            let s = self.slice(a, len);
-            b[..s.len()].copy_from_slice(s);
-            self.vp.v[k] = attr(ty, size, &b[..len]);
         }
+        // Sommet déjà calculé avec ces réglages (chaque sommet d'un maillage sert à plusieurs triangles).
+        if n < 1 << 20 && !self.no_reuse && self.prim != 0 && !self.arrays.is_empty() {
+            let k = n as usize;
+            if k >= self.seen.len() {
+                self.seen.resize((k + 1).next_power_of_two(), (0, 0));
+            }
+            if self.seen[k].0 == self.mark {
+                self.ind.push(self.seen[k].1);
+                self.stale = Some(n);
+                return;
+            }
+            self.seen[k] = (self.mark, self.verts.len() as u32);
+        }
+        self.stale = None;
+        self.load(n);
         self.emit();
-    }
-    fn vertex_dma(&self, h: u32) -> u32 {
-        self.dma(h)
     }
     /// Données immédiates d'un sommet.
     fn immediate(&mut self, m: u32, v: u32) {
@@ -673,7 +745,16 @@ impl Nv2a {
         if self.prim == 0 {
             return;
         }
-        let v = if self.m[0x1E94 / 4] & 3 == 2 { self.program() } else { self.fixed() };
+        let v = if self.m[0x1E94 / 4] & 3 == 2 {
+            let v = self.program();
+            if !self.vp_pure || self.interp {
+                self.mark = self.mark.wrapping_add(1).max(1);
+            }
+            v
+        } else {
+            self.fixed()
+        };
+        self.ind.push(self.verts.len() as u32);
         self.verts.push(v);
     }
     fn program(&mut self) -> Vertex {
@@ -691,6 +772,7 @@ impl Nv2a {
                     let b: Vec<u8> = self.vp_code[start..=end].iter().flatten().flat_map(|w| w.to_le_bytes()).collect();
                     let k = hash_fast(&b);
                     self.vp_key = Some(k);
+                    self.vp_pure = self.vp_code[start..=end].iter().map(|w| vp::decode(*w)).all(|o| o.orb || o.o_mask == 0);
                     k
                 }
             };
@@ -800,52 +882,58 @@ impl Nv2a {
     /// Assemble les primitives et les dessine.
     fn flush(&mut self) {
         let t0 = std::time::Instant::now();
-        let v = std::mem::take(&mut self.verts);
-        let n = v.len();
-        let mut t: Vec<[Vertex; 3]> = Vec::new();
+        let mut v = std::mem::take(&mut self.verts);
+        let e = std::mem::take(&mut self.ind);
+        let n = e.len();
+        // Triangles : numéros de sommets.
+        let mut t: Vec<[u32; 3]> = Vec::new();
         match self.prim {
-            5 => t.extend(v.chunks_exact(3).map(|c| [c[0], c[1], c[2]])),
-            6 => t.extend((2..n).map(|k| if k & 1 == 0 { [v[k - 2], v[k - 1], v[k]] } else { [v[k - 1], v[k - 2], v[k]] })),
-            7 | 10 => t.extend((2..n).map(|k| [v[0], v[k - 1], v[k]])),
-            8 => t.extend(v.chunks_exact(4).flat_map(|c| [[c[0], c[1], c[2]], [c[0], c[2], c[3]]])),
+            5 => t.extend(e.chunks_exact(3).map(|c| [c[0], c[1], c[2]])),
+            6 => t.extend((2..n).map(|k| if k & 1 == 0 { [e[k - 2], e[k - 1], e[k]] } else { [e[k - 1], e[k - 2], e[k]] })),
+            7 | 10 => t.extend((2..n).map(|k| [e[0], e[k - 1], e[k]])),
+            8 => t.extend(e.chunks_exact(4).flat_map(|c| [[c[0], c[1], c[2]], [c[0], c[2], c[3]]])),
             9 => t.extend((0..n.saturating_sub(2) / 2).flat_map(|k| {
-                let q = &v[2 * k..2 * k + 4];
+                let q = &e[2 * k..2 * k + 4];
                 [[q[0], q[1], q[2]], [q[2], q[1], q[3]]]
             })),
             1 => {
                 // Points : carrés de la taille demandée.
                 let s = (self.m[0x43C / 4] as f32 / 8.0).max(1.0) * 0.5;
-                for p in &v {
-                    let c = |dx: f32, dy: f32, tu: f32, tv: f32| {
-                        let mut q = *p;
+                for &p in &e {
+                    let p = v[p as usize];
+                    let at = v.len() as u32;
+                    for (dx, dy, tu, tv) in [(-1.0, -1.0, 0.0, 0.0), (1.0, -1.0, 1.0, 0.0), (1.0, 1.0, 1.0, 1.0), (-1.0, 1.0, 0.0, 1.0)] {
+                        let mut q = p;
                         q.x += dx * s;
                         q.y += dy * s;
                         if self.m[0x31C / 4] != 0 {
                             q.var[20] = tu;
                             q.var[21] = tv;
                         }
-                        q
-                    };
-                    let (a, b, d, e) = (c(-1.0, -1.0, 0.0, 0.0), c(1.0, -1.0, 1.0, 0.0), c(1.0, 1.0, 1.0, 1.0), c(-1.0, 1.0, 0.0, 1.0));
-                    t.push([a, b, d]);
-                    t.push([a, d, e]);
+                        v.push(q);
+                    }
+                    t.push([at, at + 1, at + 2]);
+                    t.push([at, at + 2, at + 3]);
                 }
             }
             2 | 3 | 4 => {
-                let mut lines: Vec<(Vertex, Vertex)> = match self.prim {
-                    2 => v.chunks_exact(2).map(|c| (c[0], c[1])).collect(),
-                    _ => (1..n).map(|k| (v[k - 1], v[k])).collect(),
+                let mut lines: Vec<(u32, u32)> = match self.prim {
+                    2 => e.chunks_exact(2).map(|c| (c[0], c[1])).collect(),
+                    _ => (1..n).map(|k| (e[k - 1], e[k])).collect(),
                 };
                 if self.prim == 3 && n > 2 {
-                    lines.push((v[n - 1], v[0]));
+                    lines.push((e[n - 1], e[0]));
                 }
                 for (a, b) in lines {
                     // Ligne d'un pixel de large : deux triangles.
+                    let (a, b) = (v[a as usize], v[b as usize]);
                     let (dx, dy) = (b.x - a.x, b.y - a.y);
                     let (ox, oy) = if dx.abs() >= dy.abs() { (0.0, 0.5) } else { (0.5, 0.0) };
                     let q = |p: Vertex, s: f32| Vertex { x: p.x + s * ox, y: p.y + s * oy, ..p };
-                    t.push([q(a, -1.0), q(b, -1.0), q(b, 1.0)]);
-                    t.push([q(a, -1.0), q(b, 1.0), q(a, 1.0)]);
+                    let at = v.len() as u32;
+                    v.extend([q(a, -1.0), q(b, -1.0), q(b, 1.0), q(a, 1.0)]);
+                    t.push([at, at + 1, at + 2]);
+                    t.push([at, at + 2, at + 3]);
                 }
             }
             _ => {}
@@ -856,6 +944,7 @@ impl Nv2a {
             let ccw_front = self.m[0x3A0 / 4] == 0x901;
             let cull = self.m[0x39C / 4];
             t.retain(|q| {
+                let q = q.map(|i| &v[i as usize]);
                 if q.iter().any(|p| p.w < 0.0) {
                     return true;
                 }
@@ -869,27 +958,35 @@ impl Nv2a {
                 }
             });
         }
-        let t: Vec<[Vertex; 3]> = t.into_iter().flat_map(clip_near).collect();
+        clip_near(&mut v, &mut t);
         self.triangles += t.len() as u64;
         if t.is_empty() {
+            (self.verts, self.ind) = (v, e);
             return;
         }
         self.draws += 1;
         if let Some(d) = self.draw_state() {
             if self.trace {
-                eprintln!("dessin {} : {} triangles, surface {:x} {}x{}, étages {:?}, premier {:?}", self.draws, t.len(), d.surf.color, d.surf.w, d.surf.h, d.stages, (t[0][0].x, t[0][0].y, t[0][0].z, t[0][0].w, &t[0][0].var[..4]));
+                eprintln!("dessin {} : {} triangles, surface {:x} {}x{}, étages {:?}, premier {:?}", self.draws, t.len(), d.surf.color, d.surf.w, d.surf.h, d.stages, {
+                    let p = &v[t[0][0] as usize];
+                    (p.x, p.y, p.z, p.w, &p.var[..4])
+                });
             }
             let flat = if d.flat { Some(if self.prim == 6 { 2 } else { 0 }) } else { None };
             if let Some(g) = self.gpu.as_mut() {
-                if self.counting == 0 && g.draw(&d, &t, flat) {
+                if self.counting == 0 && g.draw(&d, &v, &t, flat) {
                     self.draw_ns += t0.elapsed().as_nanos() as u64;
+                    (self.verts, self.ind) = (v, e);
                     return;
                 }
                 self.counting = self.counting.saturating_sub(1);
                 g.soft(&d.surf);
             }
+            let t: Vec<[Vertex; 3]> = t.iter().map(|q| q.map(|i| v[i as usize])).collect();
             self.pixels += raster::draw(&d, &t, flat, self.threads);
         }
+        // Place reprise au tracé suivant.
+        (self.verts, self.ind) = (v, e);
         self.draw_ns += t0.elapsed().as_nanos() as u64;
     }
 
@@ -1254,32 +1351,44 @@ impl Nv2a {
     }
 }
 
-/// Triangle découpé devant l'œil (w > 0).
-fn clip_near(t: [Vertex; 3]) -> Vec<[Vertex; 3]> {
+/// Triangles découpés devant l'œil (w > 0) ; les sommets nouveaux vont au bout de `v`.
+fn clip_near(v: &mut Vec<Vertex>, t: &mut Vec<[u32; 3]>) {
     const EPS: f32 = 1e-5;
-    if t.iter().all(|v| v.w > EPS) {
-        return vec![t];
+    if v.iter().all(|p| p.w > EPS) {
+        return;
     }
-    if t.iter().all(|v| v.w <= EPS) {
-        // Programmes qui laissent w = 0 ou négatif partout : déjà à l'écran.
-        return Vec::new();
-    }
-    // Retour en coordonnées homogènes, découpe, nouvelle division.
-    let hom = t.map(|v| (v, [v.x * v.w, v.y * v.w, v.z * v.w]));
-    let mut out: Vec<Vertex> = Vec::new();
-    for k in 0..3 {
-        let (a, b) = (&hom[k], &hom[(k + 1) % 3]);
-        if a.0.w > EPS {
-            out.push(a.0);
+    let mut all = Vec::with_capacity(t.len());
+    for q in t.iter() {
+        let p = q.map(|i| v[i as usize]);
+        if p.iter().all(|v| v.w > EPS) {
+            all.push(*q);
+            continue;
         }
-        if (a.0.w > EPS) != (b.0.w > EPS) {
-            let f = (EPS - a.0.w) / (b.0.w - a.0.w);
-            let w = EPS;
-            let p: [f32; 3] = std::array::from_fn(|j| (a.1[j] + (b.1[j] - a.1[j]) * f) / w);
-            out.push(Vertex { x: p[0], y: p[1], z: p[2], w, var: std::array::from_fn(|j| a.0.var[j] + (b.0.var[j] - a.0.var[j]) * f) });
+        if p.iter().all(|v| v.w <= EPS) {
+            // Programmes qui laissent w = 0 ou négatif partout : déjà à l'écran.
+            continue;
         }
+        // Retour en coordonnées homogènes, découpe, nouvelle division.
+        let hom = p.map(|v| (v, [v.x * v.w, v.y * v.w, v.z * v.w]));
+        let (mut out, mut n) = ([0u32; 4], 0);
+        for k in 0..3 {
+            let (a, b) = (&hom[k], &hom[(k + 1) % 3]);
+            if a.0.w > EPS {
+                out[n] = q[k];
+                n += 1;
+            }
+            if (a.0.w > EPS) != (b.0.w > EPS) {
+                let f = (EPS - a.0.w) / (b.0.w - a.0.w);
+                let w = EPS;
+                let p: [f32; 3] = std::array::from_fn(|j| (a.1[j] + (b.1[j] - a.1[j]) * f) / w);
+                out[n] = v.len() as u32;
+                n += 1;
+                v.push(Vertex { x: p[0], y: p[1], z: p[2], w, var: std::array::from_fn(|j| a.0.var[j] + (b.0.var[j] - a.0.var[j]) * f) });
+            }
+        }
+        all.extend((2..n).map(|k| [out[0], out[k - 1], out[k]]));
     }
-    (2..out.len()).map(|k| [out[0], out[k - 1], out[k]]).collect()
+    *t = all;
 }
 
 fn attr_size(ty: u32, n: u32) -> usize {
