@@ -200,6 +200,9 @@ impl Vita {
             v.title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         }
         v.boot(&exe)?;
+        let text = v.modules.first().and_then(|m| m.segs.first()).map_or(0..0, |s| s.0..s.0 + s.1);
+        // SAFETY : `e` est le premier champ de la machine, donc détruit avant la mémoire.
+        unsafe { v.e.start_ahead(text) };
         Ok(v)
     }
 
@@ -702,12 +705,13 @@ impl Machine for Vita {
         miss.sort();
         miss.dedup();
         format!(
-            "{} : {} régions ARM ({} traduites, {} instructions, {:.2} s), {}{}{}",
+            "{} : {} régions ARM ({} traduites, {} instructions, {:.2} s, d'avance {:?}), {}{}{}",
             self.title,
             self.e.blocks(),
             self.e.compiled,
             self.e.translated,
             self.e.compile_time,
+            self.e.ahead.as_ref().map(|a| a.stats),
             self.gxm.stats(),
             if miss.is_empty() { String::new() } else { format!(", appels non gérés : {}", miss.join(" ")) },
             if self.stop { " (programme terminé)" } else { "" }

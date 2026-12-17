@@ -132,7 +132,7 @@ pub fn mode_index(c: &Cpu) -> usize {
     m
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Mode {
     pub index: usize,
     /// Un bloc de base, écritures notées, pas d'enchaînement.
@@ -143,6 +143,13 @@ pub struct Mode {
     pub paired: bool,
     pub yield_idle: bool,
     pub gqr: [u32; 8],
+}
+
+impl Mode {
+    /// Adresses du code traduites (MSR.IR).
+    pub fn translated(&self) -> bool {
+        self.index & M_IR != 0
+    }
 }
 
 /// Un bloc de base de la région.
@@ -167,6 +174,32 @@ pub struct Region {
     pub lines: Vec<u32>,
     pub instructions: usize,
     pub hash: u64,
+}
+
+impl Region {
+    /// Pas du code : mémoire vide.
+    pub fn blank(&self) -> bool {
+        self.code[&self.start] == 0
+    }
+    /// Adresses connues où la région mène : sauts au-dehors, appels et leur retour, suite d'une région coupée.
+    pub fn exits(&self) -> Vec<u32> {
+        let mut v = Vec::new();
+        for b in &self.bbs {
+            let last = b.pc.wrapping_add(4 * (b.n - 1));
+            let op = self.code[&last];
+            if b.branch {
+                v.extend(static_target(op & !1, last));
+            }
+            // (RFI : suite inconnue.)
+            if if b.branch { op & 1 != 0 || !always(op) } else { op != 0x4C00_0064 } {
+                v.push(last.wrapping_add(4));
+            }
+        }
+        v.retain(|t| !self.bbs.iter().any(|b| b.pc == *t));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
 }
 
 /// Instruction dont la suite dépend du mode, de l'état ou d'une exception.

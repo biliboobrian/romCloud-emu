@@ -472,6 +472,27 @@ pub fn unpack_vfp(v: u64) -> (V, bool, u8, u8, u8, u16) {
 }
 
 impl Region {
+    /// Adresses connues où la région mène (et ITSTATE) : sauts au-dehors, appels et leur retour, suite d'une région coupée.
+    pub fn exits(&self) -> Vec<(u32, u32)> {
+        let mut v = Vec::new();
+        for x in self.bbs.iter().filter_map(|b| b.ins.last()) {
+            let (to, call) = match x.i.op {
+                Op::B { target, link } => (Some(target), link),
+                Op::Cbz { target, .. } => (Some(target), true),
+                Op::Bx { link, .. } => (None, link),
+                Op::Svc(_) => (None, true),
+                ref o => (None, !ends(o)),
+            };
+            v.extend(to.map(|t| (t, 0)));
+            if call || x.i.cond != 14 {
+                v.push((x.pc.wrapping_add(x.i.len as u32), it_next(&x.i.op, x.it)));
+            }
+        }
+        v.retain(|t| !self.bbs.iter().any(|b| b.pc == t.0));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
     /// Variables d'un accès, d'après la forme des registres dans la région.
     fn vars(class: &[u8; 16], core: u32, s: u32, d: u32, q: u16) -> u128 {
         let mut v = core as u128;
@@ -509,7 +530,10 @@ fn targets(x: &Ins) -> (Option<u32>, bool) {
 }
 
 pub fn discover(mem: &Mem, start: u32, it: u32, mode: Mode) -> Region {
-    let rd = |a: u32| mem.r16(a);
+    discover_in(&|a| mem.r16(a), mem, start, it, mode)
+}
+/// Comme `discover`, le code lu par `rd` (de `mem` ne sert que l'étendue).
+pub fn discover_in(rd: &dyn Fn(u32) -> u16, mem: &Mem, start: u32, it: u32, mode: Mode) -> Region {
     let t = start & 1;
     let limit = if mode.verify { 48 } else { MAX_INSTRUCTIONS };
     let inside = |p: u32| !mode.verify && p & 1 == t && p.wrapping_sub(start.wrapping_sub(WINDOW)) < 2 * WINDOW && mem.ok(p & !1, 4);
@@ -518,7 +542,7 @@ pub fn discover(mem: &Mem, start: u32, it: u32, mode: Mode) -> Region {
     let mut queue = std::collections::VecDeque::from([(start, it)]);
     while let Some((mut pc, mut st)) = queue.pop_front() {
         while !code.contains_key(&pc) && code.len() < limit && (mem.ok(pc & !1, 2) || pc == start) {
-            let i = decode(pc, st, &rd);
+            let i = decode(pc, st, rd);
             let x = Ins { pc, it: st, i };
             let next = pc.wrapping_add(i.len as u32);
             let end = ends(&i.op) || matches!(i.op, Op::Vmsr { .. });

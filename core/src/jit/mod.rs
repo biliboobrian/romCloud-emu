@@ -15,6 +15,7 @@ use cranelift_codegen::isa::OwnedTargetIsa;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 
+pub mod ahead;
 mod exec;
 pub mod kept;
 pub use exec::ExecMemory;

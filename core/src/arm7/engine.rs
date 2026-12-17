@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use super::decode::{M, V};
 use super::recomp::{self, Mode};
 use super::*;
+use crate::jit::ahead::{Ahead, Live};
 use crate::jit::{hash, kept, Jit};
 
 /// Code gardé, par clé et empreinte.
@@ -32,6 +33,8 @@ pub struct Engine {
     pub mismatches: u64,
     pub report: Vec<String>,
     pub compiled: u64,
+    /// Traduction d'avance (`start_ahead`).
+    pub ahead: Option<Ahead<super::ahead::Code>>,
     pub translated: u64,
     pub compile_time: f64,
 }
@@ -155,6 +158,7 @@ impl Engine {
             mismatches: 0,
             report: Vec::new(),
             compiled: 0,
+            ahead: None,
             translated: 0,
             compile_time: 0.0,
         };
@@ -173,6 +177,20 @@ impl Engine {
         self.regions.clear();
     }
 
+    /// Régions traduites d'avance par d'autres fils ; `text` : où chercher des fonctions. Au premier lancement du jeu,
+    /// tout son programme est traduit sans attendre qu'il s'en serve.
+    ///
+    /// # Safety
+    /// La mémoire de la console reste en place tant que ce moteur existe.
+    pub unsafe fn start_ahead(&mut self, text: std::ops::Range<u32>) {
+        let mem = self.cpu.mem;
+        let code = super::ahead::Code { mem, ram: unsafe { Live::new(mem.ram, mem.size) }, text: text.clone(), isa: self.jit.isa.clone() };
+        self.ahead = Ahead::new(code, self.by_hash.keys().copied());
+        if let Some(a) = self.ahead.as_ref().filter(|_| self.by_hash.len() < 1000) {
+            a.kick((text.start, 0, false));
+        }
+    }
+
     fn mode(&self) -> Mode {
         Mode { soft: self.cpu.s.fpscr & recomp::SOFT_BITS != 0, verify: self.verify, base: self.cpu.mem.base, size: self.cpu.mem.size }
     }
@@ -184,8 +202,14 @@ impl Engine {
         if let Some(&f) = self.by_hash.get(&k) {
             return Ok(f);
         }
-        let func = recomp::build(&*self.jit.isa, &region, mode);
-        let (f, bytes) = self.jit.compile_code(0, func)?;
+        let ready = match &mut self.ahead {
+            Some(a) if !mode.verify => a.take((pc, it, mode.soft), &k),
+            _ => None,
+        };
+        let (f, bytes) = match ready {
+            Some(b) => (self.jit.place(&b)?, b),
+            None => self.jit.compile_code(0, recomp::build(&*self.jit.isa, &region, mode))?,
+        };
         if !mode.verify {
             self.code.add(|m| drop(m.insert(k, bytes.into())));
         }

@@ -46,6 +46,7 @@ impl GameCube {
             let data = std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?;
             let mut m = GameCube::machine(None, false, dir)?;
             m.boot_file(&data)?;
+            m.start_ahead();
             return Ok(m);
         }
         let mut disc = disc::Disc::open(path)?;
@@ -58,6 +59,7 @@ impl GameCube {
         let mut m = GameCube::machine(Some(disc), pal, dir)?;
         m.title = String::from_utf8_lossy(&h[0x20..0x60]).trim_end_matches('\0').to_string();
         m.boot_disc()?;
+        m.start_ahead();
         if let Ok(v) = std::env::var("GC_DISC") {
             let f: Vec<&str> = v.split(',').collect();
             let n = |i: usize| usize::from_str_radix(f[i], 16).unwrap();
@@ -93,6 +95,11 @@ impl GameCube {
         let height = if pal { 576 } else { 480 };
         let fps = if pal { 50.0 } else { 60000.0 / 1001.0 };
         Ok(Box::new(GameCube { engine, hw, dir: dir.map(Path::to_path_buf), title: String::new(), height, frame: vec![0xFF00_0000; WIDTH * height], frames: 0, error: None, fps, view: None }))
+    }
+
+    fn start_ahead(&mut self) {
+        // SAFETY : `engine` est le premier champ de la machine, donc détruit avant la mémoire.
+        unsafe { self.engine.start_ahead(0x3000..RAM_SIZE) }
     }
 
     /// Avance d'un champ vidéo.
@@ -280,8 +287,8 @@ impl Machine for GameCube {
         let (e, h) = (&self.engine, &self.hw);
         let s = &h.gx.stats;
         let mut o = format!(
-            "{} : {} régions traduites ({} instructions, {:.1} s), {} du cache, {} blocs lents, {} attentes passées ; GX : {} dessins, {} sommets, {} triangles, {} copies, {} programmes TEV, {} textures ; sommets {:.2} s, dessin {:.2} s, copies {:.2} s",
-            self.title, e.compiled, e.translated, e.compile_time, e.loaded, e.cpu.slow_ops, e.cpu.yields_skipped + e.waits_skipped, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
+            "{} : {} régions traduites ({} instructions, {:.2} s, d'avance {:?}), {} du cache, {} blocs lents, {} attentes passées ; GX : {} dessins, {} sommets, {} triangles, {} copies, {} programmes TEV, {} textures ; sommets {:.2} s, dessin {:.2} s, copies {:.2} s",
+            self.title, e.compiled, e.translated, e.compile_time, e.ahead.as_ref().map(|a| a.stats), e.loaded, e.cpu.slow_ops, e.cpu.yields_skipped + e.waits_skipped, s.draws, s.vertices, s.triangles, s.copies, h.gx.back.programs().len(), h.gx.textures.decoded, s.t_parse, s.t_raster, s.t_copy
         );
         if let Some(r) = &h.gx.gpu {
             o += &format!("\nGX sur le processeur graphique : {}", r.report());

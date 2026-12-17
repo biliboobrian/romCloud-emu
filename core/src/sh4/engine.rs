@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::cpu::*;
 use super::decode::decode;
 use super::recomp::{self, Code, Mode};
+use crate::jit::ahead::{Ahead, Live};
 use crate::jit::{hash, kept, Jit};
 
 type Tramp = unsafe extern "C" fn(*mut Cpu, usize, u32);
@@ -50,6 +51,8 @@ pub struct Engine {
     pub checked: u64,
     pub report: Vec<String>,
     pub translated: u64,
+    /// Traduction d'avance (`start_ahead`).
+    pub ahead: Option<Ahead<super::ahead::Code>>,
     pub instructions: u64,
     pub compile_time: f64,
     pub invalidated: u64,
@@ -260,6 +263,7 @@ impl Engine {
             checked: 0,
             report: Vec::new(),
             translated: 0,
+            ahead: None,
             instructions: 0,
             compile_time: 0.0,
             invalidated: 0,
@@ -306,6 +310,21 @@ impl Engine {
         h[recomp::H_STORE] = if on { h_store_log as *const () as usize } else { h_store as *const () as usize };
         h[recomp::H_PREF] = if on { h_pref_log as *const () as usize } else { h_pref as *const () as usize };
         self.forget_all();
+    }
+
+    /// Régions de la mémoire vive traduites d'avance par d'autres fils. Au premier lancement du jeu, tout son programme
+    /// est traduit sans attendre qu'il s'en serve.
+    ///
+    /// # Safety
+    /// La mémoire de la console reste en place tant que ce moteur existe.
+    pub unsafe fn start_ahead(&mut self) {
+        let pc = self.cpu.s.pc;
+        let mode = Mode { special: false, ..self.mode(pc) };
+        let code = super::ahead::Code { ram: unsafe { Live::new(self.cpu.ram, RAM_SIZE as u32) }, isa: self.jit.isa.clone(), mode: std::sync::Mutex::new(mode), segment: (pc & 0xE000_0000).into() };
+        self.ahead = Ahead::new(code, self.by_hash.keys().copied());
+        if let Some(a) = self.ahead.as_ref().filter(|_| self.by_hash.len() < 1000) {
+            a.kick((pc, mode));
+        }
     }
 
     pub fn forget_all(&mut self) {
@@ -367,8 +386,18 @@ impl Engine {
         if let Some(&p) = self.by_hash.get(&key) {
             return Ok((p, region));
         }
-        let func = recomp::build(&*self.jit.isa, f, &region, mode);
-        let (p, bytes) = self.jit.compile_code(0, func)?;
+        let ready = match &mut self.ahead {
+            Some(a) if !mode.verify && !mode.special && self.limit == 0 && pc & 0x1C00_0000 == 0x0C00_0000 => {
+                *a.guest().mode.lock().unwrap() = mode;
+                a.guest().segment.store(pc & 0xE000_0000, std::sync::atomic::Ordering::Relaxed);
+                a.take((pc, mode), &key)
+            }
+            _ => None,
+        };
+        let (p, bytes) = match ready {
+            Some(b) => (self.jit.place(&b)?, b),
+            None => self.jit.compile_code(0, recomp::build(&*self.jit.isa, f, &region, mode))?,
+        };
         if !mode.verify && self.limit == 0 {
             self.code.add(|m| drop(m.insert(key, bytes.into())));
         }

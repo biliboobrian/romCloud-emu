@@ -86,6 +86,49 @@ pub struct Built {
     pub sse: bool,
 }
 
+/// Ce qui identifie une région, sans la traduire (voir `Built`), et les adresses où elle mène.
+pub struct Shape {
+    pub ranges: Vec<(u32, u32)>,
+    pub insns: usize,
+    pub x87: bool,
+    pub sse: bool,
+    pub exits: Vec<u32>,
+}
+
+pub fn shape(fetch: &mut dyn FnMut(u32) -> R<Insn>, start: u32) -> Option<Shape> {
+    let bbs = discover(fetch, start, MAX_INSNS);
+    if bbs.is_empty() {
+        return None;
+    }
+    let all = || bbs.iter().flat_map(|b| &b.insns);
+    let mut exits: Vec<u32> = Vec::new();
+    for b in &bbs {
+        exits.extend(&b.succ);
+        let Some((pc, i)) = b.insns.last() else { continue };
+        if b.succ.is_empty() {
+            match i.op {
+                0xE8 => exits.extend([target(i, *pc), b.next]),
+                // RET, IRET, JMP indirect.
+                0xC2 | 0xC3 | 0xCA | 0xCB | 0xCF => {}
+                0xFF if matches!(i.reg(), 4 | 5) => {}
+                _ => exits.push(b.next),
+            }
+        }
+    }
+    exits.retain(|t| !bbs.iter().any(|b| b.start == *t));
+    exits.sort_unstable();
+    exits.dedup();
+    Some(Shape { ranges: ranges(&bbs), insns: all().count(), x87: all().any(|(_, i)| is_x87(i) || is_mmx(i)), sse: all().any(|(_, i)| is_sse(i)), exits })
+}
+
+fn ranges(bbs: &[Bb]) -> Vec<(u32, u32)> {
+    let one = |b: &Bb| {
+        let (s, (l, i)) = (b.insns.first()?.0, b.insns.last()?);
+        Some((s, l.wrapping_add(i.len as u32).wrapping_sub(s)))
+    };
+    bbs.iter().filter_map(one).collect()
+}
+
 pub fn block_sig() -> Signature {
     let mut s = Signature::new(CallConv::Tail);
     s.params.push(AbiParam::new(I64));
@@ -747,13 +790,7 @@ pub fn build(isa: &dyn TargetIsa, fetch: &mut dyn FnMut(u32) -> R<Insn>, start: 
     let mut b = e.b;
     b.seal_all_blocks();
     b.finalize(isa.frontend_config());
-    let mut ranges: Vec<(u32, u32)> = Vec::new();
-    for bb in &bbs {
-        if let (Some((s, _)), Some((l, i))) = (bb.insns.first(), bb.insns.last()) {
-            ranges.push((*s, l.wrapping_add(i.len as u32).wrapping_sub(*s)));
-        }
-    }
-    Some(Built { func, insns: n_insns, ranges, x87, sse })
+    Some(Built { func, insns: n_insns, ranges: ranges(&bbs), x87, sse })
 }
 
 fn may_write_flags(i: &Insn) -> bool {

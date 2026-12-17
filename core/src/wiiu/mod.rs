@@ -96,6 +96,8 @@ impl WiiU {
             first.push((f, [p, p + 4, p + 8]));
         }
         os.start_main(first);
+        // SAFETY : `engine` est le premier champ de la machine, donc détruit avant la mémoire.
+        unsafe { engine.start_ahead(mem::CODE..os.ld.code_next.clamp(mem::CODE, mem::CODE + mem::CODE_LEN)) };
         Ok(Box::new(WiiU { engine, os, frame: vec![0xFF00_0000; WIDTH * HEIGHT], error: None }))
     }
 
@@ -217,7 +219,7 @@ impl Machine for WiiU {
     }
     fn stats(&self) -> String {
         let (e, o) = (&self.engine, &self.os);
-        let mut s = format!("{} : {} régions traduites ({} instructions, {:.1} s), {} du cache, {} appels du système, {} instructions lentes", o.fs.title(), e.compiled, e.translated, e.compile_time, e.loaded, o.calls, e.cpu.slow_ops.saturating_sub(o.calls));
+        let mut s = format!("{} : {} régions traduites ({} instructions, {:.2} s, d'avance {:?}), {} du cache, {} appels du système, {} instructions lentes", o.fs.title(), e.compiled, e.translated, e.compile_time, e.ahead.as_ref().map(|a| a.stats), e.loaded, o.calls, e.cpu.slow_ops.saturating_sub(o.calls));
         s += &o.gx.describe();
         s += &format!(" ; son : {} pas, {} pas de voix", o.ax.ticks, o.ax.played);
         if let Some(x) = &o.exited {

@@ -101,8 +101,9 @@ impl Device for Bus {
 }
 
 pub struct Xbox {
-    pub cpu: Box<Cpu>,
+    /// (Avant `cpu`, dont il lit la mémoire par d'autres fils.)
     pub eng: Engine,
+    pub cpu: Box<Cpu>,
     pub k: Kernel,
     nv: Rc<RefCell<nv2a::Nv2a>>,
     ac: Rc<RefCell<ac97::Ac97>>,
@@ -191,6 +192,10 @@ impl Xbox {
             }
         }
         x.load(&format!("\\Device\\CdRom0\\{name}"))?;
+        let text = x.k.xbe.sections.iter().filter(|s| s.flags & 4 != 0).map(|s| s.vaddr..s.vaddr.saturating_add(s.vsize)).collect();
+        let entry = x.k.xbe.entry;
+        // SAFETY : `eng` est détruit avant `cpu`.
+        unsafe { x.eng.start_ahead(&x.cpu, text, entry) };
         Ok(x)
     }
 

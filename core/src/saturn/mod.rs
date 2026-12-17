@@ -8,6 +8,7 @@ use crate::jit::Jit;
 use crate::psx::disc::{self, Disc};
 use crate::system::{Machine, SystemInfo};
 
+pub mod ahead;
 pub mod cdb;
 pub mod code;
 pub mod gpu;
@@ -713,6 +714,7 @@ impl Saturn {
                 sys.backup[..0x8000].copy_from_slice(&b);
             }
         }
+        sys.start_ahead();
         Ok(Box::new(Saturn { sys, dir: dir.map(Path::to_path_buf), discs, current: 0, shot: vec![0xFF00_0000; 320 * 224], size: (320, 224), title }))
     }
 }
@@ -782,11 +784,12 @@ impl Machine for Saturn {
             println!("SCU IMS {:08X} IST {:08X} DMA {:X?} T0 {} T1 {} mode {:X}", s.scu.ims, s.scu.ist, s.scu.dma, s.scu.t0c, s.scu.t1s, s.scu.t1md);
         }
         format!(
-            "{} : SH-2 {} et {} blocs exécutés, {} traduits, {} relus, {} oublis ; maître {:08X}, esclave {:08X} ({}), 68000 {:06X} {} ; VDP1 {} dessins {} commandes {} points ; VDP2 {} lignes en {} fois ; DMA {} ; {} secteurs{}",
+            "{} : SH-2 {} et {} blocs exécutés, {} traduits, d'avance {:?}, {} relus, {} oublis ; maître {:08X}, esclave {:08X} ({}), 68000 {:06X} {} ; VDP1 {} dessins {} commandes {} points ; VDP2 {} lignes en {} fois ; DMA {} ; {} secteurs{}",
             self.title,
             s.cpus[0].blocks_run,
             s.cpus[1].blocks_run,
             s.code.jit.compiled,
+            s.code.ahead.as_ref().map(|a| a.stats),
             s.code.loaded,
             s.code.invalidations,
             s.cpus[0].pc,

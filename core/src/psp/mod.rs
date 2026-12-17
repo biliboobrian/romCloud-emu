@@ -197,7 +197,7 @@ impl Psp {
         // Premier lancement du jeu : tout son programme est traduit sans attendre qu'il s'en serve.
         if p.e.blocks() < 1000 {
             if let Some(a) = &p.e.ahead {
-                a.kick(p.e.cpu.s.pc);
+                a.kick((p.e.cpu.s.pc, false));
             }
         }
         Ok(p)

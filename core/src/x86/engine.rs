@@ -2,12 +2,13 @@
 //! par jeu (régions retrouvées par le contenu de leur code), vérification contre l'interpréteur.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::interp;
 use super::mem::Log;
 use super::recomp::{self, Mode};
 use super::*;
+use crate::jit::ahead::{Ahead, Live};
 use crate::jit::kept::Kept;
 use crate::jit::{hash_fast, BlockFn, Jit};
 
@@ -20,6 +21,30 @@ pub enum Event {
     Hle(u32),
     /// Exception du processeur (numéro), `eip` sur l'instruction.
     Fault(u32),
+}
+
+/// Empreinte du contenu d'étendues de code.
+pub fn hash_of(ranges: &[(u32, u32)], byte: impl Fn(u32) -> Option<u8>) -> Option<u64> {
+    let mut data = Vec::new();
+    for &(s, l) in ranges {
+        data.extend_from_slice(&l.to_le_bytes());
+        for k in 0..l {
+            data.push(byte(s.wrapping_add(k))?);
+        }
+    }
+    Some(hash_fast(&data))
+}
+/// Empreinte des blocs de `ranges` qui sont dans `sites`.
+pub fn sites_of(ranges: &[(u32, u32)], sites: &HashSet<u32>) -> u32 {
+    let mut h = 0u32;
+    for &(s, l) in ranges {
+        for b in s >> 8..=s.wrapping_add(l.max(1) - 1) >> 8 {
+            if sites.contains(&b) {
+                h = (h ^ b).wrapping_mul(0x0100_0193);
+            }
+        }
+    }
+    h
 }
 
 struct Region {
@@ -77,6 +102,8 @@ pub struct Engine {
     cache: Kept<Cache>,
     cache_path: Option<PathBuf>,
     cache_tag: u64,
+    /// Traduction d'avance (`start_ahead`).
+    pub ahead: Option<Ahead<super::ahead::Code>>,
     pub no_chain: bool,
     /// Essais : toutes les instructions x87 (SSE) par les routines exactes.
     pub force_slow: bool,
@@ -285,12 +312,35 @@ impl Engine {
             }),
             cache_path: path,
             cache_tag,
+            ahead: None,
             no_chain: false,
             force_slow: false,
         };
         cpu.fast = e.fast.as_ptr();
         e.load_cache();
         Ok(e)
+    }
+
+    /// Régions traduites d'avance par d'autres fils ; `text` : sections de code, où chercher des fonctions. Au premier
+    /// lancement du jeu, tout son programme est traduit sans attendre qu'il s'en serve.
+    ///
+    /// # Safety
+    /// La mémoire de `c` reste en place tant que ce moteur existe.
+    pub unsafe fn start_ahead(&mut self, c: &Cpu, text: Vec<std::ops::Range<u32>>, entry: u32) {
+        let mode = Mode { fslow: self.force_slow, sslow: self.force_slow, ..Mode::of(c) };
+        let m = &c.mem;
+        let (ram, pages) = unsafe { (Live::new(m.ram.as_ptr(), m.ram.len() as u32), Live::new(m.pt.as_ptr() as *const u8, 4 * m.pt.len() as u32)) };
+        let code = super::ahead::Code { ram, pages, text, hle: self.hle.clone(), isa: self.jit.isa.clone(), sites: Mutex::new(Arc::new(self.sites.clone())), mode: Mutex::new(mode) };
+        let known: Vec<super::ahead::Key> = {
+            let g = self.cache.get();
+            let one = |eip: u32, s: &Saved| (eip, s.key, s.ranges.iter().map(|r| (eip.wrapping_add(r.0), r.1)).collect(), s.sites, u64::from_le_bytes(s.code[s.code.len() - 8..].try_into().unwrap()));
+            g.regions.iter().flat_map(|(k, v)| v.iter().map(move |s| one(k.0, s))).collect()
+        };
+        let first = known.len() < 1000;
+        self.ahead = Ahead::new(code, known.into_iter());
+        if let Some(a) = self.ahead.as_ref().filter(|_| first) {
+            a.kick((entry, mode));
+        }
     }
 
     /// Vérification : aucun accès direct, chaque écriture est notée.
@@ -300,7 +350,7 @@ impl Engine {
     }
 
     pub fn stats(&self) -> String {
-        format!("x86 : {} régions traduites, {} reprises du cache, {} sorties lentes FPU, {} accès hors voie directe, {} écritures sur du code, traduction {} ms", self.compiled, self.loaded, self.slow_exits, self.mem_exits, self.smc_exits, self.compile_ns / 1_000_000)
+        format!("x86 : {} régions traduites, {} reprises du cache, {} sorties lentes FPU, {} accès hors voie directe, {} écritures sur du code, traduction {} ms, d'avance {:?}", self.compiled, self.loaded, self.slow_exits, self.mem_exits, self.smc_exits, self.compile_ns / 1_000_000, self.ahead.as_ref().map(|a| a.stats))
     }
 
     fn mode(&self, c: &Cpu, eip: u32) -> Mode {
@@ -341,7 +391,7 @@ impl Engine {
         let s = Mode { fslow: false, top: 0, ctl: 0, ..mode }.key();
         [mode.key() | 0x400, x | 0x800, s | 0xC00]
     }
-    fn key_for(mode: Mode, x87: bool, sse: bool) -> u32 {
+    pub fn key_for(mode: Mode, x87: bool, sse: bool) -> u32 {
         if mode.single {
             return Self::keys(mode)[0];
         }
@@ -362,24 +412,39 @@ impl Engine {
             }
         }
         let t = std::time::Instant::now();
+        let ready = self.from_ahead(c, eip, mode);
         let isa: *const dyn cranelift_codegen::isa::TargetIsa = &*self.jit.isa;
         // SAFETY : `isa` vit autant que `jit` ; `build` ne touche pas au moteur.
         // Une région ne traverse pas la zone des routines du système.
         let hle = self.hle.clone();
         let mut fetch = |pc: u32| if hle.contains(&pc) { Err(Stop::Fault(EXC_PF)) } else { c.fetch(pc) };
-        let built = recomp::build(unsafe { &*isa }, &mut fetch, eip, mode, &self.sites, self.verify).ok_or(Stop::Fault(EXC_UD))?;
-        let (f, code) = match self.jit.compile_code(0xFFFF_FFFE, built.func) {
-            Ok(x) => x,
-            Err(e) => panic!("région {eip:08x} non traduite : {e}"),
+        let (f, code, key, ranges, insns) = match ready.and_then(|(k, code)| Some((self.jit.place(&code).ok()?, k, code))) {
+            Some((f, k, code)) => {
+                let n = recomp::shape(&mut fetch, eip).map_or(0, |s| s.insns);
+                (f, code, k.1, k.2.to_vec(), n)
+            }
+            None => {
+                let built = recomp::build(unsafe { &*isa }, &mut fetch, eip, mode, &self.sites, self.verify).ok_or(Stop::Fault(EXC_UD))?;
+                let (f, code) = match self.jit.compile_code(0xFFFF_FFFE, built.func) {
+                    Ok(x) => x,
+                    Err(e) => panic!("région {eip:08x} non traduite : {e}"),
+                };
+                let key = Self::key_for(mode, built.x87, built.sse);
+                if let Some(a) = self.ahead.as_ref().filter(|_| !mode.single && !self.verify) {
+                    if let Some(h) = self.content_hash(c, &built.ranges) {
+                        a.known((eip, key, built.ranges.clone().into(), self.sites_of(&built.ranges), h));
+                    }
+                }
+                (f, code, key, built.ranges, built.insns)
+            }
         };
         self.compile_ns += t.elapsed().as_nanos() as u64;
         self.compiled += 1;
-        let key = Self::key_for(mode, built.x87, built.sse);
-        let r = self.install(c, eip, key, f as usize, &built.ranges, built.insns as u32);
+        let r = self.install(c, eip, key, f as usize, &ranges, insns as u32);
         if !mode.single && self.cache_path.is_some() {
-            if let Some(h) = self.content_hash(c, &built.ranges) {
-                let sites = self.sites_of(&built.ranges);
-                let rel: Vec<(u32, u32)> = built.ranges.iter().map(|&(s, l)| (s.wrapping_sub(eip), l)).collect();
+            if let Some(h) = self.content_hash(c, &ranges) {
+                let sites = self.sites_of(&ranges);
+                let rel: Vec<(u32, u32)> = ranges.iter().map(|&(s, l)| (s.wrapping_sub(eip), l)).collect();
                 let mut code = code;
                 code.extend_from_slice(&h.to_le_bytes());
                 self.cache.add(|m| {
@@ -420,27 +485,24 @@ impl Engine {
     }
 
     fn content_hash(&self, c: &mut Cpu, ranges: &[(u32, u32)]) -> Option<u64> {
-        let mut data = Vec::new();
-        for &(s, l) in ranges {
-            data.extend_from_slice(&l.to_le_bytes());
-            for k in 0..l {
-                data.push(c.mem.ram[c.mem.phys(s.wrapping_add(k))? as usize]);
-            }
-        }
-        Some(hash_fast(&data))
+        hash_of(ranges, |a| c.mem.phys(a).map(|p| c.mem.ram[p as usize]))
     }
 
     /// Empreinte des blocs de `ranges` dont les accès passent par des routines.
     fn sites_of(&self, ranges: &[(u32, u32)]) -> u32 {
-        let mut h = 0u32;
-        for &(s, l) in ranges {
-            for b in s >> 8..=s.wrapping_add(l.max(1) - 1) >> 8 {
-                if self.sites.contains(&b) {
-                    h = (h ^ b).wrapping_mul(0x0100_0193);
-                }
-            }
-        }
-        h
+        sites_of(ranges, &self.sites)
+    }
+
+    /// Région traduite d'avance par un autre fil, si elle est prête et que son contenu est bien celui de la mémoire.
+    fn from_ahead(&mut self, c: &mut Cpu, eip: u32, mode: Mode) -> Option<(super::ahead::Key, Vec<u8>)> {
+        let a = self.ahead.as_mut().filter(|_| !mode.single && !self.verify)?;
+        *a.guest().mode.lock().unwrap() = mode;
+        let (keys, sites) = (Self::keys(mode), &self.sites);
+        // (Le plus souvent, la région ne dépend pas de la FPU : la variante explorée peut être une autre.)
+        let base = Mode { top: 0, ..mode };
+        a.take_if(&[(eip, mode), (eip, base)], |k| {
+            (k.1 == 0xFFFF || keys.contains(&k.1)) && k.3 == sites_of(&k.2, sites) && hash_of(&k.2, |a| c.mem.phys(a).map(|p| c.mem.ram[p as usize])) == Some(k.4)
+        })
     }
 
     fn from_cache(&mut self, c: &mut Cpu, eip: u32, mode: Mode) -> Option<usize> {
@@ -728,6 +790,9 @@ impl Engine {
     fn add_site(&mut self, c: &mut Cpu, at: u32) {
         self.sites.insert(at >> 8);
         self.cache.get().sites.insert(at >> 8);
+        if let Some(a) = &self.ahead {
+            *a.guest().sites.lock().unwrap() = Arc::new(self.sites.clone());
+        }
         if let Some(p) = c.mem.phys(at) {
             c.mem.dirty.push((p >> 12, 1 << ((p >> 6) & 63)));
             self.flush_dirty(c);

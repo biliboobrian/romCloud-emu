@@ -6,6 +6,7 @@
 //!
 //! Indépendant de `arm` (ARMv4T/v5TE) : réutilisable par toute console à cœur ARMv7.
 
+pub mod ahead;
 pub mod decode;
 pub mod engine;
 pub mod interp;

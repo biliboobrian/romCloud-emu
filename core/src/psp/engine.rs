@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::cpu::*;
 use super::recomp::{self, Mode};
 use super::vfpu;
+use crate::jit::ahead::{Ahead, Live};
 use crate::jit::{hash, kept, Jit};
 
 /// Durée du suivi des drapeaux de FCR31 après un accès (instructions).
@@ -39,7 +40,7 @@ pub struct Engine {
     pub translated: u64,
     pub compile_time: f64,
     /// Traduction d'avance (`start_ahead`).
-    pub ahead: Option<super::ahead::Ahead>,
+    pub ahead: Option<Ahead<super::ahead::Code>>,
 }
 
 unsafe extern "C" fn h_load(c: *mut Cpu, a: u32, kind: u32) -> u32 {
@@ -189,14 +190,14 @@ impl Engine {
         Ok(e)
     }
 
-    /// Régions traduites d'avance par d'autres fils (PSP_AHEAD=0 : non).
+    /// Régions traduites d'avance par d'autres fils (JIT_AHEAD=0 : non).
     ///
     /// # Safety
     /// La mémoire de la console reste en place tant que ce moteur existe.
     pub unsafe fn start_ahead(&mut self) {
-        if std::env::var("PSP_AHEAD").as_deref() != Ok("0") {
-            self.ahead = Some(unsafe { super::ahead::Ahead::new(&self.jit.isa, &self.cpu.mem, self.by_hash.keys().copied()) });
-        }
+        let m = &self.cpu.mem;
+        let code = super::ahead::Code { ram: unsafe { Live::new(m.ram, m.ram_size) }, isa: self.jit.isa.clone() };
+        self.ahead = Ahead::new(code, self.by_hash.keys().copied());
     }
 
     /// Variante où la FPU passe par le runtime : arrondi ou FS de FCR31, ou drapeaux suivis. Le suivi
@@ -256,7 +257,7 @@ impl Engine {
             return Ok(f);
         }
         let ready = match &mut self.ahead {
-            Some(a) if !mode.verify => a.take(key, mode.fpu_soft, &region.exits(&self.cpu.mem)),
+            Some(a) if !mode.verify => a.take((pc, mode.fpu_soft), &key),
             _ => None,
         };
         let (f, bytes) = match ready {

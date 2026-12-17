@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::recomp::{self, Mode};
 use super::*;
+use crate::jit::ahead::{Ahead, Live};
 use crate::jit::{hash, kept, Jit};
 
 type RegionFn = unsafe extern "C" fn(*mut Cpu, usize);
@@ -25,6 +26,8 @@ pub struct Engine {
     pub checked: u64,
     pub report: Vec<String>,
     pub compiled: u64,
+    /// Traduction d'avance (`start_ahead`).
+    pub ahead: Option<Ahead<super::ahead::Code>>,
     /// Attentes (`waiting`) : par adresse (adresse, passages, échecs), tours passés, tampons.
     waits: [(u32, i32, u32); 64],
     pub waits_skipped: u64,
@@ -150,6 +153,7 @@ impl Engine {
             checked: 0,
             report: Vec::new(),
             compiled: 0,
+            ahead: None,
             waits: [(0, 0, 0); 64],
             waits_skipped: 0,
             wait_log: Vec::new(),
@@ -169,11 +173,31 @@ impl Engine {
         self.cpu.code.clear();
     }
 
+    fn mode(&self) -> Mode {
+        let c = &*self.cpu;
+        Mode { index: recomp::mode_index(c), verify: self.verify, faults: c.faults, cpi: c.cfg.cpi, paired: c.cfg.paired, yield_idle: c.cfg.yield_idle, gqr: c.gqr }
+    }
+
+    /// Régions traduites d'avance par d'autres fils ; `text` : où chercher des fonctions (adresses physiques). Au
+    /// premier lancement du jeu, tout son programme est traduit sans attendre qu'il s'en serve.
+    ///
+    /// # Safety
+    /// La mémoire de la console reste en place tant que ce moteur existe.
+    pub unsafe fn start_ahead(&mut self, text: std::ops::Range<u32>) {
+        let areas = self.cpu.areas.iter().map(|a| (a.pa, unsafe { Live::new(a.ptr, a.len) })).collect();
+        let mode = self.mode();
+        let code = super::ahead::Code { areas, text, isa: self.jit.isa.clone(), mode: std::sync::Mutex::new(mode) };
+        self.ahead = Ahead::new(code, self.by_hash.keys().copied());
+        if let Some(a) = self.ahead.as_ref().filter(|_| self.by_hash.len() < 1000) {
+            a.kick((self.cpu.s.pc, mode));
+        }
+    }
+
     fn translate(&mut self, pc: u32) -> Result<usize, String> {
         let t = std::time::Instant::now();
+        let mode = self.mode();
+        let index = mode.index;
         let c = &mut *self.cpu;
-        let index = recomp::mode_index(c);
-        let mode = Mode { index, verify: self.verify, faults: c.faults, cpi: c.cfg.cpi, paired: c.cfg.paired, yield_idle: c.cfg.yield_idle, gqr: c.gqr };
         let region = recomp::discover(&mut |a| c.fetch(a).ok(), pc, mode);
         if region.instructions == 0 {
             return Ok(0);
@@ -182,8 +206,17 @@ impl Engine {
         let f = match self.by_hash.get(&key) {
             Some(&f) => f,
             None => {
-                let func = recomp::build(&*self.jit.isa, &region, mode);
-                let (f, bytes) = self.jit.compile_code(0, func)?;
+                let ready = match &mut self.ahead {
+                    Some(a) if !self.verify => {
+                        *a.guest().mode.lock().unwrap() = mode;
+                        a.take((pc, mode), &key)
+                    }
+                    _ => None,
+                };
+                let (f, bytes) = match ready {
+                    Some(b) => (self.jit.place(&b)?, b),
+                    None => self.jit.compile_code(0, recomp::build(&*self.jit.isa, &region, mode))?,
+                };
                 if !self.verify {
                     self.code.add(|m| drop(m.insert(key, bytes.into())));
                 }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::sh2::{Ref, RefBus, Sh2};
 use super::sh2_recomp as recomp;
 use super::Sys;
+use crate::jit::ahead::{Ahead, Live};
 use crate::jit::kept::Kept;
 use crate::jit::{BlockFn, Jit};
 
@@ -34,6 +35,8 @@ pub struct Code {
     saved: Kept<Vec<Arc<Entry>>>,
     pub invalidations: u64,
     pub loaded: usize,
+    /// Traduction d'avance (`Sys::start_ahead`).
+    pub ahead: Option<Ahead<super::ahead::Code>>,
 }
 
 /// Zone surveillée d'une adresse physique : (zone, décalage, adresse physique ramenée).
@@ -66,7 +69,7 @@ impl Code {
             }
             out
         });
-        let mut c = Code { jit, live: HashMap::new(), known: HashMap::new(), pages: HashMap::new(), lines: [vec![0; 0x8000], vec![0; 0x8000], vec![0; 0x2_0000]], file, hash, saved, invalidations: 0, loaded: 0 };
+        let mut c = Code { jit, live: HashMap::new(), known: HashMap::new(), pages: HashMap::new(), lines: [vec![0; 0x8000], vec![0; 0x8000], vec![0; 0x2_0000]], file, hash, saved, invalidations: 0, loaded: 0, ahead: None };
         c.load();
         c
     }
@@ -108,7 +111,42 @@ impl Code {
     }
 }
 
+/// Empreinte d'un bloc et de ses littéraux.
+pub fn code_hash(code: &dyn Fn(u32) -> u16, pc: u32, end: u32, lits: &[(u32, u32)]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    let mut one = |a: u32| {
+        h = (h ^ code(a) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
+    };
+    let mut a = pc;
+    while a < end {
+        one(a);
+        a += 2;
+    }
+    for &(l, n) in lits {
+        for k in 0..n / 2 {
+            one(l.wrapping_add(2 * k));
+        }
+    }
+    h
+}
+
 impl Sys {
+    /// Blocs des mémoires de travail traduits d'avance par d'autres fils. Au premier lancement du jeu, tout son
+    /// programme est traduit sans attendre qu'il s'en serve.
+    pub fn start_ahead(&mut self) {
+        let live = |m: &[u8]| {
+            // SAFETY : `code` est détruit avant ces mémoires, qui ne sont jamais remplacées.
+            unsafe { Live::new(m.as_ptr(), m.len() as u32) }
+        };
+        let code = super::ahead::Code { zones: [live(&self.hwram), live(&self.lwram), live(&self.cart)], isa: self.code.jit.isa.clone() };
+        let known: Vec<super::ahead::Key> = self.code.saved.get().iter().map(|e| (e.0, e.1, e.2.clone().into(), e.3)).collect();
+        let first = known.len() < 1000;
+        self.code.ahead = Ahead::new(code, known.into_iter());
+        if let Some(a) = self.code.ahead.as_ref().filter(|_| first) {
+            a.kick(0x0600_4000);
+        }
+    }
     /// Octet du programme, sans effet sur le matériel.
     pub fn code8(&self, cpu: usize, a: u32) -> u8 {
         let e = self.cpus[cpu.min(1)].reads[(a >> 12) as usize];
@@ -122,20 +160,7 @@ impl Sys {
         (self.code8(cpu, a) as u16) << 8 | self.code8(cpu, a.wrapping_add(1)) as u16
     }
     fn code_hash(&self, cpu: usize, pc: u32, end: u32, lits: &[(u32, u32)]) -> u64 {
-        let mut h = 0xCBF2_9CE4_8422_2325u64;
-        let mut a = pc;
-        while a < end {
-            h = (h ^ self.code16(cpu, a) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            h ^= h >> 29;
-            a += 2;
-        }
-        for &(l, n) in lits {
-            for k in 0..n / 2 {
-                h = (h ^ self.code16(cpu, l.wrapping_add(2 * k)) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                h ^= h >> 29;
-            }
-        }
-        h
+        code_hash(&|a| self.code16(cpu, a), pc, end, lits)
     }
     /// Bloc à exécuter en `c.pc` : repris d'après son contenu, ou traduit.
     pub fn block(&mut self, c: &mut Sh2) -> BlockFn {
@@ -161,19 +186,29 @@ impl Sys {
         let (f, end, literals) = match found {
             Some(x) => x,
             None => {
-                let b = recomp::build(&*self.code.jit.isa, &|a| self.code16(c.id, a), pc, recomp::MAX_INSTRUCTIONS);
-                let h = self.code_hash(c.id, pc, b.end, &b.literals);
-                let (f, bytes) = self.code.jit.compile_code(pc, b.func).unwrap_or_else(|e| panic!("bloc {pc:08X} non traduit : {e}"));
+                let mut ahead = self.code.ahead.take();
+                let ready = ahead.as_mut().filter(|_| tracked && !rom).and_then(|a| a.take_if(&[pc], |k| self.code_hash(c.id, pc, k.1, &k.2) == k.3));
+                let ready = ready.and_then(|(k, bytes)| Some((self.code.jit.place(&bytes).ok()?, bytes, k.1, k.2.to_vec(), k.3)));
+                let (f, bytes, end, literals, h) = ready.unwrap_or_else(|| {
+                    let b = recomp::build(&*self.code.jit.isa, &|a| self.code16(c.id, a), pc, recomp::MAX_INSTRUCTIONS);
+                    let h = self.code_hash(c.id, pc, b.end, &b.literals);
+                    let (f, bytes) = self.code.jit.compile_code(pc, b.func).unwrap_or_else(|e| panic!("bloc {pc:08X} non traduit : {e}"));
+                    if let Some(a) = ahead.as_ref().filter(|_| tracked && !rom) {
+                        a.known((pc, b.end, b.literals.clone().into(), h));
+                    }
+                    (f, bytes, b.end, b.literals, h)
+                });
+                self.code.ahead = ahead;
                 let list = self.code.known.entry(pc).or_default();
                 // Code sans cesse réécrit : les plus vieilles formes sont oubliées.
                 if list.len() >= 64 {
                     list.remove(0);
                 }
-                list.push(Known { end: b.end, literals: b.literals.clone(), hash: h, f });
+                list.push(Known { end, literals: literals.clone(), hash: h, f });
                 if self.code.file.is_some() && self.code.saved.get().len() < 60_000 {
-                    self.code.saved.add(|v| v.push(Arc::new((pc, b.end, b.literals.clone(), h, bytes))));
+                    self.code.saved.add(|v| v.push(Arc::new((pc, end, literals.clone(), h, bytes))));
                 }
-                (f, b.end, b.literals)
+                (f, end, literals)
             }
         };
         if tracked {

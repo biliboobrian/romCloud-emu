@@ -4,6 +4,7 @@
 //! - `interp` : entiers et système ; `fpu` (x87, 80 bits, sur `soft`) ; `simd` (MMX, SSE) ;
 //! - `recomp` : traduction en Cranelift ; `engine` : blocs, enchaînement, code réécrit, cache ;
 //! - `native` (essais, x86-64) : exécution des mêmes octets par le processeur du PC, en mode 32 bits.
+pub mod ahead;
 pub mod decode;
 pub mod engine;
 pub mod fpu;

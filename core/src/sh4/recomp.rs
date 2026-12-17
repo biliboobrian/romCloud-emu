@@ -150,6 +150,46 @@ pub trait Code {
     fn literal(&self, a: u32) -> Option<u32>;
 }
 
+impl Region {
+    /// Adresses connues où la région mène (et SZ) : sauts au-dehors, appels (aussi par un littéral chargé dans un
+    /// registre) et leur retour, suite d'une région coupée.
+    pub fn exits(&self, code: &dyn Code) -> Vec<(u32, bool)> {
+        let mut v = Vec::new();
+        let mut lit = [None; 16];
+        for b in &self.bbs {
+            let (mut pc, mut sz) = b.at;
+            for _ in 0..b.n {
+                let Some(i) = code.word(pc).map(decode) else { break };
+                match i.op {
+                    Op::MovLPc => lit[i.n as usize & 15] = code.literal((pc & !3).wrapping_add(4).wrapping_add(i.imm as u32) & !3),
+                    Op::Fschg => sz = !sz,
+                    _ => {}
+                }
+                pc = pc.wrapping_add(2);
+            }
+            let Some(p) = b.branch else {
+                v.push((pc, sz));
+                continue;
+            };
+            let Some(i) = code.word(p).map(decode) else { continue };
+            let reg = lit[i.n as usize & 15];
+            match i.op {
+                Op::Bsr => v.push((p.wrapping_add(4).wrapping_add(i.imm as u32), sz)),
+                Op::Jsr | Op::Jmp => v.extend(reg.map(|t| (t, sz))),
+                Op::Bsrf | Op::Braf => v.extend(reg.map(|t| (p.wrapping_add(4).wrapping_add(t), sz))),
+                _ => v.extend(static_target(&i, p).map(|t| (t, sz))),
+            }
+            if conditional(&i) || matches!(i.op, Op::Bsr | Op::Jsr | Op::Bsrf) {
+                v.push((p.wrapping_add(if i.delayed() { 4 } else { 2 }), sz));
+            }
+        }
+        v.retain(|t| !self.bbs.iter().any(|b| b.at == *t));
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+}
+
 fn static_target(i: &Ins, pc: u32) -> Option<u32> {
     match i.op {
         Op::Bt | Op::Bf | Op::Bts | Op::Bfs => Some(pc.wrapping_add(4).wrapping_add((i.imm * 2) as u32)),

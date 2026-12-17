@@ -305,6 +305,8 @@ impl Dc {
                 }
             }
         }
+        // SAFETY : `e` est le premier champ de la machine, donc détruit avant la mémoire.
+        unsafe { d.e.start_ahead() };
         Ok(d)
     }
 
@@ -677,7 +679,7 @@ impl Machine for Dc {
     fn stats(&self) -> String {
         let s = &self.e.cpu.s;
         let mut t = format!(
-            "Dreamcast « {} » : {} images, {} ; SH-4 pc {:08X} pr {:08X} sr {:08X}, {} régions ({} traduites, {} instructions, {:.2} s, {} invalidées, {} attentes passées) ; {} ; PVR {} dessins, {} triangles, scènes {:.2} s, attente {:.2} s, écriture {:.2} s, affichage {:.2} s ; total {:.2} s ; son {:.2} s ; disque {} Ko",
+            "Dreamcast « {} » : {} images, {} ; SH-4 pc {:08X} pr {:08X} sr {:08X}, {} régions ({} traduites, {} instructions, {:.2} s, d'avance {:?}, {} invalidées, {} attentes passées) ; {} ; PVR {} dessins, {} triangles, scènes {:.2} s, attente {:.2} s, écriture {:.2} s, affichage {:.2} s ; total {:.2} s ; son {:.2} s ; disque {} Ko",
             self.title,
             self.frames,
             if self.hle.on { "démarrage simulé" } else { "programme de la console" },
@@ -688,6 +690,7 @@ impl Machine for Dc {
             self.e.translated,
             self.e.instructions,
             self.e.compile_time,
+            self.e.ahead.as_ref().map(|a| a.stats),
             self.e.invalidated,
             self.e.waits_skipped,
             self.aica.stats(),

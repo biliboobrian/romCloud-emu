@@ -3,6 +3,7 @@
 //! - `fpu` : virgule flottante exacte en entiers ;
 //! - `interp` : interpréteur de référence (essais), dont les routines servent aussi aux instructions rares ;
 //! - `recomp` : traducteur ; `engine` : tables des régions, cache par jeu, vérification.
+pub mod ahead;
 pub mod engine;
 pub mod fpu;
 pub mod interp;
