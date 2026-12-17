@@ -45,7 +45,9 @@ pub struct GpuRaster {
     vram: wgpu::Buffer,
     draw_bgl: wgpu::BindGroupLayout,
     io_bgl: wgpu::BindGroupLayout,
-    draw_pipe: wgpu::ComputePipeline,
+    /// Programme de dessin de chaque résolution interne, fait au premier emploi.
+    draw_pipe: [Option<wgpu::ComputePipeline>; 5],
+    m_draw: wgpu::ShaderModule,
     present_pipe: wgpu::ComputePipeline,
     pack_pipe: wgpu::ComputePipeline,
     /// Tampons gardés : primitives, listes, données ; leur groupe de liaisons.
@@ -153,8 +155,8 @@ impl GpuRaster {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some(name), bind_group_layouts: &[Some(bgl)], ..Default::default() });
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(name), layout: Some(&layout), module, entry_point: Some(name), compilation_options: Default::default(), cache: cache.as_ref().map(|c| &c.0) })
         };
-        let (draw_pipe, present_pipe, pack_pipe) = (pipe("draw", &m_draw, &draw_bgl), pipe("present", &m_io, &io_bgl), pipe("pack", &m_io, &io_bgl));
-        // Cache neuf : écrit tout de suite (trois programmes, toujours les mêmes).
+        let (present_pipe, pack_pipe) = (pipe("present", &m_io, &io_bgl), pipe("pack", &m_io, &io_bgl));
+        // Cache neuf : écrit tout de suite (programmes de sortie ; celui de dessin au premier emploi).
         if let Some((c, path, true)) = &cache {
             if let Some(data) = c.get_data() {
                 let _ = std::fs::write(path, data);
@@ -173,7 +175,8 @@ impl GpuRaster {
             vram,
             draw_bgl,
             io_bgl,
-            draw_pipe,
+            draw_pipe: Default::default(),
+            m_draw,
             present_pipe,
             pack_pipe,
             bufs: [None, None, None],
@@ -192,6 +195,20 @@ impl GpuRaster {
             device,
             queue,
         }))
+    }
+
+    fn make_draw(&self, k: u32) -> wgpu::ComputePipeline {
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("draw"), bind_group_layouts: &[Some(&self.draw_bgl)], ..Default::default() });
+        let opts = wgpu::PipelineCompilationOptions { constants: &[("K", k as f64)], ..Default::default() };
+        let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("draw"), layout: Some(&layout), module: &self.m_draw, entry_point: Some("draw"), compilation_options: opts, cache: self.cache.as_ref().map(|c| &c.0) });
+        if let Some((c, path)) = &self.cache {
+            if let Some(data) = c.get_data() {
+                if std::fs::metadata(path).map_or(true, |m| m.len() != data.len() as u64) {
+                    let _ = std::fs::write(path, data);
+                }
+            }
+        }
+        p
     }
 
     fn vram_buffer(device: &wgpu::Device, k: u32) -> wgpu::Buffer {
@@ -237,6 +254,11 @@ impl GpuRaster {
             (l[i * 3], l[i * 3 + 1], l[i * 3 + 2]) = (t as u32, l.len() as u32, list.len() as u32);
             l.extend_from_slice(list);
         }
+        if self.draw_pipe[self.k as usize].is_none() {
+            let p = self.make_draw(self.k);
+            self.draw_pipe[self.k as usize] = Some(p);
+        }
+        let l = &mut self.lists;
         self.st.flushes += 1;
         self.st.tiles += n as u64;
         self.st.entries += (l.len() - n * 3) as u64;
@@ -259,7 +281,7 @@ impl GpuRaster {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.draw_pipe);
+            pass.set_pipeline(self.draw_pipe[self.k as usize].as_ref().unwrap());
             pass.set_bind_group(0, self.bg.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups(n as u32, self.k * self.k, 1);
         }

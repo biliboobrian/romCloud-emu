@@ -22,10 +22,12 @@ struct Params {
 @group(0) @binding(4) var<uniform> P: Params;
 
 const PW: u32 = 24u;
+// Agrandissement, figé dans le programme : les divisions et les restes par K deviennent des décalages ou des produits.
+override K: u32 = 1u;
 
 // Pixel de la console (résolution 1).
 fn vr(x: u32, y: u32) -> u32 {
-    return vram[(y & 511u) * P.k * P.k * 1024u + (x & 1023u) * P.k] & 0xFFFFu;
+    return vram[(y & 511u) * K * K * 1024u + (x & 1023u) * K] & 0xFFFFu;
 }
 
 fn dither(x: u32, y: u32) -> i32 {
@@ -77,9 +79,20 @@ fn fdiv(n: i32, d: i32) -> i32 {
     return select(q, q - 1, n < 0 && q * d != n);
 }
 
+// Dégradé (8.24) `n` de la primitive : valeur au pixel de la console, plus la part du pixel fin (triangles).
+fn grad(p: u32, n: u32, x: u32, y: u32, jx: i32, jy: i32, tri: bool) -> u32 {
+    let gx = prims[p + 13u + n];
+    let gy = prims[p + 18u + n];
+    var t = prims[p + 8u + n] + gx * x + gy * y;
+    if K > 1u && tri {
+        t += u32(((i32(gx) >> 4u) * jx + (i32(gy) >> 4u) * jy) / i32(K)) << 4u;
+    }
+    return t >> 24u;
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
-    let k = P.k;
+    let k = K;
     let a = wg.x * 3u;
     let tile = lists[a];
     let start = lists[a + 1u];
@@ -193,33 +206,20 @@ fn draw(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) li: 
                     continue;
                 }
             }
-            // Dégradés (8.24) : valeur au pixel de la console, plus la part du pixel fin (triangles).
-            var g = array<u32, 5>(0u, 0u, 0u, 0u, 0u);
-            let first = select(3u, 0u, (fl & 0x80u) != 0u);
-            let last = select(3u, 5u, (fl & 8u) != 0u);
-            for (var n = first; n < last; n++) {
-                let gx = prims[p + 13u + n];
-                let gy = prims[p + 18u + n];
-                var t = prims[p + 8u + n] + gx * x + gy * y;
-                if kind == 0u && k > 1u {
-                    t += u32(((i32(gx) >> 4u) * jx + (i32(gy) >> 4u) * jy) / i32(k)) << 4u;
-                }
-                g[n] = t >> 24u;
-            }
             let flat = prims[p + 5u];
             var cr = flat & 255u;
             var cg = (flat >> 8u) & 255u;
             var cb = (flat >> 16u) & 255u;
             if (fl & 0x80u) != 0u {
-                cr = g[0];
-                cg = g[1];
-                cb = g[2];
+                cr = grad(p, 0u, x, y, jx, jy, kind == 0u);
+                cg = grad(p, 1u, x, y, jx, jy, kind == 0u);
+                cb = grad(p, 2u, x, y, jx, jy, kind == 0u);
             }
             if (fl & 8u) != 0u {
                 let t6 = prims[p + 6u];
                 let win = prims[p + 7u];
-                let tu = (g[3] & (win & 255u)) | ((win >> 8u) & 255u);
-                let tv = (g[4] & ((win >> 16u) & 255u)) | (win >> 24u);
+                let tu = (grad(p, 3u, x, y, jx, jy, kind == 0u) & (win & 255u)) | ((win >> 8u) & 255u);
+                let tv = (grad(p, 4u, x, y, jx, jy, kind == 0u) & ((win >> 16u) & 255u)) | (win >> 24u);
                 let bx = (t6 & 15u) * 64u;
                 let by = ((t6 >> 4u) & 1u) * 256u + tv;
                 let mode = (fl >> 4u) & 3u;

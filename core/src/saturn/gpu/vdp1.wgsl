@@ -25,6 +25,9 @@ struct U {
 @group(0) @binding(3) var<storage, read_write> fb: array<u32>;
 @group(0) @binding(4) var<storage, read_write> rb: array<u32>;
 
+// Agrandissement, figé dans le programme (divisions et restes par K sans division).
+override K: u32 = 1u;
+
 const NONE: u32 = 0x80000000u;
 const F_GOURAUD: u32 = 0x10u;
 const F_MESH: u32 = 0x20u;
@@ -117,14 +120,15 @@ fn hit(l: vec2<i32>, r: vec2<i32>, p: vec2<i32>, aa: bool) -> i32 {
     if amaj == 0u {
         return select(-1, 0, minor == 0);
     }
-    let num = 2u * amin * u32(jm) + amaj;
-    let kq = num / (2u * amaj);
-    let rem = num - kq * 2u * amaj;
-    let lvl = minor * smin;
     if amin == 0u {
         return select(-1, jm, minor == 0);
     }
-    if lvl == i32(kq) {
+    // Écart du point au tracé, en fractions de rang (2·amaj = un rang) : le rang tracé est celui du point quand il
+    // tombe dans [0, 2·amaj[ (la division du tracé, sans la faire).
+    let two = 2 * i32(amaj);
+    let low = 2 * i32(amin);
+    let e = low * jm + i32(amaj) - minor * smin * two;
+    if e >= 0 && e < two {
         return jm;
     }
     if !aa {
@@ -133,15 +137,25 @@ fn hit(l: vec2<i32>, r: vec2<i32>, p: vec2<i32>, aa: bool) -> i32 {
     // Point de plus au changement de rang : à côté du point suivant ou du point précédent selon le sens.
     let before = (sg.x == sg.y) == xmaj;
     if before {
-        if jm >= 1 && rem < 2u * amin && lvl == i32(kq) - 1 {
+        if jm >= 1 && e >= two && e < two + low {
             return jm;
         }
     } else {
-        if jm + 1 <= i32(amaj) && rem + 2u * amin >= 2u * amaj && lvl == i32(kq) + 1 {
+        if jm + 1 <= i32(amaj) && e < 0 && e + low >= 0 {
             return jm + 1;
         }
     }
     return -1;
+}
+
+// Quotient entier (vers zéro) de petites valeurs (moins de 2^21) par un même diviseur : quotient flottant, corrigé d'une
+// unité au besoin.
+fn div3(a: vec3<i32>, n: i32) -> vec3<i32> {
+    let m = abs(a);
+    var q = vec3<i32>(vec3<f32>(m) * (1.0 / f32(n)));
+    let r = m - q * n;
+    q += select(vec3<i32>(0), vec3<i32>(1), r >= vec3<i32>(n)) - select(vec3<i32>(0), vec3<i32>(1), r < vec3<i32>(0));
+    return select(q, -q, a < vec3<i32>(0));
 }
 
 fn unpack3(lo: u32, hi: u32) -> vec3<i32> {
@@ -165,7 +179,7 @@ fn texel(h: u32, f: u32, i: u32, n: u32, jt: u32) -> u32 {
     // tronqué décalerait les points du motif aux échelles qui ne sont pas des puissances de deux).
     let ustep = (w << 16u) / (line_n + 1u);
     var x = (ustep * jt) >> 16u;
-    if u.k > 1u {
+    if K > 1u {
         x = jt * w / (line_n + 1u);
     }
     if (f & F_FLIPX) != 0u {
@@ -256,13 +270,12 @@ fn plot(old: u32, c0: u32, f: u32, g: vec3<i32>) -> u32 {
 
 fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
     let f = dat[h];
-    let k = u.k;
-    let nx = i32(ex / k);
-    var ny = i32(ey / k);
+    let nx = i32(ex / K);
+    var ny = i32(ey / K);
     var py = i32(ey);
     if (f & F_DIE) != 0u {
         ny = ny * 2 + i32((f >> 8u) & 1u);
-        py = ny * i32(k) + i32(ey % k);
+        py = ny * i32(K) + i32(ey % K);
     }
     let p = vec2<i32>(i32(ex), py);
     let sc = dat[h + 6u];
@@ -303,8 +316,14 @@ fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
     let de = c - e;
     let mmax = max(max(abs(uu.x), abs(uu.y)), max(abs(de.x), abs(de.y)));
     let tol = (select(1.5, 2.5, aa) * mmax + 8.0) * 1.05 + 2.0;
-    let r0 = roots(a0, b0f, c0 - tol);
-    let r1 = roots(a0, b0f, c0 + tol);
+    // Une seule boucle pour les deux cas : le corps recopié deux fois coûte jusqu'à 48 % sur Adreno.
+    let straight = (f & (F_ROWS | F_COLS)) != 0u;
+    var r0 = vec2<f32>(0.0);
+    var r1 = vec2<f32>(0.0);
+    if !straight {
+        r0 = roots(a0, b0f, c0 - tol);
+        r1 = roots(a0, b0f, c0 + tol);
+    }
     // Bornes triées.
     var t0 = min(r0.x, r0.y);
     var t1 = max(r0.x, r0.y);
@@ -318,8 +337,6 @@ fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
     let stride = select(2u, 6u, (f & F_GOURAUD) != 0u);
     let lines = dat[h + 4u];
     let nf = f32(n);
-    // Une seule boucle pour les deux cas : le corps recopié deux fois coûte jusqu'à 48 % sur Adreno.
-    let straight = (f & (F_ROWS | F_COLS)) != 0u;
     let d = abs(p - pt(dat[h + 9u]));
     let own = min(select(d.x, d.y, (f & F_ROWS) != 0u), i32(n));
     var px = old;
@@ -357,10 +374,13 @@ fn quad(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
                 let gb = unpack3(dat[at + 4u], dat[at + 5u]);
                 g = ga;
                 if line_n > 0u {
-                    g = ga + (gb - ga) / i32(line_n) * jt;
+                    g = ga + div3(gb - ga, i32(line_n)) * jt;
                 }
             }
             px = plot(px, col, f, g);
+        }
+        if straight {
+            break;
         }
         next = max(next, last + 1);
     }
@@ -376,14 +396,14 @@ fn floor_div(a: i32, r: i32) -> i32 {
 
 // Mot de l'image (512 par rang) où se trouve le point, et moitié du mot pour les points de 8 bits.
 fn word_of(ex: u32, ey: u32) -> u32 {
-    let pi = (ey / u.k) * u.gw + ex / u.k;
+    let pi = (ey / K) * u.gw + ex / K;
     return select(pi, pi >> 1u, u.form != 0u);
 }
 fn part(v: u32, ex: u32) -> u32 {
     if u.form == 0u {
         return v & 0xFFFFu;
     }
-    return select(v & 0xFFu, (v >> 8u) & 0xFFu, ((ex / u.k) & 1u) == 0u);
+    return select(v & 0xFFu, (v >> 8u) & 0xFFu, ((ex / K) & 1u) == 0u);
 }
 
 // Effacement : rangs y1 à y3, mots x1 à x3 de chacun (rangs de `rw` mots).
@@ -426,8 +446,8 @@ fn upload(h: u32, old: u32, ex: u32, ey: u32) -> u32 {
 fn draw(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ex = gid.x + u.ox;
     let ey = gid.y + u.oy;
-    let w = u.gw * u.k;
-    if ex >= w || ey >= u.gh * u.k {
+    let w = u.gw * K;
+    if ex >= w || ey >= u.gh * K {
         return;
     }
     let tile = u.tile_base + 2u * ((gid.y >> 3u) * u.ntx + (gid.x >> 3u));

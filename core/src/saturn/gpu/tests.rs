@@ -502,7 +502,7 @@ fn faults() {
         ("recherche des lignes trop étroite", 1, "select(1.5, 2.5, aa) * mmax + 8.0", "0.3 * mmax"),
         ("demi-transparence sans la retenue", 1, "(old & c & 0x421u)", "0u"),
         ("suite du rang dessinée après le deuxième code de fin", 1, "(f & F_ENDS) != 0u && x >= dat[dat[h + 5u] + v]", "false"),
-        ("ombrage : pas calculé après le produit", 1, "(gb - ga) / i32(line_n) * jt", "(gb - ga) * jt / i32(line_n)"),
+        ("ombrage : pas calculé après le produit", 1, "div3(gb - ga, i32(line_n)) * jt", "(gb - ga) * jt / i32(line_n)"),
         ("trame inversée", 1, "((nx ^ ny) & 1) != 0", "((nx ^ ny) & 1) == 0"),
         ("pas du motif arrondi autrement", 1, "let ustep = (w << 16u) / (line_n + 1u)", "let ustep = (w << 16u) / max(line_n, 1u)"),
         ("découpe utilisateur : bord droit exclu", 1, "nx <= c1.x", "nx < c1.x"),

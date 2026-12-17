@@ -131,6 +131,21 @@ pub struct Stats {
     pub words: u64,
 }
 
+struct Maker {
+    device: wgpu::Device,
+    layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
+}
+
+impl Maker {
+    fn make(&self, k: u32, fixed: &crate::gpu_cache::Shared) -> wgpu::ComputePipeline {
+        let compilation_options = wgpu::PipelineCompilationOptions { constants: &[("K", k as f64)], ..Default::default() };
+        let p = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("draw"), layout: Some(&self.layout), module: &self.module, entry_point: Some("draw"), compilation_options, cache: crate::gpu_cache::of(fixed) });
+        crate::gpu_cache::save(fixed);
+        p
+    }
+}
+
 pub struct Gpu {
     instance: wgpu::Instance,
     fixed: crate::gpu_cache::Shared,
@@ -141,7 +156,9 @@ pub struct Gpu {
     pub k: u32,
     pub max_k: u32,
     ualign: usize,
-    draw_pipe: wgpu::ComputePipeline,
+    /// Programme du VDP1 de chaque résolution interne, fait au premier emploi.
+    draw_pipe: [Option<wgpu::ComputePipeline>; 5],
+    draw_of: Maker,
     pack_pipe: wgpu::ComputePipeline,
     vdp2_pipe: wgpu::ComputePipeline,
     bgl1: wgpu::BindGroupLayout,
@@ -281,8 +298,9 @@ impl Gpu {
                 log(&format!("saturn, nuanceur {n} : {} ({:?})", msg.message, msg.location.map(|l| (l.line_number, l.line_position))));
             }
         }
+        let draw_of = Maker { device: d.clone(), layout: pl1.clone(), module: m1.clone() };
         let comp = |e: &str, l: &wgpu::PipelineLayout, m: &wgpu::ShaderModule| d.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some(e), layout: Some(l), module: m, entry_point: Some(e), compilation_options: Default::default(), cache: crate::gpu_cache::of(&fixed) });
-        let (draw_pipe, pack_pipe, vdp2_pipe) = (comp("draw", &pl1, &m1), comp("pack", &pl1, &m1), comp(if mixed { "mixed" } else { "compose" }, &pl2, &m2));
+        let (pack_pipe, vdp2_pipe) = (comp("pack", &pl1, &m1), comp(if mixed { "mixed" } else { "compose" }, &pl2, &m2));
         crate::gpu_cache::save(&fixed);
         let st = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC;
         let buf = |label: &str, size: u64, usage| d.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false });
@@ -310,7 +328,8 @@ impl Gpu {
             k: 1,
             max_k,
             ualign,
-            draw_pipe,
+            draw_pipe: Default::default(),
+            draw_of,
             pack_pipe,
             vdp2_pipe,
             bgl1,
@@ -406,12 +425,15 @@ impl Gpu {
         if !self.words.is_empty() {
             self.queue.write_buffer(&self.data, 0, bytemuck::cast_slice(&self.words));
         }
+        if self.draw_pipe[self.k as usize].is_none() {
+            self.draw_pipe[self.k as usize] = Some(self.draw_of.make(self.k, &self.fixed));
+        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         for j in &self.jobs {
             match j {
                 Job::Draw { fb, uoff, nx, ny } => {
                     let mut p = enc.begin_compute_pass(&Default::default());
-                    p.set_pipeline(&self.draw_pipe);
+                    p.set_pipeline(self.draw_pipe[self.k as usize].as_ref().unwrap());
                     p.set_bind_group(0, &self.bg1[*fb], &[*uoff]);
                     p.dispatch_workgroups(*nx, *ny, 1);
                 }
